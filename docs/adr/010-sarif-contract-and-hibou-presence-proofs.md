@@ -1,0 +1,207 @@
+# ADR-010: SARIF 2.1.0 contract, in-source suppressions with mandatory justification, flow fingerprints, and Hibou ADR-034/036 coverage proofs
+
+## Status
+
+Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §8
+and aligns directly with [Hibou ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md),
+[ADR-034](https://github.com/hibouhq/hibou/blob/main/docs/adr/034-absence-is-not-resolution.md),
+[ADR-035](https://github.com/hibouhq/hibou/blob/main/docs/adr/035-bundled-scanners-and-coverage-policy.md), and
+[ADR-036](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md).
+
+## Context
+
+When auditing 19 scanners in [`docs/SAST-SCANNERS.md`](https://github.com/hibouhq/hibou/blob/main/docs/SAST-SCANNERS.md),
+every single scanner failed at least one Hibou ingestion invariant:
+- **Semgrep CE** writes `"requires login"` as every fingerprint when logged out and
+  forbids inline justifications on `# nosemgrep`.
+- **OpenGrep** fixes the fingerprint, but `// noopengrep: rule-id` still carries no
+  justification string.
+- **SpotBugs, Bandit, PMD, KICS, and Sighthound** drop suppressed findings from SARIF
+  altogether (making an unreviewed `// nosec` look identically "fixed" to a real code
+  repair!).
+- **Sighthound** collapses `ruleId` to `cwe-78` and omits `codeFlows`.
+- **Nuclei** writes **no SARIF file** when 0 findings match.
+- **None** of the 19 scanners emits cryptographic proof that an incremental PR scan
+  covered the full cross-file taint context required by [Hibou ADR-036 §6](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md).
+
+`fouine` is Hibou's native engine: its SARIF output must satisfy every `internal/sarif`
+and `internal/presence` contract with **zero quirks**.
+
+## Decision
+
+### 1. Canonical SARIF 2.1.0 Document Shape
+
+1. **Always valid, even on 0 findings:** `fouine scan --sarif-output out.sarif` always
+   writes a schema-valid SARIF 2.1.0 document containing `runs[0]` with `results: []` and
+   complete `invocations[0]` evidence.
+2. **Driver & Compact Prefixed Rule Identity:**
+   - `tool.driver.name`: `"fouine"` (`producer_names: ["fouine"]` in Hibou's
+     `scancatalog/catalog.json`).
+   - `tool.driver.semanticVersion`: exact SemVer (`"0.1.0"`), plus
+     `tool.driver.properties.engineBlake3` and `rulepackBlake3`.
+   - **Domain-prefixed compact `ruleId` + human `rule.name` slug:**
+     Every first-party `fouine` rule pairs a short, grep- and comment-friendly `rule.id`
+     with a descriptive kebab-case `rule.name` (matching the `gosec` / `ruff` pattern, and
+     **never** collapsing distinct rules onto a CWE number):
+     - `FJ001..` (Java), `FG001..` (Go), `FR001..` (Rust), `FT001..` (JS/TS), `FP001..`
+       (Python, Tier-2);
+     - `FK001..` (Kubernetes & Helm), `FH001..` (Terraform / HCL2), `FD001..` (Dockerfile);
+     - `FM001..` (Meta diagnostics, e.g., `FM001` `invalid-suppression`).
+     *(Imported external OpenGrep/Semgrep rules retain their declared `id`.)*
+   - **First-class CWE emission ([Hibou ADR-037](https://github.com/hibouhq/hibou/blob/main/docs/adr/037-cwe-weakness-model.md)):**
+     Every Code SAST and IaC security rule carries compile-time-validated MITRE CWE
+     integers ([ADR-007 §5](007-aot-rule-compiler-and-opengrep-compatibility.md)), emitted
+     in **three** synchronized places:
+     1. **SARIF Taxonomy (`run.taxonomies` + `rule.relationships[]`):** One inline
+        taxonomy component with `name: "CWE"`, deduplicated non-zero-padded string IDs
+        (`"89"`, `"250"` — never `"089"`), and `rule.relationships[]` entries with
+        `kinds: ["superset"]` (SARIF §3.27.8 membership by definition, matching Hibou's
+        `internal/sarif` primary extractor; rule-instance overrides use `result.taxa[]`);
+     2. **SARIF Tags (`rule.properties.tags[]`):** Anchored `"external/cwe/cwe-89"` and
+        `"CWE-89"` tags for GitHub Code Scanning and third-party SARIF tools;
+     3. **Developer Surfaces (CLI, JSON, `fouine lsp`):** Displays `[CWE-89]` alongside
+        severity, compact ID (`FJ089`), and slug (`jdbc-sqli-concat`) in terminal output
+        and IDE hovers with a direct MITRE reference link.
+3. **Repo-Relative Forward-Slash Paths:** Every `artifactLocation.uri` is normalized
+   repo-relative (`src/main/java/com/acme/Dao.java`, `uriBaseId: "%SRCROOT%"`), never
+   `file:///` absolute paths or source-root-stripped paths.
+
+### 2. `gosec`-Style In-Source Suppressions (`#nosec` + `fouine:disable`) with Mandatory Justification ([Hibou ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md))
+
+1. **Dual Canonical Native Directives** (placed on the finding line or immediately
+   preceding comment line, mirroring `gosec`'s exact two native forms):
+   - **Primary (`#nosec` / `nosec`):**
+     ```go
+     // #nosec FJ089 -- table name comes from internal compile-time enum
+     // #nosec G204 FG004 -- fixed program names, arguments built by caller
+     ```
+     ```yaml
+     # nosec FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+     ```
+     *(In `#`-comment languages such as YAML, Helm, HCL, Dockerfile, and Python, both
+     `# nosec <ID…> -- <reason>` and `# #nosec <ID…> -- <reason>` are accepted so authors
+     never have to write a redundant double `#`.)*
+   - **Explicit Tool-Scoped Form (`fouine:disable`):**
+     ```java
+     // fouine:disable FJ089 FJ090 -- legacy report query validated by allowlist enum
+     ```
+     ```yaml
+     # fouine:disable FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+     ```
+     Used when another `#nosec`-consuming tool on the same line requires separate scoping.
+   - **Grammar:** `(?:(?:#\s*)?nosec|fouine:disable)\s+<rule_id_ws_list>\s+--\s+<non_empty_justification>`
+   - **Seamless Co-existence with `gosec` / `bandit`:** Whitespace-separated rule IDs
+     from other scanners (`G204`, `B602`) on a shared `#nosec` line are silently ignored
+     by `fouine`, while unknown **`F*`-prefixed** typos (e.g., `FJ999`), bare `#nosec`
+     without rule IDs, or CWE wildcards emit `FM001` (`invalid-suppression`) naming the
+     exact rule ID(s) that fired on that line.
+   - **Mandatory justification:** Under default policy (`--require-justification=true`),
+     a directive missing `-- <reason>` **does not suppress** a `fouine` finding and emits
+     `FM001` explaining why; under `--require-justification=warn`, it suppresses with an
+     empty justification.
+2. **Migration Compatibility Aliases (Opt-In / Configurable):**
+   - Recognizes `// eslint-disable-next-line <id> -- <reason>` and `// noopengrep: <id>` /
+     `# nosemgrep: <id>` (extracting any trailing `# reason` or `// reason` comment so
+     migrated codebases carry justification text into Hibou's timeline).
+3. **Always Emitted in SARIF:**
+   - Suppressed findings are **never** dropped from `results[]`. They carry:
+     ```json
+     "suppressions": [
+       {
+         "kind": "inSource",
+         "status": "accepted",
+         "justification": "query table name comes from compile-time enum"
+       }
+     ]
+     ```
+   - Hibou's `internal/sarif` ingests this directly into `scan_status = 'suppressed'`
+     with the justification rendered on the finding timeline, while keeping Hibou's
+     4-eyes **Dispute** workflow ([ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md))
+     fully operational.
+
+### 3. Move-Resilient Dual Fingerprints
+
+Every SARIF `result` populates both `fingerprints` and `partialFingerprints`:
+
+1. **`fingerprints["matchBasedId/v1"]`:**
+   - `BLAKE3_hex("fouine.fp.v1", repo_path, rule_id, enclosing_callable_qname, normalized_matched_ast_tokens, intra_callable_occurrence_ordinal)`.
+   - **Line-number independent:** Inserting 200 lines above `UserController.login()`
+     leaves `enclosing_callable_qname`, `normalized_matched_ast_tokens`, and
+     `intra_callable_occurrence_ordinal` **100% unchanged**, so findings never churn when
+     code moves within a file!
+2. **`partialFingerprints["hibou/flowHash/v1"]` (for taint & cross-resource findings):**
+   - Hashes `(rule_id, source_repo_path, source_callable_qname, source_token_norm, sink_repo_path, sink_callable_qname, sink_token_norm)`.
+   - Keeps a cross-file taint finding's identity stable even when an intermediate helper
+     method in the middle of the call chain is refactored!
+
+### 4. `codeFlows` and Hibou Incremental Coverage Proofs ([ADR-034](https://github.com/hibouhq/hibou/blob/main/docs/adr/034-absence-is-not-resolution.md) / [ADR-036](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md))
+
+1. **Complete `codeFlows`:**
+   - Every intra-file taint, cross-file taint, Terraform module flow, K8s RBAC chain, and
+     Helm `values.yaml → templates/*.yaml` finding emits `codeFlows[0].threadFlows[0].locations[]`
+     with `nestingLevel` and step `kinds` (`"source"`, `"propagator"`, `"call"`, `"return"`,
+     `"sink"`).
+   - Hibou's `codeFlowFiles(result.CodeFlows)` automatically extracts every touched file
+     into `metadata.trace_files`.
+2. **Semantic Full-Scope Equivalence Manifest (`run.properties.hibouCoverage`):**
+   - Under [Hibou ADR-036 §4–§6](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md),
+     a partial changed-files scan cannot resolve a prior cross-file taint finding, whereas
+     a verified native incremental engine backed by a compatible baseline **can** establish
+     full-scope coverage.
+   - `fouine` records exact machine-verifiable run evidence in `run.invocations[0]` and
+     `run.properties.hibouCoverage`:
+     ```json
+     {
+       "mode": "incremental-equivalent",
+       "effectiveScope": "full",
+       "baseCommitSha": "a1b2c3d4...",
+       "baseManifestDigest": "blake3:...",
+       "rulepackDigest": "blake3:...",
+       "totalUnits": 14820,
+       "recomputedUnits": 7,
+       "recomputedSccs": 19,
+       "earlyCutoffHits": 14
+     }
+     ```
+   - **Three structured SARIF notification classes (upgrading `hibou/internal/sarif/evidence.go`
+     rather than working around Semgrep heuristics):**
+     Hibou's current `evidence.go` assumes every `warning`/`error` `toolExecutionNotification`
+     with a location means the entire file was skipped. Because we own both `fouine` and
+     `hibou`, we define explicit `descriptor.id` prefixes and update `hibou/internal/sarif`
+     to distinguish all three real static-analysis states:
+     1. **`fouine.skip.{parse_error,resource_limit,too_large}` (`effect = file_skipped`):**
+        The file itself could not be analyzed. Hibou marks that file `Skipped` (`not_rechecked`).
+     2. **`fouine.boundary.{external_module_unresolved,subchart_missing}` (`effect =
+        boundary_unresolved`):** The calling file (`main.tf`, `Chart.yaml`) **was** fully
+        analyzed (so findings in `main.tf` remain `covered` and resolve normally!), while
+        the unvendored sub-path (e.g., `.terraform/modules/vpc/**`) is recorded as an
+        explicit uninspected boundary — surfaced honestly in Hibou's scan coverage UI and
+        preventing prior findings *inside* `.terraform/modules/vpc/**` from falsely
+        resolving if a CI step forgot `terraform init`.
+     3. **`fouine.config.*` (`effect = run_degraded`):** Global configuration/rule error
+        affecting the run (`Outcome = partial`).
+3. **Deterministic Covered Absence == Immediate Resolution (Updating `hibou/internal/presence`):**
+   - Today, Hibou's `presence.Plan` holds an absent finding on unchanged `trace_files` in
+     `unconfirmed` for `N = 3` consecutive runs (`DefaultAbsenceThreshold = 3`) because
+     non-deterministic scanners (Semgrep, SonarQube) can drop findings on wall-clock
+     timeouts or heap pressure.
+   - Because `fouine` obeys the **Golden Determinism Invariant** ([ADR-005](005-work-stealing-scheduler-and-resource-budgets.md)),
+     we add `deterministic: true` to `hibou/internal/scancatalog` and update
+     `hibou/internal/presence`:
+     - **Covered run (`full` or verified `incremental-equivalent` in `hibouCoverage`, file
+       not in `file_skipped` or `boundary_unresolved` paths, unchanged `engine` +
+       `rulepack` digests):** **Absence resolves immediately on scan #1** — whether fixed
+       directly in `trace_files` or indirectly via a global Spring `Filter`, DI binding,
+       or model/config outside `trace_files` (zero 3-scan `unconfirmed` wait).
+     - **Uncovered / skipped / boundary / changed-producer cases ([Hibou ADR-034](https://github.com/hibouhq/hibou/blob/main/docs/adr/034-absence-is-not-resolution.md)):**
+       Missing run (`producer_missing`), failed run (`producer_failed`), uncached partial
+       `--paths` run (`outside_scope`), skipped file (`file_skipped:*`), or unvendored
+       boundary path (`boundary_unresolved`) stays **`not_rechecked`**; engine/rulepack
+       digest changes resolve as **`producer_changed`**, never a false `fixed`.
+
+## Consequences
+
+- Hibou ingests `fouine` with zero post-hoc path rewriting or heuristic fingerprint
+  guessing, and unlocks [ADR-036](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md)
+  Rollout Steps 3–4 (fast incremental PR verification that lawfully resolves repaired
+  cross-file taint findings).

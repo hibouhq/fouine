@@ -1,0 +1,48 @@
+# Architecture Decision Records
+
+Each ADR is one architectural decision, its verified context, and the trade-offs we
+accept. Read [ADR-001](001-compositional-sast-and-iac-engine.md) alongside
+[LANDSCAPE.md](../LANDSCAPE.md) and [LIMITS.md](../LIMITS.md) first — `002` through `013`
+form a complete, implementation-ready specification for `hibouhq/fouine`.
+
+## Foundations & Intermediate Representation
+
+| # | Decision | Status |
+|---|---|---|
+| [001](001-compositional-sast-and-iac-engine.md) | `fouine` — single Rust binary, compositional summary engine, and Hibou-shared Merkle cache across CI, CLI, and IDE | Proposed (2026-12-07) |
+| [002](002-workspace-architecture-and-determinism.md) | Cargo workspace crate architecture, strict inward dependency DAG, and compile-time determinism enforcement | Proposed (2026-12-07) |
+| [003](003-unified-facts-flow-ir-and-lowering.md) | Unified `UnitFacts`, line-independent `FlowIR` (CFG + SSA-lite), `SpanTable`, and Tier-1 language lowering | Proposed (2026-12-07) |
+| [004](004-compositional-taint-summaries-and-symbol-resolution.md) | Compositional taint summaries, Tarjan SCC semilattice fixpoints, source-level hierarchy/DI resolution, and lazy witness stitching | Proposed (2026-12-07) |
+
+## Execution, Caching, Rules & Infrastructure
+
+| # | Decision | Status |
+|---|---|---|
+| [005](005-work-stealing-scheduler-and-resource-budgets.md) | Work-stealing LPT scheduler, streaming arena/mmap memory model, cgroup v2 auto-tuning, and deterministic resource backpressure | Proposed (2026-12-07) |
+| [006](006-merkle-packfile-cache-and-distributed-workers.md) | Two-tier content-addressed `.fpack` cache, dual remote backends (`hibou://` & Artifactory/OCI; no presigned URLs), and distributed `fouine worker` sharding | Proposed (2026-12-07) |
+| [007](007-aot-rule-compiler-and-opengrep-compatibility.md) | AOT rule compiler — OpenGrep/Semgrep YAML compatibility, monotonic prefiltering, `fouine/v1` rules, and `FlowRule` SDK | Proposed (2026-12-07) |
+| [008](008-iac-graph-and-helm-provenance.md) | Infrastructure-as-Code graph semantics and span-preserving Helm template engine (`templates/*.yaml` ↔ `values*.yaml`) | Proposed (2026-12-07) |
+| [009](009-incremental-salsa-lsp-and-ide-integration.md) | Incremental `salsa` Language Server (`fouine lsp`), two-speed diagnostic loop, and `hibou lsp` / `hibou-ide` integration | Proposed (2026-12-07) |
+
+## Ecosystem Contract, Verification, Benchmarking & Roadmap
+
+| # | Decision | Status |
+|---|---|---|
+| [010](010-sarif-contract-and-hibou-presence-proofs.md) | SARIF 2.1.0 contract, `#nosec` / `fouine:disable` justifications, prefixed rule IDs, flow fingerprints, and Hibou ADR-034/036 coverage proofs | Proposed (2026-12-07) |
+| [011](011-verification-fuzzing-and-soundness-proofs.md) | Verification, mutation-equivalence fuzzing, and soundness proofs (7 automated CI gates proving generated code is valid) | Proposed (2026-12-07) |
+| [012](012-multi-scanner-differential-benchmarking.md) | Multi-scanner differential benchmarking and shadow migration (`fouine bench` vs. CodeQL/GHAS, SonarQube, Veracode, OpenGrep, SpotBugs, Trivy) | Proposed (2026-12-07) |
+| [013](013-licensing-supply-chain-and-roadmap.md) | Licensing (`MPL-2.0` engine + `Apache-2.0` rules/schemas), reproducible supply chain, and `M0`–`M5` implementation roadmap | Accepted (2026-12-07) |
+
+## Conventions
+
+Matching the `hibouhq` repository conventions:
+
+- **One decision per record.** Keep deep subsystem designs in their dedicated ADR
+  rather than bloating ADR-001.
+- **Status** is `Proposed`, `Accepted`, `Superseded by ADR-NNN`, or `Rejected`,
+  always with the `YYYY-MM-DD` date the status last changed.
+- **Numbers are never reused** and records are never deleted. A reversal is a new
+  record that supersedes the old one.
+- **Every external claim carries a verification date and source.** Scanner versions,
+  licences, capabilities, and crate health rot quickly; unmeasured hypotheses belong in
+  the verification queue in [LIMITS.md](../LIMITS.md), never stated as measured fact.

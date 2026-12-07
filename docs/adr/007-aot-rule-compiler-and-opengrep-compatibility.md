@@ -1,0 +1,149 @@
+# ADR-007: AOT rule compiler — OpenGrep/Semgrep YAML compatibility, `fouine/v1` rules, and `FlowRule` Rust SDK
+
+## Status
+
+Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
+and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
+
+## Context
+
+A SAST engine with zero rules finds zero bugs, while a SAST engine that interprets
+thousands of YAML pattern snippets at scan time (like Semgrep/OpenGrep) pays massive
+per-file overhead. As verified in [`LANDSCAPE.md`](../LANDSCAPE.md), `0security/foxguard`
+demonstrated that **98.2% (2,106 / 2,144)** of public Semgrep rules use a clean
+declarative YAML core, and OpenGrep `v2.0.0` removed `pattern-where-python`.
+
+Meanwhile, taint rules in Semgrep suffer from **redundant source/sanitizer scanning**: if
+50 Java rules all declare `@RequestParam` as a `pattern-source` and `PreparedStatement` or
+`ESAPI` as a `pattern-sanitizer`, naive engines match those AST patterns 50 separate
+times per file and run 50 separate dataflow passes!
+
+## Decision
+
+### 1. Ahead-of-Time Compilation into Signed `.rpack` Artifacts
+
+`fouine rules compile` compiles any mix of OpenGrep/Semgrep YAML files and native
+`fouine/v1` YAML files into a single deterministic, versioned binary bundle (`.rpack`),
+identified by `BLAKE3` digest:
+
+- First-party rules (`fouine-rules`) are compiled at `fouine` build time and embedded
+  (with `--no-default-rules` / `--rpack <file>` overrides for air-gapped or custom org
+  packs).
+- Raw `.yaml` directories passed via `--rules <dir>` compile in memory in `< 50 ms`
+  through the exact same compiler pipeline (caching the compiled `.rpack` in local CAS by
+  directory digest).
+
+### 2. Three Compiler Optimizations That Make 2,000+ Rules Run at Linter Speed
+
+1. **Sound Monotonic Literal Prefiltering (One `aho-corasick` Automaton per Language):**
+   - Each rule's AST pattern boolean tree lowers into a monotonic Required-Literal
+     Formula `L(P)`:
+     - `L(pattern)` = conjunction (`AND`) of fixed identifier/keyword/operator tokens in
+       the pattern snippet after stripping metavariables (`$X`, `$_`, `...`) and
+       language-aliased syntactic sugar;
+     - `L(P1 AND P2) = L(P1) ∧ L(P2)` (includes `patterns` and `pattern-inside`!);
+     - `L(P1 OR P2) = L(P1) ∨ L(P2)` (`pattern-either`);
+     - `L(NOT P) = TRUE` (`pattern-not` and `pattern-not-inside` **never** contribute
+       required literals — guaranteeing monotonicity so negations can never cause a false
+       skip!).
+     - If `L(rule)` reduces to `TRUE` (e.g., a rule matching purely structural `$X == $X`
+       with no fixed identifier), that rule goes into the `always_active` small set.
+   - All unique literal atoms across all rules for language `L` compile into **one SIMD-
+     accelerated `aho_corasick::AhoCorasick` automaton**. One linear pass over raw file
+     bytes (`> 2 GB/s`) outputs a bitset of candidate rules for that file — typically
+     eliminating **85–98% of rules** before touching the `tree-sitter` CST!
+
+2. **Node-Kind-Dispatched Single-Pass CST Automaton:**
+   - Every pattern's root `tree-sitter` node kind (`method_invocation`,
+     `object_creation_expression`, `call_expression`, `binary_expression`, …) indexes into
+     a dense `Vec<Vec<CompiledPatternId>>` dispatch table (`u16` grammar `kind_id`).
+   - Stage 1 walks the file's `tree-sitter` CST **once** in pre/post-order:
+     - Maintains an active ancestor stack for zero-cost `pattern-inside` /
+       `pattern-not-inside` evaluation;
+     - Checks only patterns whose `kind_id` matches `node.kind_id()` **and** whose bit is
+       set in the file's prefilter bitset;
+     - Performs structural unification on metavariables (`$X` bound twice requires AST
+       token-equivalence modulo trivia and redundant parentheses!), ellipsis `...`
+       sequence/statement matching, `metavariable-regex` (compiled via bounded
+       `regex-automata` DFA, zero backtracking!), `metavariable-comparison` (constant-
+       folded numeric/version expression evaluator), `metavariable-pattern`, and
+       `focus-metavariable`.
+
+3. **Global Taint Anchor & Framework Model Deduplication:**
+   - Across 200 taint rules, canonicalized `pattern-sources`, `pattern-propagators`,
+     `pattern-sanitizers`, and `pattern-sinks` are **interned and deduplicated** in the
+     `.rpack`:
+     - If 45 rules share `@GetMapping` / `HttpServletRequest.getParameter` as a source,
+       it receives **one** `SourceModelId(7)`, matched **once** during Stage 1 and
+       propagated **once** in Stage 2 summaries!
+     - Rule-specific source/sink/sanitizer bindings map onto bitsets (`LabelBitSet`,
+       `SanitizerBitSet`) evaluated when checking `(SourceModelId, SinkModelId)` pairs.
+
+### 3. Supported vs. Refused OpenGrep/Semgrep Matrix (No Silent Drops)
+
+| Category | Status | Handling |
+|---|---|---|
+| `pattern`, `patterns`, `pattern-either`, `pattern-not`, `pattern-inside`, `pattern-not-inside`, `$VAR`, `$_`, `$...VARS`, `...`, `focus-metavariable`, `fix` | ✅ **Supported** | Compiled to CST automaton |
+| `metavariable-regex`, `metavariable-pattern`, `metavariable-comparison` | ✅ **Supported** | Linear `regex-automata` + safe constant arithmetic evaluator |
+| `mode: taint` (`pattern-sources`, `pattern-propagators`, `pattern-sanitizers` incl. `exact` / `not_conflicting`, `pattern-sinks`, `by-side-effect`, `label`, `requires`) | ✅ **Supported** | Lowered to deduplicated `FlowIR` anchors + summary lattice |
+| Typed metavariables `(HttpServletRequest $REQ)` / `($X : String)` | ✅ **Supported** | Checked against Stage 1/Stage 2 local & hierarchy type table |
+| `languages: [generic]` / `languages: [regex]` | ⚠️ **Bounded support** | Compiled via `regex-automata` multi-pattern DFA over normalized lines |
+| Backtracking PCRE lookarounds (`(?=...)`, `(?!...)`, `\1` backrefs) in `metavariable-regex` | ⚠️ **Isolated fallback** | Rewritten to non-backtracking intersection where equivalent; else executed with strict deterministic step cap (`100_000` DFA/pikevm steps) |
+| `pattern-where-python` | ❌ **Refused (`E_RULE_PYTHON_EVAL`)** | Removed in OpenGrep `v2.0.0`; RCE hazard |
+| Proprietary Semgrep Pro-only undocumented keys (`r2c-internal-*`, proprietary deep-semgrep directives) | ❌ **Refused (`E_RULE_UNSUPPORTED_OP`)** | Rejected at `fouine rules compile` with exact line/column; emitted as SARIF `toolConfigurationNotification` in dynamic `--rules` mode so Hibou ADR-034 never treats an unloaded rule as a clean scan |
+
+### 4. Native `fouine/v1` YAML & Typed Rust `FlowRule` SDK
+
+1. **Native `fouine/v1` YAML (`apiVersion: fouine.hibou.dev/v1`):**
+   - **Reusable Taint Model Packs (`.fouine-models.yaml`):** Declare framework or
+     company-internal `sources`, `propagators`, `sanitizers`, and `sinks` once per
+     library (`spring-web`, `jakarta-persistence`, `axum`, or a repo's internal DAO
+     layer) decoupled from CWE rules.
+   - **Declarative IaC & Cross-Resource Graph Rules:** Express relational joins cleanly:
+     ```yaml
+     apiVersion: fouine.hibou.dev/v1
+     kind: GraphRule
+     id: FK012
+     name: pod-bound-to-secret-reader-clusterrole
+     cwe: [CWE-250, CWE-269]
+     severity: HIGH
+     match:
+       pod: { kind: [Deployment, StatefulSet, DaemonSet, Pod] }
+       where:
+         - pod.automountServiceAccountToken != false
+         - edge(pod -> ServiceAccount -> RoleBinding|ClusterRoleBinding -> Role|ClusterRole) as role
+         - role.grants(resources: ["secrets"], verbs: ["get", "list", "watch", "*"])
+     ```
+   - **Compact Domain-Prefixed Rule IDs:** First-party rules use stable short codes
+     (`FJ*` Java, `FG*` Go, `FR*` Rust, `FT*` JS/TS, `FP*` Python, `FK*` K8s/Helm, `FH*`
+     Terraform/HCL, `FD*` Dockerfile, `FM*` Meta) paired with a descriptive `name` slug,
+     keeping `// #nosec FJ089 -- reason` comments compact and readable ([ADR-010](010-sarif-contract-and-hibou-presence-proofs.md)).
+2. **Typed Rust Rule SDK (`FlowRule` / `GraphRule` traits in `fouine-rules`):**
+   - First-party stateful analyzers (e.g., JWT algorithm-confusion / verification state
+     machines, Spring `SecurityFilterChain` builder ordering, AWS IAM policy wildcard
+     evaluation) implement pure deterministic Rust traits compiled directly into `fouine`.
+
+### 5. Mandatory CWE Validation Across Both Code and IaC (`E_RULE_INVALID_CWE`)
+
+In Hibou ([Hibou ADR-037](https://github.com/hibouhq/hibou/blob/main/docs/adr/037-cwe-weakness-model.md)),
+CWE is the unified dimension linking code findings, IaC misconfigurations, and dependency
+CVEs (`cwe:89`, `cwe-tree:`, Top 25, OWASP Top 10, compliance mappings, and quality gates).
+Most IaC scanners (`Trivy`, `Checkov`) emit **zero** CWEs in SARIF, stranding IaC results
+under `cwe:none`.
+
+`fouine rules compile` embeds MITRE's CWE ID catalog metadata and enforces:
+1. **Every security rule (SAST *and* IaC — Helm, K8s, Terraform, Dockerfile) must map to
+   ≥ 1 valid MITRE CWE integer** (`CWE-89`, `CWE-250`, `CWE-284`, `CWE-732`, `CWE-829`, …).
+2. **Concrete Base/Variant/Class CWEs required:** Pillar/View-only IDs (e.g., `CWE-1000`,
+   `CWE-699`), `NVD-CWE-noinfo`/`Other`, unknown IDs, and deprecated IDs fail compilation
+   with `E_RULE_INVALID_CWE` and suggest the concrete child CWE.
+3. **Automatic OpenGrep/Semgrep CWE Normalization:** Imported Semgrep rules with strings
+   such as `metadata.cwe: "CWE-089: Improper Neutralization..."` or `["CWE-79: ..."]` are
+   normalized at compile time to canonical positive integers (`89`, `79`).
+
+## Consequences
+
+- Users can bring existing OpenGrep/Semgrep rule investments on day one and immediately
+  gain single-pass speed, cross-file summaries, and remote caching.
+- Deduplicating framework taint models across rules reduces Stage 2 summary size and
+  CPU work by an order of magnitude compared to per-rule taint execution.
