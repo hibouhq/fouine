@@ -10,26 +10,46 @@ sources:
       - req.params
       - req.body
       - req.headers
+      - req.cookies
+      - request.query
+      - request.params
+      - request.body
+      - location.search
+      - location.hash
   - category: env-or-cli
     member_prefixes:
       - process.env
 
 sanitizers:
   - category: int-parse
-    call_equals: [parseInt, Number]
+    call_equals: [parseInt, Number, parseFloat]
+  - category: path-clean
+    call_equals: [path.basename]
+    call_suffixes: [.basename]
   - category: html-escape
-    call_equals: [escapeHtml]
+    call_equals: [escapeHtml, encodeURIComponent]
     call_suffixes: [sanitize]
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.query, .$queryRawUnsafe]
+    call_suffixes: [.query, .$queryRawUnsafe, .$executeRawUnsafe, .raw]
   - category: cmd-exec
     arg_slot: 0
     call_equals: [exec, execSync]
     call_suffixes: [.exec, .execSync]
   - category: xss-html
     arg_slot: 0
-    call_suffixes: [.send]
-    assign_lhs_suffixes: [.innerHTML]
+    call_suffixes: [.send, .write]
+    call_equals: [document.write]
+    assign_lhs_suffixes: [.innerHTML, .outerHTML]
+  - category: path-traversal
+    arg_slot: 0
+    call_suffixes: [.readFile, .readFileSync, .writeFile, .writeFileSync, .sendFile]
+  - category: ssrf-http
+    arg_slot: 0
+    call_equals: [fetch]
+    call_suffixes: [axios.get, axios.post, axios.request]
+  - category: open-redirect
+    arg_slot: 0
+    call_suffixes: [.redirect]

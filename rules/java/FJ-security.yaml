@@ -1,0 +1,103 @@
+rules:
+  - id: FJ326
+    name: java-weak-cipher-algorithm
+    languages: [java]
+    severity: ERROR
+    message: Weak or ECB-mode symmetric cipher algorithm in Cipher.getInstance (CWE-327).
+    metadata:
+      cwe: CWE-327
+    patterns:
+      - pattern: Cipher.getInstance($ALG)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: "(?i)(DES|RC2|RC4|Blowfish|/ECB/)"
+  - id: FJ295
+    name: java-allow-all-hostname-verifier
+    languages: [java]
+    severity: ERROR
+    message: TLS hostname verification disabled via ALLOW_ALL_HOSTNAME_VERIFIER or NoopHostnameVerifier (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: NoopHostnameVerifier.INSTANCE
+      - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+  - id: FJ503
+    name: java-jackson-default-typing
+    languages: [java]
+    severity: ERROR
+    message: Jackson enableDefaultTyping() enables polymorphic gadget deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: $MAPPER.enableDefaultTyping(...)
+  - id: FJ504
+    name: java-xstream-unsafe-deser
+    languages: [java]
+    severity: WARNING
+    message: XStream instantiation without explicit allowlist type permissions enables RCE deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: new XStream()
+  - id: FJ611
+    name: java-xxe-document-builder
+    languages: [java]
+    severity: WARNING
+    message: XML DocumentBuilderFactory created without verifying XXE disallow-doctype-decl hardening (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern: DocumentBuilderFactory.newInstance()
+  - id: FJ917
+    name: java-spel-expression-parser
+    languages: [java]
+    severity: WARNING
+    message: Spring SpelExpressionParser evaluates arbitrary expressions and can enable RCE if fed untrusted input (CWE-917).
+    metadata:
+      cwe: CWE-917
+    pattern: new SpelExpressionParser()
+  - id: FJ352
+    name: java-spring-csrf-disabled
+    languages: [java]
+    severity: WARNING
+    message: Spring Security CSRF protection explicitly disabled (CWE-352).
+    metadata:
+      cwe: CWE-352
+    pattern: $HTTP.csrf().disable()
+  - id: FJ942
+    name: java-spring-cors-wildcard
+    languages: [java]
+    severity: WARNING
+    message: Spring CORS allows wildcard '*' origin (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: $REG.allowedOrigins("*")
+  - id: FJ347
+    name: java-jwt-unverified-parse
+    languages: [java]
+    severity: ERROR
+    message: JWT parsed with parseClaimsJwt() without verifying cryptographic signature (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: $PARSER.parseClaimsJwt($TOK)
+  - id: FJ614
+    name: java-cookie-insecure-flag
+    languages: [java]
+    severity: WARNING
+    message: Cookie explicitly configured with setSecure(false) allowing transmission over cleartext HTTP (CWE-614).
+    metadata:
+      cwe: CWE-614
+    pattern: $COOKIE.setSecure(false)
+  - id: FJ1004
+    name: java-cookie-not-httponly
+    languages: [java]
+    severity: WARNING
+    message: Cookie explicitly configured with setHttpOnly(false) exposing it to client-side scripts (CWE-1004).
+    metadata:
+      cwe: CWE-1004
+    pattern: $COOKIE.setHttpOnly(false)
+  - id: FJ095
+    name: java-script-engine-eval
+    languages: [java]
+    severity: ERROR
+    message: Dynamic script execution via ScriptEngine.eval() (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern: $ENGINE.eval($CODE)

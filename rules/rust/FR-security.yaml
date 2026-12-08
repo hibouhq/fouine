@@ -1,0 +1,85 @@
+rules:
+  - id: FR295
+    name: rust-reqwest-danger-accept-invalid-certs
+    languages: [rust]
+    severity: ERROR
+    message: Reqwest TLS certificate verification disabled via danger_accept_invalid_certs(true) (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: $B.danger_accept_invalid_certs(true)
+  - id: FR296
+    name: rust-reqwest-danger-accept-invalid-hostnames
+    languages: [rust]
+    severity: ERROR
+    message: Reqwest TLS hostname verification disabled via danger_accept_invalid_hostnames(true) (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: $B.danger_accept_invalid_hostnames(true)
+  - id: FR242
+    name: rust-mem-transmute
+    languages: [rust]
+    severity: WARNING
+    message: std::mem::transmute bypasses Rust type safety and can cause undefined behavior (CWE-704).
+    metadata:
+      cwe: CWE-704
+    pattern: std::mem::transmute($X)
+  - id: FR243
+    name: rust-mem-zeroed
+    languages: [rust]
+    severity: WARNING
+    message: std::mem::zeroed() is unsound for non-nullable types (references, NonNull, bool, enums); prefer MaybeUninit (CWE-908).
+    metadata:
+      cwe: CWE-908
+    pattern: std::mem::zeroed()
+  - id: FR244
+    name: rust-mem-uninitialized
+    languages: [rust]
+    severity: ERROR
+    message: Deprecated std::mem::uninitialized() triggers immediate undefined behavior; use MaybeUninit (CWE-908).
+    metadata:
+      cwe: CWE-908
+    pattern: std::mem::uninitialized()
+  - id: FR328
+    name: rust-weak-hash
+    languages: [rust]
+    severity: WARNING
+    message: Weak cryptographic hash algorithm (MD5/SHA-1) instantiated (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - pattern: Md5::new()
+      - pattern: Sha1::new()
+  - id: FR078s
+    name: rust-shell-command-invocation
+    languages: [rust]
+    severity: WARNING
+    message: Spawning an interactive shell via Command::new("sh"|"bash") increases command-injection surface; prefer direct argv execution (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern-either:
+      - pattern: Command::new("sh")
+      - pattern: Command::new("bash")
+  - id: FR347
+    name: rust-jwt-disable-signature-validation
+    languages: [rust]
+    severity: ERROR
+    message: jsonwebtoken signature validation explicitly disabled via insecure_disable_signature_validation() (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: $V.insecure_disable_signature_validation()
+  - id: FR276
+    name: rust-world-writable-permissions
+    languages: [rust]
+    severity: WARNING
+    message: World-writable 0o777 UNIX file permissions set via Permissions::from_mode (CWE-732).
+    metadata:
+      cwe: CWE-732
+    pattern: Permissions::from_mode(0o777)
+  - id: FR676
+    name: rust-temp-dir-predictable
+    languages: [rust]
+    severity: NOTE
+    message: Direct write to hardcoded /tmp path without secure random temporary directory creation (CWE-377).
+    metadata:
+      cwe: CWE-377
+    pattern: File::create("/tmp/...")

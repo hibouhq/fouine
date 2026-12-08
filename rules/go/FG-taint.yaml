@@ -31,3 +31,23 @@ rules:
     sources: [http-input, env-or-cli]
     sinks: [path-traversal]
     sanitizers: [path-clean]
+  - kind: TaintRule
+    id: FG918
+    name: go-ssrf-http-request
+    languages: [go]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound net/http request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: FG079
+    name: go-template-unescaped-html
+    languages: [go]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input converted to raw template.HTML/JS/URL bypasses auto-escaping (CWE-79).
+    sources: [http-input]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]

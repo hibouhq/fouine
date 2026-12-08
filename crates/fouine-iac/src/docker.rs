@@ -98,38 +98,27 @@ pub fn analyze_dockerfile(
                     stage_users.insert(cur.name.clone(), cur.user.clone());
                 }
             }
-            "ARG" | "ENV" => {
+            _ => {
+                // Pure raw Dockerfile instruction extraction: all security predicates live in YAML rules!
                 let joined = rest.join(" ");
-                let upper = joined.to_ascii_uppercase();
-                let is_secret_name = [
-                    "PASSWORD",
-                    "SECRET",
-                    "API_KEY",
-                    "APIKEY",
-                    "TOKEN",
-                    "PRIVATE_KEY",
-                    "AWS_SECRET",
-                ]
-                .iter()
-                .any(|kw| upper.contains(kw))
-                    && !line.contains("--mount=type=secret");
-
                 let stage_label = stages
                     .last()
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| "0".into());
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert(
-                    "exposes_secret_in_metadata".into(),
-                    is_secret_name.to_string(),
-                );
+                attrs.insert("args".into(), joined.clone());
                 attrs.insert("stage".into(), stage_label.clone());
                 instr_ordinal += 1;
+                let node_name = if joined.is_empty() {
+                    format!("{instr}:{instr_ordinal}")
+                } else {
+                    format!("{instr}:{joined}")
+                };
                 unit.resources.push(ResourceNode {
                     id: format!("stage:{stage_label}:{instr}:{instr_ordinal}"),
                     kind: "DockerInstruction".into(),
-                    name: format!("{instr}:{joined}"),
+                    name: node_name,
                     namespace: None,
                     deployment_unit: Some(path.as_str().to_string()),
                     attributes: attrs,
@@ -146,70 +135,16 @@ pub fn analyze_dockerfile(
                     }),
                 });
             }
-            "RUN" => {
-                let lower = line.to_ascii_lowercase();
-                let pipes_to_shell = (lower.contains("curl ") || lower.contains("wget "))
-                    && (lower.contains("| sh")
-                        || lower.contains("| bash")
-                        || lower.contains("|sh")
-                        || lower.contains("|bash"));
-                let stage_label = stages
-                    .last()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "0".into());
-                let mut attrs = DetMap::new();
-                attrs.insert("instruction".into(), "RUN".into());
-                attrs.insert("pipes_download_to_shell".into(), pipes_to_shell.to_string());
-                attrs.insert("stage".into(), stage_label.clone());
-                instr_ordinal += 1;
-                unit.resources.push(ResourceNode {
-                    id: format!("stage:{stage_label}:RUN:{instr_ordinal}"),
-                    kind: "DockerInstruction".into(),
-                    name: format!("RUN:{instr_ordinal}"),
-                    namespace: None,
-                    deployment_unit: Some(path.as_str().to_string()),
-                    attributes: attrs,
-                    attribute_origins: DetMap::new(),
-                    labels: DetMap::new(),
-                    edges: Vec::new(),
-                    origin: Some(OriginSpan {
-                        template_span: FileSpan {
-                            path: path.clone(),
-                            span,
-                        },
-                        value_origin: None,
-                        helper_chain: Vec::new(),
-                    }),
-                });
-            }
-            _ => {}
         }
     }
 
     let stage_count = stages.len();
     for (idx, stage) in stages.iter().enumerate() {
         let is_final = idx + 1 == stage_count;
-        let is_scratch_or_distroless_nonroot =
-            stage.base_image == "scratch" || stage.base_image.contains(":nonroot");
-        let runs_as_root = match stage.user.as_deref() {
-            None => !is_scratch_or_distroless_nonroot,
-            Some(u) => u == "root" || u == "0" || u.starts_with("0:"),
-        };
-        let mutable_latest =
-            stage.base_image.ends_with(":latest") && !stage.base_image.contains("@sha256:");
-
         let mut attrs = DetMap::new();
         attrs.insert("base_image".into(), stage.base_image.clone());
         attrs.insert("is_final_stage".into(), is_final.to_string());
-        attrs.insert("runs_as_root".into(), runs_as_root.to_string());
-        attrs.insert(
-            "final_runs_as_root".into(),
-            (is_final && runs_as_root).to_string(),
-        );
-        attrs.insert("mutable_latest_tag".into(), mutable_latest.to_string());
-        if let Some(ref u) = stage.user {
-            attrs.insert("user".into(), u.clone());
-        }
+        attrs.insert("user".into(), stage.user.clone().unwrap_or_default());
         unit.resources.push(ResourceNode {
             id: format!("stage:{}", stage.name),
             kind: "DockerStage".into(),

@@ -10,11 +10,13 @@ rules:
     message: "Workload container `{name}` in `{id}` runs as root or sets runAsNonRoot=false (CWE-250)."
     match:
       kinds: [K8sContainer]
-      origin_attr: runs_as_root
-      where:
-        - attr: runs_as_root
+      where_any:
+        - attr: runAsNonRoot
           op: eq
-          value: "true"
+          value: "false"
+        - attr: runAsUser
+          op: eq
+          value: "0"
   - kind: GraphRule
     id: FK003
     name: mutable-latest-image-tag
@@ -24,11 +26,131 @@ rules:
     message: "Container `{name}` uses mutable ':latest' image tag without immutable digest (CWE-829)."
     match:
       kinds: [K8sContainer]
-      origin_attr: mutable_latest_tag
+      origin_attr: image
       where:
-        - attr: mutable_latest_tag
+        - attr: image
+          op: ends_with
+          value: ":latest"
+        - attr: image
+          op: not_contains
+          value: "@sha256:"
+  - kind: GraphRule
+    id: FK004
+    name: container-allow-privilege-escalation
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "Container `{name}` in `{id}` explicitly enables allowPrivilegeEscalation=true (CWE-250)."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: allowPrivilegeEscalation
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: FK005
+    name: container-writable-root-filesystem
+    languages: [kubernetes, helm]
+    cwe: [CWE-732]
+    severity: WARNING
+    message: "Container `{name}` in `{id}` explicitly sets readOnlyRootFilesystem=false (CWE-732)."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: readOnlyRootFilesystem
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: FK006
+    name: container-dangerous-linux-capability
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "Container `{name}` in `{id}` adds dangerous Linux capability (ALL/SYS_ADMIN/NET_ADMIN/SYS_PTRACE/NET_RAW/DAC_OVERRIDE/SYS_MODULE) (CWE-250)."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: capabilities_add
+          op: regex
+          value: "(^|,)(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE|NET_RAW|DAC_OVERRIDE|SYS_MODULE)(,|$)"
+  - kind: GraphRule
+    id: FK007
+    name: pod-host-network
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "Workload `{kind}/{name}` enables hostNetwork=true exposing host network interfaces (CWE-250)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: hostNetwork
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FK008
+    name: pod-host-pid
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "Workload `{kind}/{name}` enables hostPID=true sharing the host process namespace (CWE-250)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: hostPID
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FK009
+    name: pod-host-ipc
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "Workload `{kind}/{name}` enables hostIPC=true sharing the host IPC namespace (CWE-250)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: hostIPC
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FK010
+    name: pod-host-path-volume
+    languages: [kubernetes, helm]
+    cwe: [CWE-250, CWE-732]
+    severity: WARNING
+    message: "Workload `{kind}/{name}` mounts a hostPath volume exposing the node filesystem (CWE-250)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: volume_types
+          op: regex
+          value: "(^|,)hostPath(,|$)"
+  - kind: GraphRule
+    id: FK011
+    name: rbac-wildcard-permissions
+    languages: [kubernetes, helm]
+    cwe: [CWE-269]
+    severity: ERROR
+    message: "RBAC `{kind}/{name}` grants wildcard '*' verbs on '*' resources (CWE-269)."
+    match:
+      kinds: [Role, ClusterRole]
+      where:
+        - attr: rbac_rules
+          op: regex
+          value: "(^|;)([^;|]*,)?\\*(,[^;|]*)?\\|([^;]*,)?\\*(,|;|$)"
+  - kind: GraphRule
+    id: FK013
+    name: rbac-pod-exec-grant
+    languages: [kubernetes, helm]
+    cwe: [CWE-269]
+    severity: WARNING
+    message: "RBAC `{kind}/{name}` grants create permission on pods/exec enabling remote container code execution (CWE-269)."
+    match:
+      kinds: [Role, ClusterRole]
+      where:
+        - attr: rbac_rules
+          op: regex
+          value: "(^|;)([^;|]*,)?pods/exec(,[^;|]*)?\\|([^;]*,)?(create|\\*)(,|;|$)"
   - kind: GraphRule
     id: FK012
     name: pod-bound-to-secret-reader-role
@@ -49,9 +171,9 @@ rules:
         target_edge: role_ref
         target_kinds: [Role, ClusterRole]
         target_where:
-          - attr: grants_secrets_read
-            op: eq
-            value: "true"
+          - attr: rbac_rules
+            op: regex
+            value: "(^|;)([^;|]*,)?(secrets|\\*)(,[^;|]*)?\\|([^;]*,)?(get|list|watch|\\*)(,|;|$)"
   - kind: GraphRule
     id: FK014
     name: workload-missing-network-policy

@@ -12,12 +12,24 @@ param_sources:
       - PostMapping
       - PutMapping
       - DeleteMapping
+      - PatchMapping
       - RequestMapping
+      - GET
+      - POST
+      - PUT
+      - DELETE
+      - Path
     param_annotations:
       - RequestParam
       - PathVariable
       - RequestBody
       - RequestHeader
+      - CookieValue
+      - QueryParam
+      - PathParam
+      - HeaderParam
+      - CookieParam
+      - FormParam
     unannotated_types_on_endpoint:
       - String
 
@@ -25,12 +37,15 @@ sources:
   - category: http-input
     method_names:
       - getParameter
+      - getParameterValues
       - getHeader
       - getQueryString
       - getInputStream
       - getRequestURI
+      - getPathInfo
+      - getCookies
   - category: env-or-cli
-    method_names: [getenv]
+    method_names: [getenv, getProperty]
     receiver_suffixes: [System]
 
 sanitizers:
@@ -38,9 +53,9 @@ sanitizers:
     method_names: [parseInt, parseLong, valueOf]
     receiver_equals: [Integer, Long, UUID]
   - category: path-clean
-    method_names: [getName]
+    method_names: [getName, getFileName]
   - category: html-escape
-    method_names: [encodeForHTML, escapeHtml4]
+    method_names: [encodeForHTML, escapeHtml4, htmlEscape]
 
 sinks:
   - category: sql-exec
@@ -51,6 +66,8 @@ sinks:
       - execute
       - createNativeQuery
       - createQuery
+      - queryForObject
+      - queryForList
     xml_mybatis_dollar_interpolation: true
   - category: cmd-exec
     arg_slot: 0
@@ -58,8 +75,19 @@ sinks:
     constructor_type_suffixes: [ProcessBuilder]
   - category: path-traversal
     arg_slot: 0
-    method_names: [readString, readAllBytes, newInputStream]
-    constructor_type_suffixes: [File, FileInputStream]
+    method_names: [readString, readAllBytes, newInputStream, writeString]
+    constructor_type_suffixes: [File, FileInputStream, FileOutputStream, FileReader]
   - category: deserialization
     sink_on_receiver: true
-    method_names: [readObject]
+    method_names: [readObject, readUnshared, fromXML]
+  - category: ssrf-http
+    arg_slot: 0
+    method_names: [openConnection, openStream, getForObject, getForEntity, exchange]
+    constructor_type_suffixes: [URL]
+  - category: xss-html
+    arg_slot: 0
+    method_names: [println, write]
+    receiver_suffixes: [Writer, PrintWriter]
+  - category: jndi-lookup
+    arg_slot: 0
+    method_names: [lookup]

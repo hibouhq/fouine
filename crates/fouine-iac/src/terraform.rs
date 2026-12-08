@@ -378,9 +378,7 @@ fn evaluate_tf_resources(
             }
         }
 
-        let has_wildcard_iam =
-            body.contains("\"*\"") && (body.contains("Action") || body.contains("actions"));
-        attrs.insert("iam_wildcard_action".into(), has_wildcard_iam.to_string());
+        attrs.insert("raw_body".into(), body.to_string());
 
         unit.resources.push(ResourceNode {
             id: format!("{rtype}.{rname}"),

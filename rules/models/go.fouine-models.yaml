@@ -7,9 +7,15 @@ sources:
   - category: http-input
     call_suffixes:
       - .FormValue
+      - .PostFormValue
       - Query().Get
       - .Header.Get
       - .Param
+      - .DefaultQuery
+      - .PostForm
+      - .GetHeader
+      - .QueryParam
+    call_equals: [chi.URLParam]
   - category: http-input
     method_names: [Query]
     receiver_prefixes: [c]
@@ -18,17 +24,25 @@ sources:
 
 sanitizers:
   - category: int-parse
-    call_equals: [strconv.Atoi, strconv.ParseInt]
+    call_equals: [strconv.Atoi, strconv.ParseInt, strconv.ParseUint]
   - category: path-clean
     call_equals: [filepath.Base, filepath.Clean]
+  - category: html-escape
+    call_equals: [html.EscapeString, url.QueryEscape]
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.Query, .Exec, .QueryRow]
+    call_suffixes: [.Query, .Exec, .QueryRow, .QueryContext, .ExecContext, .QueryRowContext, .Raw]
   - category: cmd-exec
     scan_all_args: true
     call_equals: [exec.Command, exec.CommandContext]
   - category: path-traversal
     arg_slot: 0
-    call_equals: [os.ReadFile, os.Open]
+    call_equals: [os.ReadFile, os.Open, os.OpenFile, os.Create, os.WriteFile, os.Remove, os.RemoveAll]
+  - category: ssrf-http
+    arg_slot: 0
+    call_equals: [http.Get, http.Post, http.Head]
+  - category: xss-html
+    arg_slot: 0
+    call_equals: [template.HTML, template.JS, template.URL]

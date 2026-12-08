@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hardened-check-bad
+spec:
+  hostNetwork: true
+  hostPID: true
+  hostIPC: true
+  volumes:
+    - name: node-root
+      hostPath:
+        path: /var/run
+  containers:
+    - name: bad-ctr
+      image: app:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: true
+        readOnlyRootFilesystem: false
+        capabilities:
+          add: ["SYS_ADMIN"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: super-admin-bad
+rules:
+  - apiGroups: ["*"]
+    resources: ["*", "pods/exec"]
+    verbs: ["*", "create"]

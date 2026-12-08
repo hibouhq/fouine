@@ -10,6 +10,10 @@ param_sources:
       - "Path("
       - "Json("
       - "Form("
+      - "web::Query"
+      - "web::Path"
+      - "web::Json"
+      - "web::Form"
 
 sources:
   - category: env-or-cli
@@ -23,11 +27,21 @@ sanitizers:
       - [".parse", "i64"]
       - [".parse", "u64"]
       - [".parse", "usize"]
+      - [".parse", "i32"]
+      - [".parse", "u32"]
+  - category: path-clean
+    call_suffixes: [".file_name"]
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [raw_sql, execute_unprepared]
+    call_suffixes: [raw_sql, execute_unprepared, "diesel::sql_query"]
   - category: cmd-exec
     arg_slot: 0
     call_suffixes: ["Command::new"]
+  - category: path-traversal
+    arg_slot: 0
+    call_suffixes: ["fs::read", "fs::read_to_string", "fs::write", "File::open", "File::create"]
+  - category: ssrf-http
+    arg_slot: 0
+    call_suffixes: ["reqwest::get"]

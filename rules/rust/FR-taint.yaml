@@ -21,3 +21,23 @@ rules:
     sources: [http-input, env-or-cli]
     sinks: [cmd-exec]
     sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: FR022
+    name: rust-path-traversal
+    languages: [rust]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into std::fs file access without path containment (CWE-22).
+    sources: [http-input]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: FR918
+    name: rust-ssrf-reqwest
+    languages: [rust]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound reqwest HTTP request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]

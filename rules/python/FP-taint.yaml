@@ -21,3 +21,33 @@ rules:
     sources: [http-input, env-or-cli]
     sinks: [cmd-exec]
     sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: FP022
+    name: python-path-traversal
+    languages: [python]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into filesystem open/read path without containment (CWE-22).
+    sources: [http-input]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: FP918
+    name: python-ssrf-request
+    languages: [python]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound requests/urllib HTTP request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: FP503
+    name: python-untrusted-deserialization
+    languages: [python]
+    cwe: [CWE-502]
+    severity: ERROR
+    message: Untrusted input flows into pickle/marshal deserialization (CWE-502).
+    sources: [http-input, env-or-cli]
+    sinks: [deserialization]
+    sanitizers: []

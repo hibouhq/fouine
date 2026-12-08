@@ -9,18 +9,33 @@ sources:
       - request.args.get
       - request.form.get
       - request.GET.get
+      - request.POST.get
+      - request.COOKIES.get
+      - request.headers.get
     call_equals: [input]
   - category: env-or-cli
     call_equals: [os.getenv, os.environ.get]
 
 sanitizers:
   - category: int-parse
-    call_equals: [int]
+    call_equals: [int, float]
+  - category: path-clean
+    call_equals: [os.path.basename]
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.execute]
+    call_suffixes: [.execute, .executemany, .raw, .extra]
   - category: cmd-exec
     arg_slot: 0
-    call_equals: [os.system, subprocess.run, subprocess.Popen]
+    call_equals: [os.system, os.popen, subprocess.run, subprocess.Popen, subprocess.call, subprocess.check_output, subprocess.check_call]
+  - category: path-traversal
+    arg_slot: 0
+    call_equals: [open]
+    call_suffixes: [.read_text, .read_bytes]
+  - category: ssrf-http
+    arg_slot: 0
+    call_equals: [requests.get, requests.post, requests.put, requests.request, urllib.request.urlopen]
+  - category: deserialization
+    arg_slot: 0
+    call_equals: [pickle.loads, pickle.load, marshal.loads, shelve.open]

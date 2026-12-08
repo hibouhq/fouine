@@ -23,6 +23,8 @@ pub enum AttrOp {
     EndsWith,
     In,
     Exists,
+    Regex,
+    NotRegex,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,10 @@ impl AttrPredicate {
                 let want_present = self.value != "false";
                 actual.is_some() == want_present
             }
+            AttrOp::Regex => actual
+                .is_some_and(|v| regex::Regex::new(&self.value).is_ok_and(|re| re.is_match(v))),
+            AttrOp::NotRegex => actual
+                .is_none_or(|v| regex::Regex::new(&self.value).is_ok_and(|re| !re.is_match(v))),
         }
     }
 }
@@ -78,6 +84,8 @@ pub struct GraphRuleSpec {
     #[serde(default)]
     pub where_clauses: Vec<AttrPredicate>,
     #[serde(default)]
+    pub where_any: Vec<AttrPredicate>,
+    #[serde(default)]
     pub join: Option<GraphJoinSpec>,
 }
 
@@ -96,6 +104,7 @@ pub fn compile_graph_rule_spec(
         .and_then(|v| v.as_str())
         .map(String::from);
     let where_clauses = parse_predicates(file_label, rule_id, m.get("where"))?;
+    let where_any = parse_predicates(file_label, rule_id, m.get("where_any"))?;
 
     let join = if let Some(j) = m.get("join") {
         let via_edge = req_str(file_label, rule_id, j, "via_edge")?;
@@ -120,6 +129,7 @@ pub fn compile_graph_rule_spec(
         kinds,
         origin_attr,
         where_clauses,
+        where_any,
         join,
     }))
 }
@@ -162,6 +172,8 @@ fn parse_predicates(
             "ends_with" => AttrOp::EndsWith,
             "in" => AttrOp::In,
             "exists" => AttrOp::Exists,
+            "regex" => AttrOp::Regex,
+            "not_regex" => AttrOp::NotRegex,
             other => {
                 return Err(RuleCompileError {
                     code: DiagnosticCode::RuleUnsupportedOp,
@@ -174,6 +186,13 @@ fn parse_predicates(
             .get("value")
             .map(json_scalar_to_string)
             .unwrap_or_default();
+        if matches!(op, AttrOp::Regex | AttrOp::NotRegex) {
+            regex::Regex::new(&value).map_err(|e| RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: file_label.into(),
+                message: format!("invalid regex `{value}` in GraphRule `{rule_id}`: {e}"),
+            })?;
+        }
         let values = extract_string_list(item.get("values"));
         out.push(AttrPredicate {
             attr,
@@ -248,6 +267,11 @@ pub fn evaluate_graph_rules(
                 {
                     continue;
                 }
+                if !spec.where_any.is_empty()
+                    && !spec.where_any.iter().any(|p| p.matches(&res.attributes))
+                {
+                    continue;
+                }
                 if let Some(ref join_spec) = spec.join {
                     let du = res.deployment_unit.as_deref().unwrap_or("");
                     let Some(peers) = by_du.get(du) else {
@@ -265,6 +289,7 @@ pub fn evaluate_graph_rules(
                     .or_else(|| {
                         spec.where_clauses
                             .iter()
+                            .chain(spec.where_any.iter())
                             .find_map(|w| res.attribute_origins.get(&w.attr).cloned())
                     })
                     .or_else(|| res.origin.clone());

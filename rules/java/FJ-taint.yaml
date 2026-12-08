@@ -31,3 +31,33 @@ rules:
     sources: [http-input, env-or-cli]
     sinks: [deserialization]
     sanitizers: []
+  - kind: TaintRule
+    id: FJ918
+    name: java-ssrf-request
+    languages: [java]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound HTTP/URL connection (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: FJ079
+    name: java-reflected-xss
+    languages: [java]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input flows directly into HTTP response writer without HTML escaping (CWE-79).
+    sources: [http-input]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]
+  - kind: TaintRule
+    id: FJ090
+    name: java-jndi-ldap-injection
+    languages: [java]
+    cwe: [CWE-90, CWE-502]
+    severity: ERROR
+    message: Untrusted input flows into JNDI lookup enabling remote class loading or LDAP injection (CWE-90).
+    sources: [http-input, env-or-cli]
+    sinks: [jndi-lookup]
+    sanitizers: []

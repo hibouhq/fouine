@@ -1,0 +1,117 @@
+rules:
+  - id: FG327
+    name: go-weak-cipher
+    languages: [go]
+    severity: ERROR
+    message: Deprecated weak symmetric cipher (DES/RC4) used (CWE-327).
+    metadata:
+      cwe: CWE-327
+    pattern-either:
+      - pattern: des.NewCipher($KEY)
+      - pattern: des.NewTripleDESCipher($KEY)
+      - pattern: rc4.NewCipher($KEY)
+  - id: FG328
+    name: go-weak-hash
+    languages: [go]
+    severity: WARNING
+    message: Cryptographically weak hash algorithm (MD5/SHA-1) used (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - pattern: md5.New()
+      - pattern: md5.Sum($X)
+      - pattern: sha1.New()
+      - pattern: sha1.Sum($X)
+  - id: FG326
+    name: go-deprecated-tls-version
+    languages: [go]
+    severity: ERROR
+    message: Deprecated SSL 3.0 / TLS 1.0 / TLS 1.1 protocol version configured (CWE-327).
+    metadata:
+      cwe: CWE-327
+    pattern-either:
+      - pattern: "MinVersion: tls.VersionSSL30"
+      - pattern: "MinVersion: tls.VersionTLS10"
+      - pattern: "MinVersion: tls.VersionTLS11"
+  - id: FG296
+    name: go-ssh-ignore-host-key
+    languages: [go]
+    severity: ERROR
+    message: SSH client disables host key verification via ssh.InsecureIgnoreHostKey() (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: ssh.InsecureIgnoreHostKey()
+  - id: FG276
+    name: go-world-writable-permissions
+    languages: [go]
+    severity: WARNING
+    message: World-writable 0777 file or directory permissions granted (CWE-732).
+    metadata:
+      cwe: CWE-732
+    pattern-either:
+      - pattern: os.Chmod($P, 0777)
+      - pattern: os.Chmod($P, 0o777)
+      - pattern: os.MkdirAll($P, 0777)
+      - pattern: os.MkdirAll($P, 0o777)
+      - pattern: os.WriteFile($P, $D, 0777)
+      - pattern: os.WriteFile($P, $D, 0o777)
+  - id: FG347
+    name: go-jwt-parse-unverified
+    languages: [go]
+    severity: ERROR
+    message: JWT parsed via ParseUnverified() without verifying signature (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: $P.ParseUnverified(...)
+  - id: FG942
+    name: go-cors-allow-all
+    languages: [go]
+    severity: WARNING
+    message: Permissive CORS cors.AllowAll() exposes endpoints to arbitrary origins (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: cors.AllowAll()
+  - id: FG614
+    name: go-cookie-insecure
+    languages: [go]
+    severity: WARNING
+    message: "HTTP cookie explicitly configured with Secure: false (CWE-614)."
+    metadata:
+      cwe: CWE-614
+    pattern: "Secure: false"
+  - id: FG330
+    name: go-weak-rsa-key-size
+    languages: [go]
+    severity: ERROR
+    message: RSA key size smaller than 2048 bits in rsa.GenerateKey (CWE-327).
+    metadata:
+      cwe: CWE-327
+    patterns:
+      - pattern: rsa.GenerateKey($RAND, $BITS)
+      - metavariable-comparison:
+          comparison: $BITS < 2048
+      - focus-metavariable: $BITS
+  - id: FG676
+    name: go-syscall-exec
+    languages: [go]
+    severity: WARNING
+    message: Direct syscall.Exec replaces process image and bypasses higher-level argument/environment controls (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern: syscall.Exec(...)
+  - id: FG242
+    name: go-cgi-serve
+    languages: [go]
+    severity: WARNING
+    message: Legacy net/http/cgi execution is vulnerable to HTTPoxy and environment injection (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern: cgi.Serve($H)
+  - id: FG319
+    name: go-http-listen-and-serve-plaintext
+    languages: [go]
+    severity: NOTE
+    message: http.ListenAndServe serves cleartext HTTP without server ReadHeaderTimeout protection (CWE-400).
+    metadata:
+      cwe: CWE-400
+    pattern: http.ListenAndServe($ADDR, $H)

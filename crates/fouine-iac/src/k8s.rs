@@ -195,6 +195,27 @@ fn extract_k8s_resource(
                 .unwrap_or(true);
             attributes.insert("automountServiceAccountToken".into(), automount.to_string());
 
+            let host_network = ps
+                .get("hostNetwork")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let host_pid = ps.get("hostPID").and_then(|v| v.as_bool()).unwrap_or(false);
+            let host_ipc = ps.get("hostIPC").and_then(|v| v.as_bool()).unwrap_or(false);
+            let volume_types: Vec<String> = ps
+                .get("volumes")
+                .and_then(|v| v.as_array())
+                .map(|vols| {
+                    vols.iter()
+                        .filter_map(|vol| vol.as_object())
+                        .flat_map(|obj| obj.keys().filter(|k| k.as_str() != "name").cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            attributes.insert("hostNetwork".into(), host_network.to_string());
+            attributes.insert("hostPID".into(), host_pid.to_string());
+            attributes.insert("hostIPC".into(), host_ipc.to_string());
+            attributes.insert("volume_types".into(), volume_types.join(","));
+
             let pod_run_as_non_root = ps
                 .get("securityContext")
                 .and_then(|sc| sc.get("runAsNonRoot"))
@@ -234,33 +255,86 @@ fn extract_k8s_resource(
                             .and_then(|s| s.get("runAsNonRoot"))
                             .and_then(|v| v.as_bool())
                             .or(pod_run_as_non_root);
-                        let c_uid = sc.and_then(|s| s.get("runAsUser")).and_then(|v| v.as_u64());
-                        let runs_as_root = c_non_root == Some(false) || c_uid == Some(0);
-                        c_attrs.insert("runs_as_root".into(), runs_as_root.to_string());
-                        if runs_as_root {
-                            let needle = if c_uid == Some(0) {
-                                "runAsUser: 0"
-                            } else {
-                                "runAsNonRoot: false"
-                            };
-                            if let (_, Some(orig)) =
-                                find_key_span(path, doc_src, doc_offset, needle, provenance)
+                        if let Some(nr) = c_non_root {
+                            c_attrs.insert("runAsNonRoot".into(), nr.to_string());
+                            if !nr
+                                && let (_, Some(orig)) = find_key_span(
+                                    path,
+                                    doc_src,
+                                    doc_offset,
+                                    "runAsNonRoot: false",
+                                    provenance,
+                                )
                             {
-                                c_origins.insert("runs_as_root".into(), orig);
+                                c_origins.insert("runAsNonRoot".into(), orig);
+                            }
+                        }
+                        if let Some(uid) =
+                            sc.and_then(|s| s.get("runAsUser")).and_then(|v| v.as_u64())
+                        {
+                            c_attrs.insert("runAsUser".into(), uid.to_string());
+                            if uid == 0
+                                && let (_, Some(orig)) = find_key_span(
+                                    path,
+                                    doc_src,
+                                    doc_offset,
+                                    "runAsUser: 0",
+                                    provenance,
+                                )
+                            {
+                                c_origins.insert("runAsUser".into(), orig);
                             }
                         }
 
                         if let Some(img) = container.get("image").and_then(|v| v.as_str()) {
                             c_attrs.insert("image".into(), img.to_string());
-                            let mutable_latest =
-                                img.ends_with(":latest") && !img.contains("@sha256:");
-                            c_attrs.insert("mutable_latest_tag".into(), mutable_latest.to_string());
                             if let (_, Some(orig)) =
                                 find_key_span(path, doc_src, doc_offset, img, provenance)
                             {
-                                c_origins.insert("image".into(), orig.clone());
-                                c_origins.insert("mutable_latest_tag".into(), orig);
+                                c_origins.insert("image".into(), orig);
                             }
+                        }
+
+                        if let Some(ape) = sc
+                            .and_then(|s| s.get("allowPrivilegeEscalation"))
+                            .and_then(|v| v.as_bool())
+                        {
+                            c_attrs.insert("allowPrivilegeEscalation".into(), ape.to_string());
+                        }
+
+                        if let Some(ro) = sc
+                            .and_then(|s| s.get("readOnlyRootFilesystem"))
+                            .and_then(|v| v.as_bool())
+                        {
+                            c_attrs.insert("readOnlyRootFilesystem".into(), ro.to_string());
+                        }
+
+                        let caps_add: Vec<String> = sc
+                            .and_then(|s| s.get("capabilities"))
+                            .and_then(|c| c.get("add"))
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_ascii_uppercase))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !caps_add.is_empty() {
+                            c_attrs.insert("capabilities_add".into(), caps_add.join(","));
+                        }
+
+                        let caps_drop: Vec<String> = sc
+                            .and_then(|s| s.get("capabilities"))
+                            .and_then(|c| c.get("drop"))
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_ascii_uppercase))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !caps_drop.is_empty() {
+                            c_attrs.insert("capabilities_drop".into(), caps_drop.join(","));
                         }
 
                         let (_, c_origin) =
@@ -282,27 +356,25 @@ fn extract_k8s_resource(
             }
         }
     } else if kind == "Role" || kind == "ClusterRole" {
-        let mut grants_secrets = false;
+        let mut rule_entries = Vec::new();
         if let Some(rules) = val.get("rules").and_then(|r| r.as_array()) {
             for rule in rules {
-                let resources = rule.get("resources").and_then(|r| r.as_array());
-                let verbs = rule.get("verbs").and_then(|v| v.as_array());
-                let has_secret = resources.is_some_and(|rs| {
-                    rs.iter()
-                        .filter_map(|v| v.as_str())
-                        .any(|r| r == "secrets" || r == "*")
-                });
-                let has_read = verbs.is_some_and(|vs| {
-                    vs.iter()
-                        .filter_map(|v| v.as_str())
-                        .any(|v| matches!(v, "get" | "list" | "watch" | "*"))
-                });
-                if has_secret && has_read {
-                    grants_secrets = true;
+                let res: Vec<&str> = rule
+                    .get("resources")
+                    .and_then(|r| r.as_array())
+                    .map(|rs| rs.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let verbs: Vec<&str> = rule
+                    .get("verbs")
+                    .and_then(|v| v.as_array())
+                    .map(|vs| vs.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                if !res.is_empty() || !verbs.is_empty() {
+                    rule_entries.push(format!("{}|{}", res.join(","), verbs.join(",")));
                 }
             }
         }
-        attributes.insert("grants_secrets_read".into(), grants_secrets.to_string());
+        attributes.insert("rbac_rules".into(), rule_entries.join(";"));
     } else if kind == "RoleBinding" || kind == "ClusterRoleBinding" {
         if let Some(role_ref) = val.get("roleRef") {
             let rk = role_ref

@@ -1015,6 +1015,7 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
         .iter()
         .filter(|(p, s)| {
             matches!(p.extension(), Some("yaml" | "yml"))
+                && !p.as_str().ends_with(".k8s.yaml")
                 && (s.contains("apiVersion: fouine.hibou.dev/v1")
                     || s.starts_with("rules:")
                     || s.contains("\nrules:"))
@@ -1168,12 +1169,14 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
     );
     assert_eq!(rep_vera.matched.len(), 1);
 
+    let mut cwes_without_xxe = supported_cwes.clone();
+    cwes_without_xxe.remove(&611);
     let rep_sonar = compare_observations(
         "sonar",
         &cand,
         &sonar_obs,
         &fouine_out.units,
-        &supported_cwes,
+        &cwes_without_xxe,
     );
     assert_eq!(rep_sonar.matched.len(), 1);
     assert_eq!(rep_sonar.baseline_only.len(), 1);

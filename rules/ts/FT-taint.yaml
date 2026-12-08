@@ -31,3 +31,33 @@ rules:
     sources: [http-input, env-or-cli]
     sinks: [xss-html]
     sanitizers: [html-escape, int-parse]
+  - kind: TaintRule
+    id: FT022
+    name: ts-path-traversal
+    languages: [typescript]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into filesystem read/write or res.sendFile path (CWE-22).
+    sources: [http-input]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: FT918
+    name: ts-ssrf-fetch
+    languages: [typescript]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound fetch/axios HTTP request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: FT601
+    name: ts-open-redirect
+    languages: [typescript]
+    cwe: [CWE-601]
+    severity: WARNING
+    message: Untrusted input flows into HTTP redirect target without allowlist validation (CWE-601).
+    sources: [http-input]
+    sinks: [open-redirect]
+    sanitizers: [int-parse]
