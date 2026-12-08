@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Format, Clippy, Gates 1-7 & Rules Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Wave 1: rustfmt reads source files only (zero target/ lock contention)
+      # while Clippy type-checks and lints the entire workspace.
+      - parallel:
+          - name: Check formatting
+            run: cargo fmt --all -- --check
+
+          - name: Strict Clippy (unsafe_code=forbid, banned HashMap/clocks)
+            run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Pre-build test & CLI binaries once, uncontended, so Wave 2 runs truly in parallel.
+      - name: Compile workspace test and CLI binaries
+        run: |
+          cargo build --locked -p fouine-cli
+          cargo test --locked --workspace --no-run
+
+      # Wave 2: execute pre-built fouine CLI rules verification (no Cargo lock)
+      # in parallel with all 7 verification gates.
+      - parallel:
+          - name: Run unit tests & Verification Gates 1-7
+            run: cargo test --locked --workspace
+
+          - name: Compile & verify Apache-2.0 rule pack
+            run: |
+              ./target/debug/fouine rules compile ./rules -o target/fouine-rules.rpack
+              ./target/debug/fouine rules verify ./rules

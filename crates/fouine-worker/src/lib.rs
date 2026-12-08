@@ -1,0 +1,553 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use fouine_cache::{CacheManifest, LocalCas};
+use fouine_core::{ContentDigest, DetMap, FuelLimits, RepoPath, normalize_newlines};
+use fouine_iac::analyze_iac_workspace;
+use fouine_ir::{ExtractionInput, LanguageFrontend, UnitFacts};
+use fouine_lang_go::GoFrontend;
+use fouine_lang_java::JavaFrontend;
+use fouine_lang_python::PythonFrontend;
+use fouine_lang_rust::RustFrontend;
+use fouine_lang_ts::TypeScriptFrontend;
+use fouine_rules::CompiledRulePack;
+use fouine_sarif::{HibouCoverage, SarifBuildInput, SarifLog, ScanNotification};
+use fouine_scheduler::{BackpressureController, ResourceBudget, WorkItem, run_lpt_stage1};
+use fouine_taint::{
+    Finding, NoopSummaryCache, SummaryCache, SummarySolveStats, SymbolGraph,
+    solve_taint_summaries_with_jobs, stitch_findings,
+};
+
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v1";
+
+#[derive(Clone, Debug)]
+pub struct ScanConfig {
+    pub budget: ResourceBudget,
+    pub limits: FuelLimits,
+    pub cache_dir: Option<PathBuf>,
+    pub scip_index: Option<PathBuf>,
+    pub force_spill: bool,
+    pub debug_disable_prefilter: bool,
+    pub engine_version: String,
+    pub base_commit_sha: Option<String>,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            budget: ResourceBudget {
+                jobs: 4,
+                max_memory_bytes: Some(2 * 1024 * 1024 * 1024),
+            },
+            limits: FuelLimits::default(),
+            cache_dir: None,
+            scip_index: None,
+            force_spill: false,
+            debug_disable_prefilter: false,
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            base_commit_sha: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScanOutput {
+    pub sarif: SarifLog,
+    pub findings: Vec<Finding>,
+    pub notifications: Vec<ScanNotification>,
+    pub units: Vec<UnitFacts>,
+    pub stats: SummarySolveStats,
+    pub recomputed_units: usize,
+    pub cached_units: usize,
+}
+
+/// Deterministic shard assignment (`ADR-006 §3.1`): balances byte volume across `shard_total`
+/// workers with zero coordinator RPC required.
+pub fn consistent_shard(path: &RepoPath, shard_total: usize) -> usize {
+    if shard_total <= 1 {
+        return 0;
+    }
+    let digest = ContentDigest::hash("fouine.shard.v1", &[path.as_str().as_bytes()]);
+    let n = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+    (n as usize) % shard_total
+}
+
+/// Loads all eligible source & IaC files under `root`, normalizing `\r\n` -> `\n` (`ADR-002 §3.2`).
+pub fn load_workspace_files(root: &Path) -> io::Result<DetMap<RepoPath, String>> {
+    let mut out = DetMap::new();
+    walk_dir(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut DetMap<RepoPath, String>) -> io::Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git" | "target" | "node_modules" | ".terraform" | "vendor" | "dist" | "build"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_dir(root, &path, out)?;
+        } else if path.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let Ok(repo_path) = RepoPath::new(rel_str) else {
+                continue;
+            };
+            if is_supported_file(&repo_path)
+                && let Ok(raw) = fs::read(&path)
+            {
+                let normalized = normalize_newlines(&raw);
+                if let Ok(text) = String::from_utf8(normalized) {
+                    out.insert(repo_path, text);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn is_supported_file(path: &RepoPath) -> bool {
+    let fname = path.file_name();
+    if fname == "Dockerfile"
+        || fname.starts_with("Dockerfile.")
+        || fname.ends_with(".Dockerfile")
+        || fname == "Containerfile"
+        || fname.starts_with("Containerfile.")
+        || fname == "Chart.yaml"
+    {
+        return true;
+    }
+    matches!(
+        path.extension(),
+        Some(
+            "java"
+                | "xml"
+                | "go"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "py"
+                | "yaml"
+                | "yml"
+                | "tpl"
+                | "tf"
+                | "tfvars"
+        )
+    )
+}
+
+fn frontend_for_path(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
+    match path.extension()? {
+        "java" | "xml" => Some(Box::new(JavaFrontend)),
+        "go" => Some(Box::new(GoFrontend)),
+        "rs" => Some(Box::new(RustFrontend)),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Box::new(TypeScriptFrontend)),
+        "py" => Some(Box::new(PythonFrontend)),
+        _ => None,
+    }
+}
+
+/// Runs Stage 1 only for shard `shard_index / shard_total`, persisting `UnitFacts` into `cas`.
+pub fn run_worker_stage1_shard(
+    files: &DetMap<RepoPath, String>,
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+    shard_index: usize,
+    shard_total: usize,
+    cas: &LocalCas,
+) -> (Vec<UnitFacts>, usize) {
+    let subset: DetMap<RepoPath, String> = files
+        .iter()
+        .filter(|(p, _)| consistent_shard(p, shard_total) == shard_index)
+        .map(|(p, s)| (p.clone(), s.clone()))
+        .collect();
+
+    let (units, recomputed, _cached) = extract_code_units(&subset, pack, config, Some(cas));
+    (units, recomputed)
+}
+
+/// Executes the full unified two-stage Code + IaC pipeline (`ADR-001`–`ADR-010`) on an
+/// in-memory normalized workspace map, optionally backed by a persistent `LocalCas`.
+pub fn scan_workspace_in_memory(
+    files: &DetMap<RepoPath, String>,
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+) -> ScanOutput {
+    // Normalize CRLF -> LF defensively so LF and CRLF inputs are guaranteed bit-identical!
+    let normalized_files: DetMap<RepoPath, String> = files
+        .iter()
+        .map(|(p, s)| {
+            let norm =
+                String::from_utf8(normalize_newlines(s.as_bytes())).unwrap_or_else(|_| s.clone());
+            (p.clone(), norm)
+        })
+        .collect();
+
+    let local_cas = config.cache_dir.as_ref().map(LocalCas::new);
+    let (mut units, recomputed_units, cached_units) =
+        extract_code_units(&normalized_files, pack, config, local_cas.as_ref());
+
+    let known_ids = pack.known_rule_ids();
+    let mut iac_units = analyze_iac_workspace(&normalized_files, config.limits, Some(&known_ids));
+    units.append(&mut iac_units);
+    apply_cst_rules_to_units(
+        &mut units,
+        &normalized_files,
+        pack,
+        config.debug_disable_prefilter,
+    );
+    units.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let scip_overrides = config
+        .scip_index
+        .as_deref()
+        .map(load_scip_overrides)
+        .unwrap_or_default();
+    let graph =
+        SymbolGraph::build_with_scip(&units, config.limits.max_dispatch_targets, scip_overrides);
+    let prev_digests = local_cas
+        .as_ref()
+        .map(LocalCas::previous_summary_digests)
+        .unwrap_or_default();
+
+    let noop_cache = NoopSummaryCache;
+    let summary_cache: &dyn SummaryCache = match &local_cas {
+        Some(cas) => cas,
+        None => &noop_cache,
+    };
+
+    let stage2_jobs = if config.force_spill {
+        1
+    } else {
+        config.budget.jobs.max(1)
+    };
+    let solved = solve_taint_summaries_with_jobs(
+        &graph,
+        pack.taint_model_pack_digest,
+        config.limits,
+        summary_cache,
+        if prev_digests.is_empty() {
+            None
+        } else {
+            Some(&prev_digests)
+        },
+        stage2_jobs,
+    );
+
+    if let Some(ref cas) = local_cas {
+        let _ = cas.flush_summary_pack();
+        let manifest = CacheManifest {
+            schema_version: 1,
+            commit_sha: config.base_commit_sha.clone(),
+            engine_digest: engine_digest().to_hex(),
+            rulepack_digest: pack.rpack_digest.to_hex(),
+            units: DetMap::new(),
+            summaries: DetMap::new(),
+            unit_pack_refs: cas.read_unit_pack_refs(),
+            summary_pack_ref: cas.read_summary_pack_ref(),
+            signature: None,
+        };
+        let _ = cas.save_manifest("latest", &manifest);
+    }
+
+    let ast_meta = pack.ast_rule_meta();
+    let findings = stitch_findings(
+        &units,
+        &normalized_files,
+        &graph,
+        &solved,
+        &pack.taint_specs,
+        &ast_meta,
+    );
+
+    let mut notifications: Vec<ScanNotification> = Vec::new();
+    for unit in &units {
+        if let Some(reason) = unit.skipped {
+            notifications.push(ScanNotification::FileSkipped {
+                path: unit.path.clone(),
+                reason,
+                detail: format!("File `{}` skipped ({reason:?})", unit.path),
+            });
+        }
+        for (desc_id, detail) in &unit.boundary_notices {
+            notifications.push(ScanNotification::BoundaryUnresolved {
+                descriptor_id: desc_id.clone(),
+                path: unit.path.clone(),
+                detail: detail.clone(),
+            });
+        }
+    }
+    for (path, reason, detail) in &solved.skipped_files {
+        notifications.push(ScanNotification::FileSkipped {
+            path: path.clone(),
+            reason: *reason,
+            detail: detail.clone(),
+        });
+    }
+    notifications.sort();
+    notifications.dedup();
+
+    let coverage = HibouCoverage {
+        mode: if cached_units > 0 || solved.stats.cache_hits > 0 {
+            "incremental-equivalent".into()
+        } else {
+            "full".into()
+        },
+        effective_scope: "full".into(),
+        base_commit_sha: config.base_commit_sha.clone(),
+        base_manifest_digest: None,
+        rulepack_digest: format!("blake3:{}", pack.rpack_digest.to_hex()),
+        total_units: units.len(),
+        recomputed_units,
+        recomputed_sccs: solved.stats.recomputed_sccs,
+        early_cutoff_hits: solved.stats.early_cutoff_hits,
+    };
+
+    let sarif = SarifLog::from_scan(&SarifBuildInput {
+        engine_version: &config.engine_version,
+        engine_digest: engine_digest(),
+        rulepack_digest: pack.rpack_digest,
+        findings: &findings,
+        notifications: &notifications,
+        coverage,
+        execution_successful: true,
+    });
+
+    ScanOutput {
+        sarif,
+        findings,
+        notifications,
+        units,
+        stats: solved.stats,
+        recomputed_units,
+        cached_units,
+    }
+}
+
+/// Scans a directory on disk using `load_workspace_files` + `scan_workspace_in_memory`.
+pub fn scan_directory(
+    root: &Path,
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+) -> io::Result<ScanOutput> {
+    let files = load_workspace_files(root)?;
+    Ok(scan_workspace_in_memory(&files, pack, config))
+}
+
+fn extract_code_units(
+    files: &DetMap<RepoPath, String>,
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+    cas: Option<&LocalCas>,
+) -> (Vec<UnitFacts>, usize, usize) {
+    let known_ids = pack.known_rule_ids();
+    let mut cached_out = Vec::new();
+    let mut work_items: Vec<WorkItem<(String, ContentDigest)>> = Vec::new();
+
+    for (path, src) in files {
+        let Some(frontend) = frontend_for_path(path) else {
+            continue;
+        };
+        let unit_key = UnitFacts::unit_cache_key(
+            ENGINE_IR_VERSION,
+            frontend.grammar_version(),
+            src.as_bytes(),
+        );
+        if let Some(cas) = cas
+            && let Some(hit) = cas.get_unit_facts(unit_key)
+        {
+            cached_out.push(hit);
+            continue;
+        }
+        let cost = (src.len() as u64).saturating_mul(frontend.cost_weight());
+        work_items.push(WorkItem {
+            path: path.clone(),
+            estimated_cost: cost,
+            payload: (src.clone(), unit_key),
+        });
+    }
+
+    let cached_count = cached_out.len();
+    let recomputed_count = work_items.len();
+
+    let max_mem = config
+        .budget
+        .max_memory_bytes
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    let bp = Arc::new(if config.force_spill {
+        BackpressureController::forced_spill(max_mem)
+    } else {
+        BackpressureController::new(max_mem)
+    });
+
+    let extracted = run_lpt_stage1(
+        work_items,
+        config.budget,
+        &bp,
+        |path, (src, key), _arena| {
+            let frontend = frontend_for_path(path).expect("filtered frontend exists");
+            let facts = frontend.extract_unit_facts(&ExtractionInput {
+                path,
+                normalized_source: src,
+                limits: config.limits,
+                known_rule_ids: Some(&known_ids),
+            });
+            (*key, facts)
+        },
+    );
+
+    for (_path, (key, facts)) in extracted {
+        if let Some(cas) = cas {
+            let _ = cas.put_unit_facts(key, &facts);
+        }
+        cached_out.push(facts);
+    }
+    if let Some(cas) = cas
+        && recomputed_count > 0
+    {
+        let _ = cas.flush_unit_pack();
+    }
+
+    cached_out.sort_by(|a, b| a.path.cmp(&b.path));
+    (cached_out, recomputed_count, cached_count)
+}
+
+fn ts_language_for_path(path: &RepoPath) -> Option<(fouine_ir::LanguageId, tree_sitter::Language)> {
+    match path.extension()? {
+        "java" => Some((
+            fouine_ir::LanguageId::Java,
+            fouine_lang_java::tree_sitter_language(),
+        )),
+        "go" => Some((
+            fouine_ir::LanguageId::Go,
+            fouine_lang_go::tree_sitter_language(),
+        )),
+        "rs" => Some((
+            fouine_ir::LanguageId::Rust,
+            fouine_lang_rust::tree_sitter_language(),
+        )),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some((
+            fouine_ir::LanguageId::TypeScript,
+            fouine_lang_ts::tree_sitter_language(path),
+        )),
+        "py" => Some((
+            fouine_ir::LanguageId::Python,
+            fouine_lang_python::tree_sitter_language(),
+        )),
+        _ => None,
+    }
+}
+
+fn apply_cst_rules_to_units(
+    units: &mut [UnitFacts],
+    files: &DetMap<RepoPath, String>,
+    pack: &CompiledRulePack,
+    disable_prefilter: bool,
+) {
+    let has_cst_or_taint = pack
+        .rules
+        .iter()
+        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
+    if !has_cst_or_taint {
+        return;
+    }
+
+    let messages: DetMap<String, String> = pack
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str().to_string(), r.message.clone()))
+        .collect();
+
+    for unit in units.iter_mut() {
+        if unit.skipped.is_some() {
+            continue;
+        }
+        let Some((lang, ts_lang)) = ts_language_for_path(&unit.path) else {
+            continue;
+        };
+        let Some(src) = files.get(&unit.path) else {
+            continue;
+        };
+        let mut parser = tree_sitter::Parser::new();
+        if parser.set_language(&ts_lang).is_err() {
+            continue;
+        }
+        let Some(tree) = parser.parse(src, None) else {
+            continue;
+        };
+        let mut all_matches = pack.match_cst_rules(&tree, lang, src, disable_prefilter);
+        all_matches.extend(pack.match_dynamic_taint_rules(&tree, lang, src));
+        for m in all_matches {
+            let msg = messages
+                .get(m.rule_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
+            unit.ast_findings.push(fouine_ir::AstFindingCandidate {
+                rule_id: m.rule_id.as_str().to_string(),
+                message: msg,
+                callable_qname: format!("<cst:{}>", unit.path),
+                span: m.span,
+                normalized_match: m.normalized_match,
+                origin: None,
+            });
+        }
+        unit.ast_findings.sort();
+        unit.ast_findings.dedup();
+    }
+}
+
+/// Loads optional SCIP exact symbol overrides (`--scip index.scip.json`, `ADR-004 §2.2`).
+pub fn load_scip_overrides(path: &Path) -> DetMap<(RepoPath, u32), fouine_core::CallableId> {
+    let mut out = DetMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return out;
+    };
+    if let Some(entries) = val.get("overrides").and_then(|v| v.as_array()) {
+        for item in entries {
+            if let (Some(src_path), Some(byte_off), Some(target_path), Some(qname), Some(arity)) = (
+                item.get("path").and_then(|v| v.as_str()),
+                item.get("byte_offset").and_then(|v| v.as_u64()),
+                item.get("target_path").and_then(|v| v.as_str()),
+                item.get("target_qname").and_then(|v| v.as_str()),
+                item.get("target_arity").and_then(|v| v.as_u64()),
+            ) && let (Ok(sp), Ok(tp)) = (RepoPath::new(src_path), RepoPath::new(target_path))
+            {
+                let cid = fouine_core::CallableId::new(&tp, qname, arity as u16);
+                out.insert((sp, byte_off as u32), cid);
+            }
+        }
+    }
+    out
+}
+
+pub fn engine_digest() -> ContentDigest {
+    ContentDigest::hash(
+        "fouine.engine.v1",
+        &[
+            ENGINE_IR_VERSION.as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        ],
+    )
+}

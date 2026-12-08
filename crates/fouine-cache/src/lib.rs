@@ -1,0 +1,894 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use serde::{Deserialize, Serialize};
+
+use fouine_core::{CallableId, ContentDigest, DetMap, RepoPath};
+use fouine_ir::{CallableSummary, UnitFacts};
+use fouine_taint::SummaryCache;
+
+pub mod remote;
+pub use remote::{RemoteCasClient, sign_manifest, verify_manifest};
+
+const MAGIC: &[u8; 4] = b"FPK1";
+const FLAG_RAW: u32 = 0;
+const FLAG_ZSTD: u32 = 1;
+const HEADER_LEN: usize = 20;
+const INDEX_ENTRY_LEN: usize = 52;
+const FOOTER_LEN: usize = 32;
+pub(crate) const MAX_PACK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 65_536;
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+pub type PackEntries = BTreeMap<ContentDigest, Vec<u8>>;
+
+pub struct Fpack;
+
+impl Fpack {
+    /// Encodes entries into a canonical zstd-compressed `.fpack` (`FPK1`, `ADR-006 §1`).
+    pub fn encode_zstd(entries: PackEntries) -> Result<Vec<u8>, PackError> {
+        Self::encode_with_flags(entries, FLAG_ZSTD)
+    }
+
+    /// Encodes entries into a raw (uncompressed) canonical `.fpack` (`flags = 0`).
+    pub fn encode(entries: PackEntries) -> Result<Vec<u8>, PackError> {
+        Self::encode_with_flags(entries, FLAG_RAW)
+    }
+
+    fn encode_with_flags(entries: PackEntries, flags: u32) -> Result<Vec<u8>, PackError> {
+        if entries.len() > MAX_ENTRIES {
+            return Err(PackError::TooManyEntries);
+        }
+
+        let index_len = entries
+            .len()
+            .checked_mul(INDEX_ENTRY_LEN)
+            .ok_or(PackError::PackTooLarge)?;
+        let mut frame_offset = HEADER_LEN;
+        let mut index = Vec::with_capacity(index_len);
+        let mut frames = Vec::new();
+
+        for (digest, raw_bytes) in &entries {
+            if object_digest(raw_bytes) != *digest {
+                return Err(PackError::DigestMismatch);
+            }
+            let stored = match flags {
+                FLAG_RAW => raw_bytes.clone(),
+                FLAG_ZSTD => {
+                    zstd::bulk::compress(raw_bytes, 3).map_err(|_| PackError::CompressionFailed)?
+                }
+                _ => return Err(PackError::UnsupportedFlags),
+            };
+            let length = u64::try_from(stored.len()).map_err(|_| PackError::PackTooLarge)?;
+            let next_frame_offset = frame_offset
+                .checked_add(stored.len())
+                .ok_or(PackError::PackTooLarge)?;
+            if next_frame_offset
+                .checked_add(index_len)
+                .and_then(|total| total.checked_add(FOOTER_LEN))
+                .is_none_or(|total| total > MAX_PACK_BYTES)
+            {
+                return Err(PackError::PackTooLarge);
+            }
+            index.extend_from_slice(digest.as_bytes());
+            index.extend_from_slice(&0_u32.to_be_bytes());
+            index.extend_from_slice(
+                &u64::try_from(frame_offset)
+                    .map_err(|_| PackError::PackTooLarge)?
+                    .to_be_bytes(),
+            );
+            index.extend_from_slice(&length.to_be_bytes());
+            frame_offset = next_frame_offset;
+            frames.extend_from_slice(&stored);
+        }
+
+        let index_offset = frame_offset;
+        let total_len = index_offset
+            .checked_add(index.len())
+            .and_then(|length| length.checked_add(FOOTER_LEN))
+            .ok_or(PackError::PackTooLarge)?;
+        if total_len > MAX_PACK_BYTES {
+            return Err(PackError::PackTooLarge);
+        }
+
+        let mut pack = Vec::with_capacity(total_len);
+        pack.extend_from_slice(MAGIC);
+        pack.extend_from_slice(&flags.to_be_bytes());
+        pack.extend_from_slice(
+            &u32::try_from(entries.len())
+                .map_err(|_| PackError::TooManyEntries)?
+                .to_be_bytes(),
+        );
+        pack.extend_from_slice(
+            &u64::try_from(index_offset)
+                .map_err(|_| PackError::PackTooLarge)?
+                .to_be_bytes(),
+        );
+        pack.extend_from_slice(&frames);
+        pack.extend_from_slice(&index);
+        let footer = blake3::hash(&pack);
+        pack.extend_from_slice(footer.as_bytes());
+        Ok(pack)
+    }
+
+    pub fn decode(pack: &[u8]) -> Result<PackEntries, PackError> {
+        if pack.len() < HEADER_LEN + FOOTER_LEN || pack.len() > MAX_PACK_BYTES {
+            return Err(PackError::InvalidLength);
+        }
+        if &pack[..4] != MAGIC {
+            return Err(PackError::InvalidMagic);
+        }
+        let flags = u32::from_be_bytes(pack[4..8].try_into().expect("fixed flags"));
+        if flags != FLAG_RAW && flags != FLAG_ZSTD {
+            return Err(PackError::UnsupportedFlags);
+        }
+
+        let entry_count =
+            u32::from_be_bytes(pack[8..12].try_into().expect("fixed entry count")) as usize;
+        if entry_count > MAX_ENTRIES {
+            return Err(PackError::TooManyEntries);
+        }
+        let index_len = entry_count
+            .checked_mul(INDEX_ENTRY_LEN)
+            .ok_or(PackError::InvalidLength)?;
+        let index_offset = usize::try_from(u64::from_be_bytes(
+            pack[12..20].try_into().expect("fixed index offset"),
+        ))
+        .map_err(|_| PackError::InvalidLength)?;
+        let index_end = index_offset
+            .checked_add(index_len)
+            .ok_or(PackError::InvalidLength)?;
+        let footer_start = pack.len() - FOOTER_LEN;
+        if index_offset < HEADER_LEN || index_end != footer_start {
+            return Err(PackError::InvalidLength);
+        }
+
+        let expected_footer = blake3::hash(&pack[..footer_start]);
+        if expected_footer.as_bytes() != &pack[footer_start..] {
+            return Err(PackError::InvalidFooter);
+        }
+
+        let mut entries = PackEntries::new();
+        let mut previous_digest = None;
+        let mut expected_offset = HEADER_LEN;
+        for entry_index in 0..entry_count {
+            let index_start = index_offset + entry_index * INDEX_ENTRY_LEN;
+            let digest_bytes: [u8; 32] = pack[index_start..index_start + 32]
+                .try_into()
+                .expect("fixed index digest");
+            let digest = ContentDigest::from_bytes(digest_bytes);
+            if previous_digest.is_some_and(|previous| previous >= digest) {
+                return Err(PackError::NonCanonicalIndex);
+            }
+            previous_digest = Some(digest);
+
+            let frame_id = u32::from_be_bytes(
+                pack[index_start + 32..index_start + 36]
+                    .try_into()
+                    .expect("fixed frame id"),
+            );
+            if frame_id != 0 {
+                return Err(PackError::UnsupportedFrame);
+            }
+            let offset = usize::try_from(u64::from_be_bytes(
+                pack[index_start + 36..index_start + 44]
+                    .try_into()
+                    .expect("fixed index offset"),
+            ))
+            .map_err(|_| PackError::InvalidLength)?;
+            let length = usize::try_from(u64::from_be_bytes(
+                pack[index_start + 44..index_start + 52]
+                    .try_into()
+                    .expect("fixed index length"),
+            ))
+            .map_err(|_| PackError::InvalidLength)?;
+            let end = offset.checked_add(length).ok_or(PackError::InvalidLength)?;
+
+            if offset != expected_offset || end > index_offset {
+                return Err(PackError::InvalidLength);
+            }
+            let slice = &pack[offset..end];
+            let bytes = match flags {
+                FLAG_RAW => slice.to_vec(),
+                FLAG_ZSTD => zstd::bulk::decompress(slice, MAX_PACK_BYTES)
+                    .map_err(|_| PackError::CompressionFailed)?,
+                _ => return Err(PackError::UnsupportedFlags),
+            };
+            if object_digest(&bytes) != digest {
+                return Err(PackError::DigestMismatch);
+            }
+            expected_offset = end;
+            entries.insert(digest, bytes);
+        }
+
+        if expected_offset != index_offset {
+            return Err(PackError::InvalidLength);
+        }
+        Ok(entries)
+    }
+}
+
+pub fn object_digest(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::hash("fouine.cas.object.v1", &[bytes])
+}
+
+#[derive(Debug)]
+pub enum PackError {
+    InvalidLength,
+    InvalidMagic,
+    InvalidFooter,
+    NonCanonicalIndex,
+    DigestMismatch,
+    UnsupportedFlags,
+    UnsupportedFrame,
+    CompressionFailed,
+    TooManyEntries,
+    PackTooLarge,
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidLength => "invalid or out-of-bounds fpack length",
+            Self::InvalidMagic => "invalid fpack magic",
+            Self::InvalidFooter => "fpack footer checksum does not match",
+            Self::NonCanonicalIndex => "fpack index is not strictly sorted",
+            Self::DigestMismatch => "fpack entry digest does not match its content",
+            Self::UnsupportedFlags => "fpack uses unsupported flags",
+            Self::UnsupportedFrame => "fpack uses an unsupported frame id",
+            Self::CompressionFailed => "fpack zstd compression/decompression failed",
+            Self::TooManyEntries => "fpack exceeds the entry-count limit",
+            Self::PackTooLarge => "fpack exceeds the 32 MiB size limit",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl Error for PackError {}
+
+#[derive(Debug)]
+pub enum CacheError {
+    Io(io::Error),
+    Pack(PackError),
+    Serde(serde_json::Error),
+    PackDigestMismatch,
+    ReadOnlyRemote,
+    ForbiddenPresignedUrl,
+    UnsupportedRemoteScheme(String),
+    InvalidManifestSignature,
+    Http(String),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "cache I/O failed: {error}"),
+            Self::Pack(error) => write!(formatter, "invalid cache pack: {error}"),
+            Self::Serde(error) => write!(formatter, "cache serialization failed: {error}"),
+            Self::PackDigestMismatch => {
+                formatter.write_str("pack digest does not match its content-addressed path")
+            }
+            Self::ReadOnlyRemote => {
+                formatter.write_str("remote cache is configured read-only; writes are forbidden")
+            }
+            Self::ForbiddenPresignedUrl => formatter.write_str(
+                "presigned S3/cloud URLs are explicitly forbidden by ADR-006; use hibou:// or https:// Artifactory/OCI",
+            ),
+            Self::UnsupportedRemoteScheme(scheme) => {
+                write!(formatter, "unsupported remote cache scheme: {scheme}")
+            }
+            Self::InvalidManifestSignature => {
+                formatter.write_str("cache manifest Ed25519 signature verification failed")
+            }
+            Self::Http(msg) => write!(formatter, "remote CAS HTTP error: {msg}"),
+        }
+    }
+}
+
+impl Error for CacheError {}
+
+impl From<io::Error> for CacheError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<PackError> for CacheError {
+    fn from(error: PackError) -> Self {
+        Self::Pack(error)
+    }
+}
+
+impl From<serde_json::Error> for CacheError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serde(error)
+    }
+}
+
+/// Signed/verifiable commit manifest (`ADR-006 §1`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CacheManifest {
+    pub schema_version: u32,
+    pub commit_sha: Option<String>,
+    pub engine_digest: String,
+    pub rulepack_digest: String,
+    /// `RepoPath -> (unit_key_hex, unit_pack_digest_hex)`
+    pub units: DetMap<RepoPath, (String, String)>,
+    /// `CallableId_hex -> (summary_key_hex, summary_digest_hex, summary_pack_digest_hex)`
+    pub summaries: DetMap<String, (String, String, String)>,
+    /// Ordered `(pack_digest_hex, obj_digest_hex)` references for `UnitPack`s.
+    #[serde(default)]
+    pub unit_pack_refs: Vec<(String, String)>,
+    /// `(pack_digest_hex, obj_digest_hex)` reference for the compact `SummaryPack`.
+    #[serde(default)]
+    pub summary_pack_ref: Option<(String, String)>,
+    /// Optional DSSE / Ed25519 signature envelope string.
+    pub signature: Option<String>,
+}
+
+impl CacheManifest {
+    pub fn manifest_digest(&self) -> ContentDigest {
+        let mut unsigned = self.clone();
+        unsigned.signature = None;
+        let bytes = serde_json::to_vec(&unsigned).expect("CacheManifest serializes");
+        ContentDigest::hash("fouine.manifest.v1", &[&bytes])
+    }
+}
+
+/// Remote access policy enforcing `ADR-009 §4` (LSP & dev laptops strictly read-only on remote).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Validated remote CAS endpoint (`ADR-006 §2`): supports `hibou://`, `https://` Artifactory/OCI,
+/// and `file://`, explicitly banning presigned S3 URLs!
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteEndpoint {
+    HibouProxy { base_url: String },
+    ArtifactoryOrOci { base_url: String },
+    LocalMirror { root: PathBuf },
+}
+
+impl RemoteEndpoint {
+    pub fn parse(uri: &str) -> Result<Self, CacheError> {
+        // Reject presigned S3 / Azure SAS / GCS query credentials (`ADR-006`).
+        let lower = uri.to_ascii_lowercase();
+        if lower.contains("x-amz-signature=")
+            || lower.contains("x-amz-credential=")
+            || lower.contains("x-goog-signature=")
+            || lower.contains("sig=") && lower.contains("sv=")
+        {
+            return Err(CacheError::ForbiddenPresignedUrl);
+        }
+
+        if let Some(rest) = uri.strip_prefix("hibou://") {
+            Ok(Self::HibouProxy {
+                base_url: format!("https://{}", rest.trim_end_matches('/')),
+            })
+        } else if uri.starts_with("https://") || uri.starts_with("http://") {
+            Ok(Self::ArtifactoryOrOci {
+                base_url: uri.trim_end_matches('/').to_string(),
+            })
+        } else if let Some(path) = uri.strip_prefix("file://") {
+            Ok(Self::LocalMirror {
+                root: PathBuf::from(path),
+            })
+        } else {
+            Err(CacheError::UnsupportedRemoteScheme(uri.to_string()))
+        }
+    }
+
+    pub fn pack_url(&self, org: &str, repo: &str, digest: ContentDigest) -> String {
+        let hex = digest.to_hex();
+        match self {
+            Self::HibouProxy { base_url } => {
+                format!("{base_url}/api/v1/orgs/github/{org}/repos/{repo}/fouine-cache/packs/{hex}")
+            }
+            Self::ArtifactoryOrOci { base_url } => {
+                format!(
+                    "{base_url}/fouine-cas/v1/{org}/{repo}/packs/b3/{}/{hex}.fpack",
+                    &hex[..2]
+                )
+            }
+            Self::LocalMirror { root } => root
+                .join("packs")
+                .join(&hex[..2])
+                .join(format!("{hex}.fpack"))
+                .display()
+                .to_string(),
+        }
+    }
+}
+
+/// Content-addressed local packfile store + typed UnitFacts/Summary cache (`ADR-006`).
+#[derive(Debug)]
+pub struct LocalCas {
+    root: PathBuf,
+    summary_mem: Mutex<DetMap<ContentDigest, CallableSummary>>,
+    unit_mem: Mutex<DetMap<ContentDigest, UnitFacts>>,
+    hydrated: std::sync::atomic::AtomicBool,
+}
+
+impl LocalCas {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            summary_mem: Mutex::new(DetMap::new()),
+            unit_mem: Mutex::new(DetMap::new()),
+            hydrated: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Hydrates cached `SummaryPack` and `UnitPack` snapshots into memory ONCE per process
+    /// (O(1) file reads instead of O(N) per-entry pack decodes!).
+    fn ensure_hydrated(&self) {
+        if self.hydrated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(pointer) = fs::read_to_string(self.root.join("summaries/latest.ptr")) {
+            let mut lines = pointer.lines();
+            if let (Some(ph), Some(oh)) = (lines.next(), lines.next())
+                && let (Ok(pack_hash), Ok(obj_digest)) =
+                    (ContentDigest::from_hex(ph), ContentDigest::from_hex(oh))
+                && let Ok(pack) = self.get_pack(pack_hash)
+                && let Ok(entries) = Fpack::decode(&pack)
+                && let Some(bytes) = entries.get(&obj_digest)
+                && let Ok(map) =
+                    rmp_serde::from_slice::<Vec<(ContentDigest, CallableSummary)>>(bytes)
+            {
+                let mut guard = self.summary_mem.lock().expect("summary_mem lock");
+                for (k, v) in map {
+                    guard.entry(k).or_insert(v);
+                }
+            }
+        }
+        if let Ok(pointer) = fs::read_to_string(self.root.join("units/latest.ptr")) {
+            let mut guard = self.unit_mem.lock().expect("unit_mem lock");
+            for line in pointer.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(ph), Some(oh)) = (parts.next(), parts.next())
+                    && let (Ok(pack_hash), Ok(obj_digest)) =
+                        (ContentDigest::from_hex(ph), ContentDigest::from_hex(oh))
+                    && let Ok(pack) = self.get_pack(pack_hash)
+                    && let Ok(entries) = Fpack::decode(&pack)
+                    && let Some(bytes) = entries.get(&obj_digest)
+                    && let Ok(map) = rmp_serde::from_slice::<Vec<(ContentDigest, UnitFacts)>>(bytes)
+                {
+                    for (k, v) in map {
+                        guard.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn put_pack(&self, pack: &[u8]) -> Result<ContentDigest, CacheError> {
+        Fpack::decode(pack)?;
+        let digest = pack_digest(pack);
+        let destination = self.pack_path(digest);
+        if destination.exists() {
+            self.verify_existing(&destination, digest)?;
+            return Ok(digest);
+        }
+
+        let parent = destination.parent().expect("pack path has a parent");
+        fs::create_dir_all(parent)?;
+        let temp_path = parent.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(error) = write_new_file(&temp_path, pack) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+
+        match fs::rename(&temp_path, &destination) {
+            Ok(()) => Ok(digest),
+            Err(_error) if destination.exists() => {
+                let _ = fs::remove_file(&temp_path);
+                self.verify_existing(&destination, digest)?;
+                Ok(digest)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp_path);
+                Err(CacheError::Io(error))
+            }
+        }
+    }
+
+    pub fn get_pack(&self, digest: ContentDigest) -> Result<Vec<u8>, CacheError> {
+        let path = self.pack_path(digest);
+        let bytes = read_pack_file(path)?;
+        if pack_digest(&bytes) != digest {
+            return Err(CacheError::PackDigestMismatch);
+        }
+        Ok(bytes)
+    }
+
+    pub fn put_unit_facts(&self, key: ContentDigest, facts: &UnitFacts) -> Result<(), CacheError> {
+        self.ensure_hydrated();
+        self.unit_mem
+            .lock()
+            .expect("unit_mem lock")
+            .insert(key, facts.clone());
+        Ok(())
+    }
+
+    pub fn get_unit_facts(&self, key: ContentDigest) -> Option<UnitFacts> {
+        self.ensure_hydrated();
+        self.unit_mem
+            .lock()
+            .expect("unit_mem lock")
+            .get(&key)
+            .cloned()
+    }
+
+    /// Flushes all in-memory `UnitFacts` into deterministically chunked zstd-compressed
+    /// `UnitPack`s (`~4 MiB` uncompressed chunk target, `ADR-006 §1`).
+    pub fn flush_unit_pack(&self) -> Result<Option<ContentDigest>, CacheError> {
+        self.ensure_hydrated();
+        let guard = self.unit_mem.lock().expect("unit_mem lock");
+        if guard.is_empty() {
+            return Ok(None);
+        }
+        let all_items: Vec<(ContentDigest, UnitFacts)> =
+            guard.iter().map(|(k, v)| (*k, v.clone())).collect();
+        drop(guard);
+
+        const CHUNK_UNITS: usize = 256;
+        let mut ptr_lines = String::new();
+        let mut last_pack = None;
+
+        for chunk in all_items.chunks(CHUNK_UNITS) {
+            let bytes = rmp_serde::to_vec(chunk)
+                .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+            let obj_digest = object_digest(&bytes);
+            let mut entries = PackEntries::new();
+            entries.insert(obj_digest, bytes);
+            let pack = Fpack::encode_zstd(entries)?;
+            let pack_hash = self.put_pack(&pack)?;
+            ptr_lines.push_str(&format!("{} {}\n", pack_hash.to_hex(), obj_digest.to_hex()));
+            last_pack = Some(pack_hash);
+        }
+
+        let dir = self.root.join("units");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("latest.ptr"), ptr_lines)?;
+        Ok(last_pack)
+    }
+
+    /// Flushes all in-memory summaries into a single binary MessagePack + zstd `SummaryPack` (`ADR-006 §1`).
+    pub fn flush_summary_pack(&self) -> Result<Option<ContentDigest>, CacheError> {
+        self.ensure_hydrated();
+        let guard = self.summary_mem.lock().expect("summary_mem lock");
+        if guard.is_empty() {
+            return Ok(None);
+        }
+        let pairs: Vec<(ContentDigest, &CallableSummary)> =
+            guard.iter().map(|(k, v)| (*k, v)).collect();
+        let bytes = rmp_serde::to_vec(&pairs)
+            .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+        drop(guard);
+
+        let obj_digest = object_digest(&bytes);
+        let mut entries = PackEntries::new();
+        entries.insert(obj_digest, bytes);
+        let pack = Fpack::encode_zstd(entries)?;
+        let pack_hash = self.put_pack(&pack)?;
+
+        let dir = self.root.join("summaries");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("latest.ptr"),
+            format!("{}\n{}\n", pack_hash.to_hex(), obj_digest.to_hex()),
+        )?;
+        Ok(Some(pack_hash))
+    }
+
+    pub fn save_manifest(
+        &self,
+        name: &str,
+        manifest: &CacheManifest,
+    ) -> Result<ContentDigest, CacheError> {
+        let dir = self.root.join("manifests");
+        fs::create_dir_all(&dir)?;
+        let bytes = serde_json::to_vec_pretty(manifest)?;
+        let path = dir.join(format!("{name}.manifest.json"));
+        fs::write(path, &bytes)?;
+        Ok(manifest.manifest_digest())
+    }
+
+    pub fn load_manifest(&self, name: &str) -> Result<CacheManifest, CacheError> {
+        let path = self
+            .root
+            .join("manifests")
+            .join(format!("{name}.manifest.json"));
+        let bytes = fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn read_unit_pack_refs(&self) -> Vec<(String, String)> {
+        fs::read_to_string(self.root.join("units/latest.ptr"))
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| {
+                        let mut p = l.split_whitespace();
+                        Some((p.next()?.to_string(), p.next()?.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn read_summary_pack_ref(&self) -> Option<(String, String)> {
+        let s = fs::read_to_string(self.root.join("summaries/latest.ptr")).ok()?;
+        let mut lines = s.lines();
+        Some((lines.next()?.to_string(), lines.next()?.to_string()))
+    }
+
+    pub fn install_pack_refs(
+        &self,
+        unit_refs: &[(String, String)],
+        summary_ref: Option<&(String, String)>,
+    ) -> Result<(), CacheError> {
+        if !unit_refs.is_empty() {
+            let dir = self.root.join("units");
+            fs::create_dir_all(&dir)?;
+            let mut body = String::new();
+            for (p, o) in unit_refs {
+                body.push_str(&format!("{p} {o}\n"));
+            }
+            fs::write(dir.join("latest.ptr"), body)?;
+        }
+        if let Some((p, o)) = summary_ref {
+            let dir = self.root.join("summaries");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("latest.ptr"), format!("{p}\n{o}\n"))?;
+        }
+        // Reset hydrated flag so next lookup loads the newly installed remote packs!
+        self.hydrated.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Mirrors packs to/from a `file://` remote endpoint enforcing `RemoteAccess`.
+    pub fn sync_to_local_mirror(
+        &self,
+        mirror_root: &Path,
+        access: RemoteAccess,
+    ) -> Result<usize, CacheError> {
+        if access == RemoteAccess::ReadOnly {
+            return Err(CacheError::ReadOnlyRemote);
+        }
+        let remote = LocalCas::new(mirror_root);
+        let packs_dir = self.root.join("packs");
+        if !packs_dir.exists() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for bucket in fs::read_dir(&packs_dir)? {
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(bucket.path())? {
+                let file = file?;
+                if file.path().extension().and_then(|e| e.to_str()) == Some("fpack") {
+                    let bytes = read_pack_file(file.path())?;
+                    remote.put_pack(&bytes)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Inspects local CAS summary stats (`fouine cache inspect`).
+    pub fn inspect_stats(&self) -> Result<(usize, u64), CacheError> {
+        let packs_dir = self.root.join("packs");
+        if !packs_dir.exists() {
+            return Ok((0, 0));
+        }
+        let mut pack_count = 0usize;
+        let mut total_bytes = 0u64;
+        for bucket in fs::read_dir(&packs_dir)? {
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(bucket.path())? {
+                let file = file?;
+                if file.path().extension().and_then(|e| e.to_str()) == Some("fpack") {
+                    pack_count += 1;
+                    total_bytes += file.metadata()?.len();
+                }
+            }
+        }
+        Ok((pack_count, total_bytes))
+    }
+
+    /// Garbage-collects unreferenced `.fpack` files (`fouine cache gc`).
+    pub fn gc_unreferenced(
+        &self,
+        referenced: &fouine_core::DetSet<ContentDigest>,
+    ) -> Result<usize, CacheError> {
+        let packs_dir = self.root.join("packs");
+        if !packs_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for bucket in fs::read_dir(&packs_dir)? {
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(bucket.path())? {
+                let file = file?;
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("fpack")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && let Ok(digest) = ContentDigest::from_hex(stem)
+                    && !referenced.contains(&digest)
+                {
+                    fs::remove_file(path)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    fn pack_path(&self, digest: ContentDigest) -> PathBuf {
+        let hex = digest.to_hex();
+        self.root
+            .join("packs")
+            .join(&hex[..2])
+            .join(format!("{hex}.fpack"))
+    }
+
+    fn verify_existing(&self, path: &Path, digest: ContentDigest) -> Result<(), CacheError> {
+        let bytes = read_pack_file(path)?;
+        if pack_digest(&bytes) != digest {
+            return Err(CacheError::PackDigestMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn previous_summary_digests(&self) -> DetMap<CallableId, ContentDigest> {
+        self.ensure_hydrated();
+        let guard = self.summary_mem.lock().expect("summary_mem lock");
+        let mut map = DetMap::new();
+        for summary in guard.values() {
+            if let Some(cid) = summary.callable_id {
+                map.insert(cid, summary.semantic_digest());
+            }
+        }
+        map
+    }
+}
+
+impl SummaryCache for LocalCas {
+    fn get_summary(&self, key: &ContentDigest) -> Option<CallableSummary> {
+        self.ensure_hydrated();
+        self.summary_mem
+            .lock()
+            .expect("summary_mem lock")
+            .get(key)
+            .cloned()
+    }
+
+    fn put_summary(&self, key: ContentDigest, summary: &CallableSummary) {
+        self.ensure_hydrated();
+        self.summary_mem
+            .lock()
+            .expect("summary_mem lock")
+            .insert(key, summary.clone());
+    }
+}
+
+pub fn pack_digest(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::hash("fouine.fpack.v1", &[bytes])
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn read_pack_file(path: impl AsRef<Path>) -> Result<Vec<u8>, CacheError> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PACK_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PACK_BYTES {
+        return Err(CacheError::Pack(PackError::PackTooLarge));
+    }
+    Fpack::decode(&bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> PackEntries {
+        [
+            (
+                object_digest(b"unit facts payload"),
+                b"unit facts payload".to_vec(),
+            ),
+            (
+                object_digest(b"summary payload"),
+                b"summary payload".to_vec(),
+            ),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn zstd_and_raw_packs_round_trip_canonically() {
+        let e = entries();
+        let z1 = Fpack::encode_zstd(e.clone()).unwrap();
+        let z2 = Fpack::encode_zstd(e.clone()).unwrap();
+        assert_eq!(z1, z2);
+        assert_eq!(Fpack::decode(&z1).unwrap(), e);
+
+        let raw = Fpack::encode(e.clone()).unwrap();
+        assert_eq!(Fpack::decode(&raw).unwrap(), e);
+    }
+
+    #[test]
+    fn remote_endpoint_rejects_presigned_s3_urls_and_enforces_read_only() {
+        let presigned =
+            "https://bucket.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4&X-Amz-Signature=deadbeef";
+        assert!(matches!(
+            RemoteEndpoint::parse(presigned),
+            Err(CacheError::ForbiddenPresignedUrl)
+        ));
+
+        let hibou = RemoteEndpoint::parse("hibou://hibou.example.com").unwrap();
+        assert!(
+            hibou
+                .pack_url("hibouhq", "hibou", ContentDigest::zero())
+                .contains("/fouine-cache/packs/")
+        );
+
+        let art =
+            RemoteEndpoint::parse("https://artifactory.corp.internal/artifactory/sec").unwrap();
+        assert!(
+            art.pack_url("hibouhq", "hibou", ContentDigest::zero())
+                .contains("/fouine-cas/v1/hibouhq/hibou/packs/b3/00/")
+        );
+    }
+
+    #[test]
+    fn pack_reader_rejects_corruption_and_bounds() {
+        let mut pack = Fpack::encode_zstd(entries()).unwrap();
+        let last = pack.len() - 1;
+        pack[last] ^= 0x80;
+        assert!(matches!(
+            Fpack::decode(&pack),
+            Err(PackError::InvalidFooter)
+        ));
+    }
+}

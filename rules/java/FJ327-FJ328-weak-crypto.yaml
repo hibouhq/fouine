@@ -1,0 +1,23 @@
+rules:
+  - id: FJ327
+    languages: [java]
+    severity: ERROR
+    message: Weak RSA key size (< 2048 bits) in KeyPairGenerator.initialize (CWE-327).
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+    patterns:
+      - pattern: $GEN.initialize($BITS)
+      - metavariable-comparison:
+          comparison: $BITS < 2048
+      - focus-metavariable: $BITS
+  - id: FJ328
+    languages: [java]
+    severity: ERROR
+    message: Weak cryptographic hash algorithm (MD5/SHA-1) in MessageDigest.getInstance (CWE-328).
+    metadata:
+      cwe: "CWE-328: Use of Weak Hash"
+    patterns:
+      - pattern: MessageDigest.getInstance($ALG)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: "^(MD5|SHA-?1)$"

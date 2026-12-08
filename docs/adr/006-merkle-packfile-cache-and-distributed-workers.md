@@ -43,6 +43,11 @@ Packfile (.fpack, content-addressed by BLAKE3 of its canonical uncompressed inde
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
+**Implementation note:** `fouine-cache` implements `FPK1` with both `zstd`-compressed (`flags = 1`)
+and raw (`flags = 0`) frames, strict 32 MiB read bounds, `LocalCas` `UnitFacts` + `SummaryPack`
+persistence, `CacheManifest`, `file://` mirror sync enforcing `RemoteAccess::ReadOnly`, and
+`RemoteEndpoint` validation for `hibou://` and `https://` Artifactory/OCI (rejecting presigned S3 URLs).
+
 - **`SummaryPack` vs. `UnitPack` separation:**
   - **`SummaryPack`s** hold compact `CallableSummary` + `SymbolDecl` records. For an
     entire 2M-LOC Java monorepo, **all 180,000 summaries compress into a single `~3–6 MiB`

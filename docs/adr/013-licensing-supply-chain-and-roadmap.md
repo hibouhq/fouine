@@ -37,9 +37,8 @@ Accepted (2026-12-07).
    `if licensed` code paths. Contributions use **DCO sign-off (`Signed-off-by:`)** with no
    CLA, so no single party can relicense the project proprietary later.
 2. **`MPL-2.0` for `fouine` Engine Crates & Binary ([`LICENSE`](../../LICENSE)):**
-   All engine, frontend, cache, scheduler, worker, LSP, bench, and CLI crates (`crates/*`,
-   except schema/contract definitions below) are licensed under the **Mozilla Public
-   License 2.0 (`MPL-2.0`)**:
+   All workspace crates (`crates/*`) and the `fouine` binary are licensed under the
+   **Mozilla Public License 2.0 (`MPL-2.0`)**:
    - **File-level copyleft built for static compilation:** Any commercial vendor or fork
      that modifies `fouine`'s `.rs` files (e.g., improving Java DI taint, `FlowIR`, or
      span-preserving Helm rendering) must publish those modified files under `MPL-2.0`,
@@ -48,10 +47,9 @@ Accepted (2026-12-07).
      for IDE extensions (`fouine lsp`) and CI pipelines without AGPL exception battles.
    - **Explicit patent grant & patent retaliation:** Protects contributors and adopters
      against legacy static-analysis patent assertion.
-3. **`Apache-2.0` for First-Party Rules, Models & Schema Contracts ([`rules/LICENSE`](../../rules/LICENSE)):**
-   Every YAML/native rule, framework taint model (`rules/**` / `fouine-rules`), test
-   fixture, and SARIF/report schema contract (`crates/fouine-sarif`, carrying its own
-   crate-local `LICENSE`) is licensed under **`Apache-2.0`**:
+3. **`Apache-2.0` for First-Party Rules & Framework Models ([`rules/LICENSE`](../../rules/LICENSE)):**
+   Every YAML/native rule, framework taint model (`rules/**` / `fouine-rules`), and test
+   fixture is licensed under **`Apache-2.0`**:
    - **GitHub `licensee` layout invariant (DO NOT place a second `LICENSE-*` file at repo
      root):** GitHub's [`licensee`](https://github.com/licensee/licensee) scanner inspects
      all `LICENSE*` files in `.` (and `LICENSES/`). Whenever more than one distinct
@@ -59,9 +57,9 @@ Accepted (2026-12-07).
      in `Licensee::Projects::Project#license`), GitHub degrades the repository's API
      `spdx_id` to `"NOASSERTION"` (`"Other"`). Keeping **only** GitHub's byte-exact
      `MPL-2.0` template at `/LICENSE` and placing GitHub's byte-exact `Apache-2.0`
-     template at `/rules/LICENSE` (and crate-level `crates/fouine-sarif/LICENSE`) ensures
-     GitHub reports `spdx_id: "MPL-2.0"` cleanly at the repo level while `rules/` and
-     `fouine-rules` tarballs match `Apache-2.0` at 100% confidence.
+     template at `/rules/LICENSE` ensures GitHub reports `spdx_id: "MPL-2.0"` cleanly at
+     the repo level while `rules/` and `fouine-rules` tarballs match `Apache-2.0` at 100%
+     confidence.
    - **Zero contamination on `.rpack` compilation:** Enterprises compiling proprietary
      internal `.fouine-models.yaml` or custom org rules alongside `fouine-rules` into a
      `.rpack` bundle incur zero copyleft obligations on their internal rules.

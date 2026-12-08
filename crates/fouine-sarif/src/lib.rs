@@ -1,0 +1,652 @@
+#![forbid(unsafe_code)]
+
+use serde::Serialize;
+
+use fouine_core::{ContentDigest, DetMap, DetSet, RepoPath, SkipReason};
+use fouine_taint::{Finding, FindingSeverity};
+
+const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SarifLog {
+    #[serde(rename = "$schema")]
+    pub schema: &'static str,
+    pub version: &'static str,
+    pub runs: Vec<Run>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub tool: Tool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taxonomies: Vec<TaxonomyComponent>,
+    pub results: Vec<ResultRecord>,
+    pub invocations: Vec<Invocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<RunProperties>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunProperties {
+    pub hibou_coverage: HibouCoverage,
+}
+
+/// Machine-verifiable coverage manifest (`ADR-010 §4.2`, Hibou `ADR-036`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HibouCoverage {
+    pub mode: String,
+    pub effective_scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_manifest_digest: Option<String>,
+    pub rulepack_digest: String,
+    pub total_units: usize,
+    pub recomputed_units: usize,
+    pub recomputed_sccs: usize,
+    pub early_cutoff_hits: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    pub driver: Driver,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Driver {
+    pub name: &'static str,
+    pub semantic_version: String,
+    pub rules: Vec<ReportingDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<DriverProperties>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverProperties {
+    pub engine_blake3: String,
+    pub rulepack_blake3: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonomyComponent {
+    pub name: &'static str,
+    pub taxa: Vec<TaxonDescriptor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonDescriptor {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportingDescriptor {
+    pub id: String,
+    pub name: String,
+    pub short_description: Message,
+    pub default_configuration: ReportingConfiguration,
+    pub relationships: Vec<ReportingDescriptorRelationship>,
+    pub properties: RuleProperties,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportingConfiguration {
+    pub level: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportingDescriptorRelationship {
+    pub target: ReportingDescriptorReference,
+    pub kinds: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportingDescriptorReference {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_component: Option<ToolComponentReference>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolComponentReference {
+    pub name: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleProperties {
+    pub tags: Vec<String>,
+    #[serde(rename = "security-severity")]
+    pub security_severity: &'static str,
+    pub precision: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invocation {
+    pub execution_successful: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_execution_notifications: Vec<Notification>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notification {
+    pub descriptor: ReportingDescriptorReference,
+    pub level: &'static str,
+    pub message: Message,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<Location>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultRecord {
+    pub rule_id: String,
+    pub rule_index: usize,
+    pub level: &'static str,
+    pub message: Message,
+    pub locations: Vec<Location>,
+    pub fingerprints: DetMap<String, String>,
+    #[serde(skip_serializing_if = "DetMap::is_empty")]
+    pub partial_fingerprints: DetMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub code_flows: Vec<CodeFlow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressions: Vec<Suppression>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suppression {
+    pub kind: &'static str,
+    pub status: &'static str,
+    pub justification: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeFlow {
+    pub thread_flows: Vec<ThreadFlow>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFlow {
+    pub locations: Vec<ThreadFlowLocation>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFlowLocation {
+    pub location: ThreadFlowInnerLocation,
+    pub nesting_level: u32,
+    pub kinds: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFlowInnerLocation {
+    pub physical_location: PhysicalLocation,
+    pub message: Message,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Location {
+    pub physical_location: PhysicalLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhysicalLocation {
+    pub artifact_location: ArtifactLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactLocation {
+    pub uri: String,
+    pub uri_base_id: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Region {
+    pub start_line: u32,
+    pub start_column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Message {
+    pub text: String,
+}
+
+/// Structured notification input for `SarifLog::from_scan`.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ScanNotification {
+    FileSkipped {
+        path: RepoPath,
+        reason: SkipReason,
+        detail: String,
+    },
+    BoundaryUnresolved {
+        descriptor_id: String,
+        path: RepoPath,
+        detail: String,
+    },
+    ConfigError {
+        descriptor_id: String,
+        detail: String,
+    },
+}
+
+pub struct SarifBuildInput<'a> {
+    pub engine_version: &'a str,
+    pub engine_digest: ContentDigest,
+    pub rulepack_digest: ContentDigest,
+    pub findings: &'a [Finding],
+    pub notifications: &'a [ScanNotification],
+    pub coverage: HibouCoverage,
+    pub execution_successful: bool,
+}
+
+impl SarifLog {
+    pub fn empty(engine_version: impl Into<String>) -> Self {
+        Self {
+            schema: SARIF_SCHEMA,
+            version: "2.1.0",
+            runs: vec![Run {
+                tool: Tool {
+                    driver: Driver {
+                        name: "fouine",
+                        semantic_version: engine_version.into(),
+                        rules: Vec::new(),
+                        properties: None,
+                    },
+                },
+                taxonomies: Vec::new(),
+                results: Vec::new(),
+                invocations: vec![Invocation {
+                    execution_successful: true,
+                    tool_execution_notifications: Vec::new(),
+                }],
+                properties: None,
+            }],
+        }
+    }
+
+    /// Builds a canonical, byte-deterministic `ADR-010` SARIF 2.1.0 document.
+    pub fn from_scan(input: &SarifBuildInput<'_>) -> Self {
+        let mut sorted_findings = input.findings.to_vec();
+        sorted_findings.sort();
+
+        // Collect unique rules and CWE taxa in deterministic order.
+        let mut rule_map: DetMap<String, (String, Vec<u32>, FindingSeverity, String)> =
+            DetMap::new();
+        let mut all_cwes: DetSet<u32> = DetSet::new();
+
+        for f in &sorted_findings {
+            for &cwe in &f.cwe_ids {
+                all_cwes.insert(cwe);
+            }
+            rule_map
+                .entry(f.rule_id.as_str().to_string())
+                .or_insert_with(|| {
+                    (
+                        f.rule_name.clone(),
+                        f.cwe_ids.clone(),
+                        f.severity,
+                        f.message.clone(),
+                    )
+                });
+        }
+
+        let mut rules: Vec<ReportingDescriptor> = Vec::with_capacity(rule_map.len());
+        let mut rule_indices: DetMap<String, usize> = DetMap::new();
+
+        for (idx, (id, (name, mut cwes, sev, short_desc))) in rule_map.into_iter().enumerate() {
+            cwes.sort_unstable();
+            cwes.dedup();
+            rule_indices.insert(id.clone(), idx);
+
+            let mut tags = vec!["security".to_string()];
+            let mut relationships = Vec::with_capacity(cwes.len());
+            for cwe in &cwes {
+                tags.push(format!("external/cwe/cwe-{cwe}"));
+                tags.push(format!("CWE-{cwe}"));
+                relationships.push(ReportingDescriptorRelationship {
+                    target: ReportingDescriptorReference {
+                        id: cwe.to_string(),
+                        tool_component: Some(ToolComponentReference { name: "CWE" }),
+                    },
+                    kinds: vec!["superset"],
+                });
+            }
+
+            rules.push(ReportingDescriptor {
+                id,
+                name,
+                short_description: Message { text: short_desc },
+                default_configuration: ReportingConfiguration {
+                    level: sev.sarif_level(),
+                },
+                relationships,
+                properties: RuleProperties {
+                    tags,
+                    security_severity: sev.security_severity(),
+                    precision: "high",
+                },
+            });
+        }
+
+        let taxonomies = if all_cwes.is_empty() {
+            Vec::new()
+        } else {
+            vec![TaxonomyComponent {
+                name: "CWE",
+                taxa: all_cwes
+                    .into_iter()
+                    .map(|cwe| TaxonDescriptor {
+                        id: cwe.to_string(),
+                        name: format!("CWE-{cwe}"),
+                    })
+                    .collect(),
+            }]
+        };
+
+        let mut results = Vec::with_capacity(sorted_findings.len());
+        for f in &sorted_findings {
+            let mut fingerprints = DetMap::new();
+            fingerprints.insert("matchBasedId/v1".into(), f.match_based_id.clone());
+
+            let mut partial_fingerprints = DetMap::new();
+            if let Some(ref flow_hash) = f.flow_hash {
+                partial_fingerprints.insert("hibou/flowHash/v1".into(), flow_hash.clone());
+            }
+
+            let code_flows = if f.code_flow.is_empty() {
+                Vec::new()
+            } else {
+                vec![CodeFlow {
+                    thread_flows: vec![ThreadFlow {
+                        locations: f
+                            .code_flow
+                            .iter()
+                            .map(|step| ThreadFlowLocation {
+                                location: ThreadFlowInnerLocation {
+                                    physical_location: PhysicalLocation {
+                                        artifact_location: ArtifactLocation {
+                                            uri: step.path.as_str().to_string(),
+                                            uri_base_id: "%SRCROOT%",
+                                        },
+                                        region: Some(Region {
+                                            start_line: step.region.start_line,
+                                            start_column: step.region.start_column,
+                                            end_line: step.region.end_line,
+                                            end_column: step.region.end_column,
+                                        }),
+                                    },
+                                    message: Message {
+                                        text: step.message.clone(),
+                                    },
+                                },
+                                nesting_level: step.nesting_level,
+                                kinds: vec![step.kind.as_str()],
+                            })
+                            .collect(),
+                    }],
+                }]
+            };
+
+            let suppressions = match &f.suppression {
+                Some(sup) => vec![Suppression {
+                    kind: "inSource",
+                    status: "accepted",
+                    justification: sup.justification.clone(),
+                }],
+                None => Vec::new(),
+            };
+
+            results.push(ResultRecord {
+                rule_id: f.rule_id.as_str().to_string(),
+                rule_index: rule_indices[f.rule_id.as_str()],
+                level: f.severity.sarif_level(),
+                message: Message {
+                    text: f.message.clone(),
+                },
+                locations: vec![Location {
+                    physical_location: PhysicalLocation {
+                        artifact_location: ArtifactLocation {
+                            uri: f.path.as_str().to_string(),
+                            uri_base_id: "%SRCROOT%",
+                        },
+                        region: Some(Region {
+                            start_line: f.region.start_line,
+                            start_column: f.region.start_column,
+                            end_line: f.region.end_line,
+                            end_column: f.region.end_column,
+                        }),
+                    },
+                }],
+                fingerprints,
+                partial_fingerprints,
+                code_flows,
+                suppressions,
+            });
+        }
+
+        let mut sorted_notifs = input.notifications.to_vec();
+        sorted_notifs.sort();
+        sorted_notifs.dedup();
+
+        let tool_execution_notifications = sorted_notifs
+            .into_iter()
+            .map(|n| match n {
+                ScanNotification::FileSkipped {
+                    path,
+                    reason,
+                    detail,
+                } => Notification {
+                    descriptor: ReportingDescriptorReference {
+                        id: reason.sarif_descriptor_id().into(),
+                        tool_component: None,
+                    },
+                    level: "warning",
+                    message: Message { text: detail },
+                    locations: vec![Location {
+                        physical_location: PhysicalLocation {
+                            artifact_location: ArtifactLocation {
+                                uri: path.as_str().to_string(),
+                                uri_base_id: "%SRCROOT%",
+                            },
+                            region: None,
+                        },
+                    }],
+                },
+                ScanNotification::BoundaryUnresolved {
+                    descriptor_id,
+                    path,
+                    detail,
+                } => Notification {
+                    descriptor: ReportingDescriptorReference {
+                        id: descriptor_id,
+                        tool_component: None,
+                    },
+                    level: "note",
+                    message: Message { text: detail },
+                    locations: vec![Location {
+                        physical_location: PhysicalLocation {
+                            artifact_location: ArtifactLocation {
+                                uri: path.as_str().to_string(),
+                                uri_base_id: "%SRCROOT%",
+                            },
+                            region: None,
+                        },
+                    }],
+                },
+                ScanNotification::ConfigError {
+                    descriptor_id,
+                    detail,
+                } => Notification {
+                    descriptor: ReportingDescriptorReference {
+                        id: descriptor_id,
+                        tool_component: None,
+                    },
+                    level: "error",
+                    message: Message { text: detail },
+                    locations: Vec::new(),
+                },
+            })
+            .collect();
+
+        Self {
+            schema: SARIF_SCHEMA,
+            version: "2.1.0",
+            runs: vec![Run {
+                tool: Tool {
+                    driver: Driver {
+                        name: "fouine",
+                        semantic_version: input.engine_version.to_string(),
+                        rules,
+                        properties: Some(DriverProperties {
+                            engine_blake3: format!("blake3:{}", input.engine_digest.to_hex()),
+                            rulepack_blake3: format!("blake3:{}", input.rulepack_digest.to_hex()),
+                        }),
+                    },
+                },
+                taxonomies,
+                results,
+                invocations: vec![Invocation {
+                    execution_successful: input.execution_successful,
+                    tool_execution_notifications,
+                }],
+                properties: Some(RunProperties {
+                    hibou_coverage: input.coverage.clone(),
+                }),
+            }],
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn to_pretty_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec_pretty(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fouine_core::{RuleId, SpanRegion};
+    use fouine_taint::{CodeFlowStep, CodeFlowStepKind, InSourceSuppression};
+
+    #[test]
+    fn emits_complete_adr_010_sarif_with_cwes_codeflows_and_suppressions() {
+        let finding = Finding {
+            rule_id: RuleId::new("FJ089"),
+            rule_name: "jdbc-sqli-concat".into(),
+            cwe_ids: vec![89],
+            severity: FindingSeverity::Error,
+            message: "Untrusted SQL query".into(),
+            path: RepoPath::new("src/Dao.java").unwrap(),
+            region: SpanRegion {
+                start_line: 42,
+                start_column: 9,
+                end_line: 42,
+                end_column: 35,
+            },
+            match_based_id: "abcd".into(),
+            flow_hash: Some("ef01".into()),
+            code_flow: vec![
+                CodeFlowStep {
+                    path: RepoPath::new("src/Controller.java").unwrap(),
+                    region: SpanRegion {
+                        start_line: 10,
+                        start_column: 5,
+                        end_line: 10,
+                        end_column: 25,
+                    },
+                    message: "HTTP source".into(),
+                    nesting_level: 0,
+                    kind: CodeFlowStepKind::Source,
+                },
+                CodeFlowStep {
+                    path: RepoPath::new("src/Dao.java").unwrap(),
+                    region: SpanRegion {
+                        start_line: 42,
+                        start_column: 9,
+                        end_line: 42,
+                        end_column: 35,
+                    },
+                    message: "SQL sink".into(),
+                    nesting_level: 1,
+                    kind: CodeFlowStepKind::Sink,
+                },
+            ],
+            suppression: Some(InSourceSuppression {
+                justification: "table name from compile-time enum".into(),
+            }),
+        };
+
+        let log = SarifLog::from_scan(&SarifBuildInput {
+            engine_version: "0.1.0",
+            engine_digest: ContentDigest::zero(),
+            rulepack_digest: ContentDigest::zero(),
+            findings: &[finding],
+            notifications: &[ScanNotification::FileSkipped {
+                path: RepoPath::new("src/Huge.java").unwrap(),
+                reason: SkipReason::ResourceLimit,
+                detail: "memory/fuel limit reached".into(),
+            }],
+            coverage: HibouCoverage {
+                mode: "incremental-equivalent".into(),
+                effective_scope: "full".into(),
+                base_commit_sha: None,
+                base_manifest_digest: None,
+                rulepack_digest: format!("blake3:{}", ContentDigest::zero().to_hex()),
+                total_units: 2,
+                recomputed_units: 1,
+                recomputed_sccs: 1,
+                early_cutoff_hits: 1,
+            },
+            execution_successful: true,
+        });
+
+        let json: serde_json::Value = serde_json::from_slice(&log.to_bytes().unwrap()).unwrap();
+        assert_eq!(json["runs"][0]["taxonomies"][0]["name"], "CWE");
+        assert_eq!(json["runs"][0]["taxonomies"][0]["taxa"][0]["id"], "89");
+        assert_eq!(
+            json["runs"][0]["results"][0]["suppressions"][0]["justification"],
+            "table name from compile-time enum"
+        );
+        assert_eq!(
+            json["runs"][0]["results"][0]["fingerprints"]["matchBasedId/v1"],
+            "abcd"
+        );
+        assert_eq!(
+            json["runs"][0]["properties"]["hibouCoverage"]["effectiveScope"],
+            "full"
+        );
+    }
+}

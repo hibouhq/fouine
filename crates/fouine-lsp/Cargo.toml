@@ -1,0 +1,26 @@
+[package]
+name = "fouine-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fouine-core.workspace = true
+fouine-iac.workspace = true
+fouine-ir.workspace = true
+fouine-lang-go.workspace = true
+fouine-lang-java.workspace = true
+fouine-lang-python.workspace = true
+fouine-lang-rust.workspace = true
+fouine-lang-ts.workspace = true
+fouine-rules.workspace = true
+fouine-scheduler.workspace = true
+fouine-taint.workspace = true
+fouine-worker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tree-sitter.workspace = true
+
+[lints]
+workspace = true

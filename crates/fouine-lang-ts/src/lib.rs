@@ -1,0 +1,623 @@
+#![forbid(unsafe_code)]
+
+use tree_sitter::{Node, Parser};
+
+use fouine_core::{
+    AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, FileId, LocalId, RepoPath,
+    SkipReason, SuppressionPolicy, SymbolId, extract_suppressions,
+};
+use fouine_ir::{
+    BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
+    LanguageId, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator,
+    UnitFacts, models,
+};
+
+pub struct TypeScriptFrontend;
+
+pub fn tree_sitter_language(path: &RepoPath) -> tree_sitter::Language {
+    if matches!(path.extension(), Some("tsx" | "jsx")) {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+    }
+}
+
+impl LanguageFrontend for TypeScriptFrontend {
+    fn language_id(&self) -> LanguageId {
+        LanguageId::TypeScript
+    }
+
+    fn grammar_version(&self) -> &'static str {
+        "tree-sitter-typescript-0.23"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs"]
+    }
+
+    fn cost_weight(&self) -> u64 {
+        2
+    }
+
+    fn extract_unit_facts(&self, input: &ExtractionInput<'_>) -> UnitFacts {
+        if input.normalized_source.len() > input.limits.max_file_bytes {
+            return skipped_unit(input, SkipReason::TooLarge);
+        }
+
+        let mut parser = Parser::new();
+        let lang = if matches!(input.path.extension(), Some("tsx" | "jsx")) {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        } else {
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+        };
+        parser
+            .set_language(&lang)
+            .expect("tree-sitter-typescript loads");
+        let Some(tree) = parser.parse(input.normalized_source, None) else {
+            return skipped_unit(input, SkipReason::ParseError);
+        };
+
+        let src = input.normalized_source;
+        let sup = extract_suppressions(
+            src,
+            input.known_rule_ids,
+            SuppressionPolicy::RequireJustification,
+        );
+        let mut facts = UnitFacts {
+            file_id: FileId::from_path(input.path),
+            path: input.path.clone(),
+            language: LanguageId::TypeScript,
+            content_digest: ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]),
+            declarations: Vec::new(),
+            imports: ImportScope::default(),
+            callables: DetMap::new(),
+            resources: Vec::new(),
+            suppressions: sup.records,
+            invalid_suppression_lines: sup
+                .invalid_notices
+                .into_iter()
+                .map(|n| (n.line, n.message))
+                .collect(),
+            ast_findings: Vec::new(),
+            spans: SpanTable::default(),
+            skipped: None,
+            boundary_notices: Vec::new(),
+        };
+
+        let mod_name = input
+            .path
+            .as_str()
+            .trim_end_matches(".tsx")
+            .trim_end_matches(".ts")
+            .trim_end_matches(".jsx")
+            .trim_end_matches(".js")
+            .replace('/', ".");
+        walk_ts_nodes(tree.root_node(), src, input.path, &mod_name, &mut facts);
+        facts
+    }
+}
+
+fn skipped_unit(input: &ExtractionInput<'_>, reason: SkipReason) -> UnitFacts {
+    UnitFacts {
+        file_id: FileId::from_path(input.path),
+        path: input.path.clone(),
+        language: LanguageId::TypeScript,
+        content_digest: ContentDigest::hash("fouine.src.v1", &[input.normalized_source.as_bytes()]),
+        declarations: Vec::new(),
+        imports: ImportScope::default(),
+        callables: DetMap::new(),
+        resources: Vec::new(),
+        suppressions: Vec::new(),
+        invalid_suppression_lines: Vec::new(),
+        ast_findings: Vec::new(),
+        spans: SpanTable::default(),
+        skipped: Some(reason),
+        boundary_notices: Vec::new(),
+    }
+}
+
+fn text_of<'a>(node: Node<'_>, src: &'a str) -> &'a str {
+    src.get(node.start_byte()..node.end_byte()).unwrap_or("")
+}
+
+fn span_of(node: Node<'_>) -> SourceSpan {
+    SourceSpan::new(node.start_byte() as u32, node.end_byte() as u32)
+}
+
+fn walk_ts_nodes(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut UnitFacts) {
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        match ch.kind() {
+            "function_declaration" | "method_definition" => {
+                extract_ts_func(ch, src, path, owner, None, facts);
+            }
+            "export_statement" | "lexical_declaration" | "variable_declaration" => {
+                walk_ts_nodes(ch, src, path, owner, facts);
+            }
+            "variable_declarator" => {
+                if let (Some(name), Some(val)) = (
+                    ch.child_by_field_name("name"),
+                    ch.child_by_field_name("value"),
+                ) && (val.kind() == "arrow_function" || val.kind() == "function_expression")
+                {
+                    extract_ts_func(val, src, path, owner, Some(text_of(name, src)), facts);
+                }
+            }
+            "class_declaration" => {
+                let cname = ch
+                    .child_by_field_name("name")
+                    .map(|n| text_of(n, src))
+                    .unwrap_or("AnonClass");
+                if let Some(body) = ch.child_by_field_name("body") {
+                    walk_ts_nodes(body, src, path, &format!("{owner}.{cname}"), facts);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct TsLowerer<'a> {
+    src: &'a str,
+    cid: CallableId,
+    spans: &'a mut SpanTable,
+    next_local: u32,
+    next_anchor: u32,
+    next_block: u32,
+    locals: DetMap<String, LocalId>,
+    blocks: Vec<BasicBlock>,
+    cur_bb: BlockId,
+}
+
+impl<'a> TsLowerer<'a> {
+    fn alloc_local(&mut self, name: Option<&str>) -> LocalId {
+        let id = LocalId(self.next_local);
+        self.next_local += 1;
+        if let Some(n) = name {
+            self.locals.insert(n.to_string(), id);
+        }
+        id
+    }
+
+    fn alloc_anchor(&mut self, node: Node<'_>, tok: impl Into<String>) -> AnchorOrdinal {
+        let a = AnchorOrdinal(self.next_anchor);
+        self.next_anchor += 1;
+        self.spans
+            .insert_with_token(self.cid, a, span_of(node), tok);
+        a
+    }
+
+    fn alloc_block(&mut self) -> BlockId {
+        let id = BlockId(self.next_block);
+        self.next_block += 1;
+        self.blocks.push(BasicBlock {
+            id,
+            statements: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn push_stmt(&mut self, stmt: FlowStmt) {
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == self.cur_bb) {
+            b.statements.push(stmt);
+        }
+    }
+
+    fn set_term(&mut self, bid: BlockId, term: Terminator) {
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == bid) {
+            b.terminator = term;
+        }
+    }
+
+    fn is_return_term(&self, bid: BlockId) -> bool {
+        self.blocks
+            .iter()
+            .find(|b| b.id == bid)
+            .is_some_and(|b| matches!(b.terminator, Terminator::Return { .. }))
+    }
+
+    fn walk_stmt(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "statement_block" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    self.walk_stmt(ch);
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "variable_declarator"
+                        && let (Some(name_node), Some(val_node)) = (
+                            ch.child_by_field_name("name"),
+                            ch.child_by_field_name("value"),
+                        )
+                    {
+                        let op = self.lower_expr(val_node);
+                        if name_node.kind() == "object_pattern" {
+                            // Destructuring `const { id, name } = req.query`
+                            let mut pc = name_node.walk();
+                            for prop in name_node.named_children(&mut pc) {
+                                let vname = text_of(prop, self.src)
+                                    .rsplit(':')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim();
+                                if !vname.is_empty() {
+                                    let loc = self.alloc_local(Some(vname));
+                                    self.push_stmt(FlowStmt::Assign {
+                                        dst: Place::local(loc),
+                                        src: op.clone(),
+                                    });
+                                }
+                            }
+                        } else {
+                            let vname = text_of(name_node, self.src);
+                            let loc = self.alloc_local(Some(vname));
+                            self.push_stmt(FlowStmt::Assign {
+                                dst: Place::local(loc),
+                                src: op,
+                            });
+                        }
+                    }
+                }
+            }
+            "expression_statement" => {
+                if let Some(expr) = node.named_child(0) {
+                    let _ = self.lower_expr(expr);
+                }
+            }
+            "return_statement" => {
+                let ret = node
+                    .named_child(0)
+                    .and_then(|expr| match self.lower_expr(expr) {
+                        Operand::Place(p) => Some(p),
+                        Operand::Constant(_) => None,
+                    });
+                self.set_term(self.cur_bb, Terminator::Return { value: ret });
+            }
+            "if_statement" => {
+                let cond_text = node
+                    .child_by_field_name("condition")
+                    .map(|c| text_of(c, self.src))
+                    .unwrap_or("");
+                let guarded_local = self
+                    .locals
+                    .iter()
+                    .find(|(name, _)| cond_text.contains(name.as_str()))
+                    .map(|(_, &l)| l)
+                    .unwrap_or(LocalId(0));
+                let guard = if cond_text.contains("allowlist")
+                    || cond_text.contains("ALLOWLIST")
+                    || cond_text.contains("includes(")
+                {
+                    GuardKind::Allowlist
+                } else {
+                    GuardKind::Unknown
+                };
+
+                let entry_bb = self.cur_bb;
+                let then_bb = self.alloc_block();
+                let else_bb = self.alloc_block();
+                let join_bb = self.alloc_block();
+                self.set_term(
+                    entry_bb,
+                    Terminator::Branch {
+                        place: Place::local(guarded_local),
+                        guard,
+                        true_block: then_bb,
+                        false_block: else_bb,
+                    },
+                );
+
+                self.cur_bb = then_bb;
+                if let Some(cons) = node.child_by_field_name("consequence") {
+                    self.walk_stmt(cons);
+                }
+                let end_then = self.cur_bb;
+                if !self.is_return_term(end_then) {
+                    self.set_term(end_then, Terminator::Goto { target: join_bb });
+                }
+
+                self.cur_bb = else_bb;
+                if let Some(alt) = node.child_by_field_name("alternative") {
+                    if let Some(body) = alt.named_child(0) {
+                        self.walk_stmt(body);
+                    }
+                }
+                let end_else = self.cur_bb;
+                if !self.is_return_term(end_else) {
+                    self.set_term(end_else, Terminator::Goto { target: join_bb });
+                }
+
+                self.cur_bb = join_bb;
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_expr(&mut self, node: Node<'_>) -> Operand {
+        match node.kind() {
+            "identifier" => {
+                let name = text_of(node, self.src);
+                self.locals
+                    .get(name)
+                    .map(|&l| Operand::Place(Place::local(l)))
+                    .unwrap_or_else(|| Operand::Constant(name.to_string()))
+            }
+            "string" | "number" => Operand::Constant(text_of(node, self.src).to_string()),
+            "await_expression" | "parenthesized_expression" => node
+                .named_child(0)
+                .map(|c| self.lower_expr(c))
+                .unwrap_or_else(|| Operand::Constant(String::new())),
+            "member_expression" => {
+                let raw = text_of(node, self.src);
+                if raw.starts_with("req.query")
+                    || raw.starts_with("req.params")
+                    || raw.starts_with("req.body")
+                    || raw.starts_with("req.headers")
+                {
+                    let dst = self.alloc_local(None);
+                    let anc = self.alloc_anchor(node, raw);
+                    self.push_stmt(FlowStmt::SourceAnchor {
+                        place: Place::local(dst),
+                        model_id: models::SRC_HTTP_INPUT,
+                        label_bits: 1,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+                if raw.starts_with("process.env") {
+                    let dst = self.alloc_local(None);
+                    let anc = self.alloc_anchor(node, "process.env");
+                    self.push_stmt(FlowStmt::SourceAnchor {
+                        place: Place::local(dst),
+                        model_id: models::SRC_ENV_OR_CLI,
+                        label_bits: 1,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+                if let Some(obj) = node.child_by_field_name("object") {
+                    return self.lower_expr(obj);
+                }
+                Operand::Constant(raw.to_string())
+            }
+            "template_string" => {
+                let mut parts = Vec::new();
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "template_substitution"
+                        && let Some(inner) = ch.named_child(0)
+                    {
+                        parts.push(self.lower_expr(inner));
+                    }
+                }
+                let dst = self.alloc_local(None);
+                self.push_stmt(FlowStmt::Concat { dst, parts });
+                Operand::Place(Place::local(dst))
+            }
+            "binary_expression" => {
+                let mut parts = Vec::new();
+                if let Some(l) = node.child_by_field_name("left") {
+                    parts.push(self.lower_expr(l));
+                }
+                if let Some(r) = node.child_by_field_name("right") {
+                    parts.push(self.lower_expr(r));
+                }
+                let dst = self.alloc_local(None);
+                self.push_stmt(FlowStmt::Concat { dst, parts });
+                Operand::Place(Place::local(dst))
+            }
+            "assignment_expression" => {
+                let lhs = node
+                    .child_by_field_name("left")
+                    .map(|l| text_of(l, self.src))
+                    .unwrap_or("");
+                let rhs = node
+                    .child_by_field_name("right")
+                    .map(|r| self.lower_expr(r))
+                    .unwrap_or_else(|| Operand::Constant(String::new()));
+                if lhs.ends_with(".innerHTML")
+                    && let Operand::Place(p) = &rhs
+                {
+                    let anc = self.alloc_anchor(node, "element.innerHTML");
+                    self.push_stmt(FlowStmt::SinkAnchor {
+                        place: p.clone(),
+                        model_id: models::SINK_XSS_HTML,
+                        arg_slot: 0,
+                        anchor: anc,
+                    });
+                } else if let Some(&loc) = self.locals.get(lhs) {
+                    self.push_stmt(FlowStmt::Assign {
+                        dst: Place::local(loc),
+                        src: rhs.clone(),
+                    });
+                }
+                rhs
+            }
+            "call_expression" => {
+                let func_text = node
+                    .child_by_field_name("function")
+                    .map(|f| text_of(f, self.src))
+                    .unwrap_or("");
+                let mut args = Vec::new();
+                if let Some(an) = node.child_by_field_name("arguments") {
+                    let mut c = an.walk();
+                    for ch in an.named_children(&mut c) {
+                        args.push(self.lower_expr(ch));
+                    }
+                }
+                let dst = self.alloc_local(None);
+
+                // Sanitizers
+                if matches!(func_text, "parseInt" | "Number")
+                    && let Some(Operand::Place(p)) = args.first()
+                {
+                    self.push_stmt(FlowStmt::Assign {
+                        dst: Place::local(dst),
+                        src: Operand::Place(p.clone()),
+                    });
+                    let anc = self.alloc_anchor(node, func_text);
+                    self.push_stmt(FlowStmt::SanitizerAnchor {
+                        place: Place::local(dst),
+                        model_id: models::SAN_INT_PARSE,
+                        sanitizer_bits: models::SAN_BIT_INT_PARSE,
+                        exact: true,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+                if (func_text.ends_with("sanitize") || func_text == "escapeHtml")
+                    && let Some(Operand::Place(p)) = args.first()
+                {
+                    self.push_stmt(FlowStmt::Assign {
+                        dst: Place::local(dst),
+                        src: Operand::Place(p.clone()),
+                    });
+                    let anc = self.alloc_anchor(node, func_text);
+                    self.push_stmt(FlowStmt::SanitizerAnchor {
+                        place: Place::local(dst),
+                        model_id: models::SAN_HTML_ESCAPE,
+                        sanitizer_bits: models::SAN_BIT_HTML_ESCAPE,
+                        exact: true,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+
+                // Sinks
+                if (func_text.ends_with(".query") || func_text.ends_with(".$queryRawUnsafe"))
+                    && let Some(Operand::Place(p)) = args.first()
+                {
+                    let anc = self.alloc_anchor(node, func_text);
+                    self.push_stmt(FlowStmt::SinkAnchor {
+                        place: p.clone(),
+                        model_id: models::SINK_SQL_EXEC,
+                        arg_slot: 0,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+                if (func_text == "exec"
+                    || func_text == "execSync"
+                    || func_text.ends_with(".exec")
+                    || func_text.ends_with(".execSync"))
+                    && let Some(Operand::Place(p)) = args.first()
+                {
+                    let anc = self.alloc_anchor(node, func_text);
+                    self.push_stmt(FlowStmt::SinkAnchor {
+                        place: p.clone(),
+                        model_id: models::SINK_CMD_EXEC,
+                        arg_slot: 0,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+                if func_text.ends_with(".send")
+                    && let Some(Operand::Place(p)) = args.first()
+                {
+                    let anc = self.alloc_anchor(node, "res.send");
+                    self.push_stmt(FlowStmt::SinkAnchor {
+                        place: p.clone(),
+                        model_id: models::SINK_XSS_HTML,
+                        arg_slot: 0,
+                        anchor: anc,
+                    });
+                    return Operand::Place(Place::local(dst));
+                }
+
+                let anc = self.alloc_anchor(node, format!("{func_text}/{}", args.len()));
+                self.push_stmt(FlowStmt::CallStatic {
+                    dst: Some(Place::local(dst)),
+                    target: func_text.to_string(),
+                    args,
+                    anchor: anc,
+                });
+                Operand::Place(Place::local(dst))
+            }
+            _ => Operand::Constant(text_of(node, self.src).to_string()),
+        }
+    }
+}
+
+fn extract_ts_func(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    owner: &str,
+    explicit_name: Option<&str>,
+    facts: &mut UnitFacts,
+) {
+    let name = explicit_name
+        .or_else(|| node.child_by_field_name("name").map(|n| text_of(n, src)))
+        .unwrap_or("anon");
+    let qname = format!("{owner}.{name}");
+
+    let mut param_names = Vec::new();
+    if let Some(params) = node.child_by_field_name("parameters") {
+        let mut c = params.walk();
+        for ch in params.named_children(&mut c) {
+            let pname = ch
+                .child_by_field_name("pattern")
+                .map(|p| text_of(p, src))
+                .unwrap_or_else(|| text_of(ch, src).split(':').next().unwrap_or("").trim());
+            if !pname.is_empty() {
+                param_names.push(pname.to_string());
+            }
+        }
+    }
+
+    let arity = u16::try_from(param_names.len()).unwrap_or(u16::MAX);
+    let cid = CallableId::new(path, &qname, arity);
+    let mut lowerer = TsLowerer {
+        src,
+        cid,
+        spans: &mut facts.spans,
+        next_local: 0,
+        next_anchor: 0,
+        next_block: 1,
+        locals: DetMap::new(),
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            statements: Vec::new(),
+            terminator: Terminator::Unreachable,
+        }],
+        cur_bb: BlockId(0),
+    };
+
+    let param_locals: Vec<LocalId> = param_names
+        .iter()
+        .map(|p| lowerer.alloc_local(Some(p)))
+        .collect();
+
+    if let Some(body) = node.child_by_field_name("body") {
+        lowerer.walk_stmt(body);
+    }
+    let final_bb = lowerer.cur_bb;
+    if !lowerer.is_return_term(final_bb) {
+        lowerer.set_term(final_bb, Terminator::Return { value: None });
+    }
+
+    facts.declarations.push(SymbolDecl {
+        id: SymbolId::new(path, &qname),
+        qualified_name: qname.clone(),
+        simple_name: name.to_string(),
+        kind: SymbolKind::Function,
+        super_types: Vec::new(),
+        annotations: Vec::new(),
+        callable_id: Some(cid),
+        arity: Some(arity),
+    });
+    facts.callables.insert(
+        cid,
+        CallableIr {
+            qualified_name: qname,
+            receiver_local: None,
+            params: param_locals,
+            local_types: DetMap::new(),
+            blocks: lowerer.blocks,
+        },
+    );
+}

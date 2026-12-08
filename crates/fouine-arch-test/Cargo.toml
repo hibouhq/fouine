@@ -1,0 +1,28 @@
+[package]
+name = "fouine-arch-test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+fouine-core.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+fouine-bench.workspace = true
+fouine-cache.workspace = true
+fouine-iac.workspace = true
+fouine-ir.workspace = true
+fouine-lsp.workspace = true
+fouine-rules.workspace = true
+fouine-sarif.workspace = true
+fouine-scheduler.workspace = true
+fouine-taint.workspace = true
+fouine-worker.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

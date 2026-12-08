@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build static reproducible binary (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Build reproducible release binary (`ADR-013 §2`)
+        shell: bash
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src"
+          cargo build --locked --release --target "${{ matrix.target }}" -p fouine-cli
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "dist/fouine-${{ github.ref_name }}-${{ matrix.target }}.zip" \
+              "./target/${{ matrix.target }}/release/fouine.exe" LICENSE
+          else
+            tar -czf "dist/fouine-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+              -C "./target/${{ matrix.target }}/release" fouine \
+              -C "${{ github.workspace }}" LICENSE
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Checksums, Rules Pack, SLSA Provenance & Cosign
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Prepare release artifacts directory
+        run: mkdir -p release-artifacts
+
+      # Wave 1: download cross-platform tarballs in parallel with compiling the rule pack
+      # and installing cosign.
+      - parallel:
+          - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+            with:
+              path: release-artifacts
+              merge-multiple: true
+
+          - name: Compile first-party Apache-2.0 rule pack
+            run: |
+              cargo run --locked --release -p fouine-cli -- \
+                rules compile ./rules -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
+
+          - name: Install Sigstore cosign
+            uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS
+
+      # Wave 2: SLSA Build L3 provenance attestation and cosign blob signing run in parallel.
+      - parallel:
+          - name: Attest SLSA Build Level 3 provenance
+            uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+            with:
+              subject-path: |
+                release-artifacts/*.tar.gz
+                release-artifacts/*.zip
+                release-artifacts/*.rpack
+                release-artifacts/SHA256SUMS
+
+          - name: Sign checksums with keyless Sigstore cosign
+            run: |
+              cosign sign-blob --yes \
+                --output-signature release-artifacts/SHA256SUMS.sig \
+                --output-certificate release-artifacts/SHA256SUMS.cert \
+                release-artifacts/SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          files: release-artifacts/*

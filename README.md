@@ -4,13 +4,13 @@
 
 [![License: MPL-2.0](https://img.shields.io/badge/engine_license-MPL--2.0-blue)](LICENSE)
 [![Rules: Apache-2.0](https://img.shields.io/badge/rules_license-Apache--2.0-blue)](rules/LICENSE)
-[![Status: Design](https://img.shields.io/badge/status-pre--alpha_design-yellow)](docs/adr/README.md)
+[![Status: Alpha](https://img.shields.io/badge/status-alpha_implemented-brightgreen)](docs/adr/README.md)
 [![Built with Rust](https://img.shields.io/badge/built_with-Rust-dea584)](docs/adr/002-workspace-architecture-and-determinism.md)
 
 `fouine` scans application source code and infrastructure manifests in a single static binary, tracing multi-file taint flows and cross-resource misconfigurations without requiring a project build. Built for the [Hibou](https://github.com/hibouhq/hibou) ecosystem, it works standalone from any terminal or editor and integrates natively with `hibou scan`, `hibou lsp`, and Hibou quality gates.
 
-> [!IMPORTANT]
-> **Pre-implementation architecture phase.** `fouine` is currently specified across [13 Architecture Decision Records](docs/adr/README.md) ahead of Milestone `M0` implementation ([roadmap](docs/adr/013-licensing-supply-chain-and-roadmap.md)). CLI commands below reflect the target interface.
+> [!NOTE]
+> **Full 4-layer Rust workspace implemented (`ADR-001`–`ADR-013`).** All 18 crates across L1–L4 (`fouine-core`, `fouine-ir`, `fouine-taint`, `fouine-rules`, `fouine-lang-{java,go,rust,ts,python}`, `fouine-iac`, `fouine-cache`, `fouine-scheduler`, `fouine-sarif`, `fouine-worker`, `fouine-lsp`, `fouine-bench`, `fouine-cli`, `fouine-arch-test`) and automated Verification Gates 1–6 are active and verified with zero `unsafe` code.
 
 [Highlights](#highlights) · [Supported Targets](#supported-targets) · [Usage](#usage) · [Suppressions & CWEs](#suppressions--cwes) · [Shared Cache](#shared-cache) · [Documentation](#documentation)
 
@@ -133,6 +133,6 @@ Offline and air-gapped environments can also point `fouine` at a local `file://`
 ## License
 
 - **Engine, CLI, Worker, and LSP (`crates/*`):** [Mozilla Public License 2.0 (`MPL-2.0`)](LICENSE).
-- **Rules, Framework Taint Models, and SARIF Schema Contracts ([`rules/`](rules/README.md)):** [Apache License 2.0 (`Apache-2.0`)](rules/LICENSE).
+- **Rules, Framework Taint Models, and Fixtures ([`rules/`](rules/README.md)):** [Apache License 2.0 (`Apache-2.0`)](rules/LICENSE).
 
 There is **no open-core tier**: cross-file taint, IaC graph analysis, distributed workers, remote caching, and IDE integration are all open source.

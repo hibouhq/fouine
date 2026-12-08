@@ -1,0 +1,11 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintRule
+id: FJ089
+name: jdbc-sqli-concat
+languages: [java]
+cwe: [CWE-89]
+severity: ERROR
+message: Untrusted input flows into SQL query execution without parameterization.
+sources: [1, 2]
+sinks: [1]
+sanitizers: [0, 5]

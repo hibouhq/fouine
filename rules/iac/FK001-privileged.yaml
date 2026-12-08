@@ -1,0 +1,8 @@
+apiVersion: fouine.hibou.dev/v1
+kind: GraphRule
+id: FK001
+name: privileged-container
+languages: [kubernetes, helm]
+cwe: [CWE-250]
+severity: ERROR
+message: Container sets securityContext.privileged=true.

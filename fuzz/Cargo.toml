@@ -1,0 +1,41 @@
+[package]
+name = "fouine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fouine-cache = { path = "../crates/fouine-cache" }
+fouine-core = { path = "../crates/fouine-core" }
+fouine-iac = { path = "../crates/fouine-iac" }
+fouine-ir = { path = "../crates/fouine-ir" }
+fouine-lang-go = { path = "../crates/fouine-lang-go" }
+fouine-lang-java = { path = "../crates/fouine-lang-java" }
+fouine-lang-python = { path = "../crates/fouine-lang-python" }
+fouine-lang-rust = { path = "../crates/fouine-lang-rust" }
+fouine-lang-ts = { path = "../crates/fouine-lang-ts" }
+fouine-rules = { path = "../crates/fouine-rules" }
+
+[[bin]]
+name = "fuzz_lang_lowerers"
+path = "fuzz_targets/fuzz_lang_lowerers.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_helm_bombs"
+path = "fuzz_targets/fuzz_helm_bombs.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rule_compiler"
+path = "fuzz_targets/fuzz_rule_compiler.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cas_pack_reader"
+path = "fuzz_targets/fuzz_cas_pack_reader.rs"
+doc = false
