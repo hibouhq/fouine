@@ -11,14 +11,26 @@ use fouine_core::{
 use fouine_ir::{LabelBitSet, LanguageId, SanitizerBitSet, TaintModelSet, UnitFacts};
 use fouine_taint::{FindingSeverity, TaintRuleSpec};
 
+pub mod config;
 pub mod cwe;
+pub mod diff;
 pub mod graph_rule;
 pub mod matcher;
 pub mod prefilter;
 pub mod taint_models;
 pub mod verify;
 
+pub use config::{
+    DEFAULT_OCI_REGISTRY, DEFAULT_OCI_REPO, DefaultRulesSpec, IgnoreEntry, OciPackRef,
+    PackConfigEntry, RepoConfig, RulesConfig, ScanSettings, SemVer, UpgradeLevel, UpgradeSelection,
+    VersionCandidate, apply_repo_ignores, glob_matches, rewrite_config_pins,
+    select_upgrade_candidate, validate_pack_namespaces,
+};
 pub use cwe::{CweValidationError, normalize_cwe_string, validate_cwe_id};
+pub use diff::{
+    ImpactDiff, PackDiff, RuleChangeKind, RuleDiffEntry, diff_findings, diff_packs,
+    find_stale_ignore_ids,
+};
 pub use graph_rule::{AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evaluate_graph_rules};
 pub use matcher::{CmpOp, CstMatch, PatToken, RuleClause, match_cst_clauses, tokenize_pattern};
 pub use prefilter::{LiteralFormula, PatternExpr, PrefilterIndex};
@@ -44,6 +56,8 @@ pub struct CompiledRulePack {
     pub min_engine_version: String,
     #[serde(default = "default_bundle_version")]
     pub bundle_version: String,
+    #[serde(default)]
+    pub bundle_epoch: u64,
     pub rules: Vec<CompiledRule>,
     pub taint_specs: Vec<TaintRuleSpec>,
     #[serde(default)]
@@ -184,6 +198,7 @@ impl CompiledRulePack {
             format_version: 1,
             min_engine_version: default_min_engine_version(),
             bundle_version: default_bundle_version(),
+            bundle_epoch: 0,
             rules,
             taint_specs,
             taint_models,
@@ -194,6 +209,71 @@ impl CompiledRulePack {
         };
         let _ = pack.ensure_prefilters();
         pack
+    }
+
+    pub fn empty() -> Self {
+        Self::from_parts(Vec::new(), TaintModelSet::default(), Vec::new())
+    }
+
+    pub fn with_bundle_version(mut self, version: impl Into<String>) -> Self {
+        self.bundle_version = version.into();
+        self
+    }
+
+    pub fn with_bundle_epoch(mut self, epoch: u64) -> Self {
+        self.bundle_epoch = epoch;
+        self
+    }
+
+    /// Strict multi-pack merge (`ADR-014 §4.2`): merges taint models across packs and rejects
+    /// duplicate `rule.id` collisions across distinct `.rpack` layers with `E_RULE_DUPLICATE_ID`.
+    pub fn merge_packs_strict(&self, extra: &Self) -> Result<Self, RuleCompileError> {
+        let existing: DetSet<&RuleId> = self.rules.iter().map(|r| &r.id).collect();
+        for r in &extra.rules {
+            if existing.contains(&r.id) {
+                return Err(RuleCompileError {
+                    code: DiagnosticCode::RuleDuplicateId,
+                    source: extra.bundle_version.clone(),
+                    message: format!(
+                        "duplicate rule ID `{}` across stacked rulepacks (use distinct <owner>/ namespaces)",
+                        r.id
+                    ),
+                });
+            }
+        }
+        Ok(self.merge_rules(extra))
+    }
+
+    /// Excludes specific rule IDs from this pack (e.g. `--exclude-rule <ID>`), recomputing `rpack_digest`.
+    pub fn exclude_rules(&self, excluded: &DetSet<String>) -> Self {
+        if excluded.is_empty() {
+            return self.clone();
+        }
+        let filtered: Vec<CompiledRule> = self
+            .rules
+            .iter()
+            .filter(|r| !excluded.contains(r.id.as_str()))
+            .cloned()
+            .collect();
+        let mut pack = Self::from_parts(
+            filtered,
+            self.taint_models.clone(),
+            self.yaml_sources_zstd.clone(),
+        );
+        pack.bundle_version = self.bundle_version.clone();
+        pack
+    }
+
+    /// Returns the embedded YAML source file(s) mentioning `rule_id` (`fouine rules show <ID>`).
+    pub fn find_rule_yaml(&self, rule_id: &str) -> Option<(String, String)> {
+        let needle_id = format!("id: {rule_id}");
+        let needle_quoted = format!("id: \"{rule_id}\"");
+        for (path, yaml) in self.yaml_sources() {
+            if yaml.contains(&needle_id) || yaml.contains(&needle_quoted) {
+                return Some((path, yaml));
+            }
+        }
+        None
     }
 
     /// Returns the baseline first-party rulepack compiled from `rules/**/*.yaml` (`ADR-014 §3`).
@@ -448,6 +528,51 @@ impl CompiledRulePack {
         let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
 
         Self::from_parts(rules, merged_models, yaml_sources_zstd)
+    }
+
+    /// Strictly additive merge for in-repo `.fouine/{models,rules}/` (`ADR-014 §4.6`):
+    /// - Never overwrites or shadows any base rule!
+    /// - Any colliding rule ID runs alongside the base rule under `local/<id>` and emits
+    ///   a non-fatal `fouine.info.rule_id_collision` notice string (`level: "note"`).
+    pub fn merge_repo_local_rules(&self, repo_local: &Self) -> (Self, Vec<String>) {
+        let mut by_id: DetMap<RuleId, CompiledRule> = self
+            .rules
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        let mut collision_notices = Vec::new();
+
+        for r in &repo_local.rules {
+            if by_id.contains_key(&r.id) {
+                let mut renamed = r.clone();
+                let new_id = format!("local/{}", r.id.as_str());
+                collision_notices.push(format!(
+                    "in-repo rule `{}` collides with base pack `{}`; both ran (local evaluated as `{new_id}`) — remove or rename the local copy",
+                    r.id.as_str(),
+                    self.bundle_version
+                ));
+                renamed.id = RuleId::new(new_id);
+                by_id.insert(renamed.id.clone(), renamed);
+            } else {
+                by_id.insert(r.id.clone(), r.clone());
+            }
+        }
+
+        let rules: Vec<CompiledRule> = by_id.into_values().collect();
+        let mut merged_models = self.taint_models.clone();
+        merged_models.merge_from(&repo_local.taint_models);
+
+        let mut src_map: DetMap<String, String> = self.yaml_sources().into_iter().collect();
+        for (k, v) in repo_local.yaml_sources() {
+            src_map.insert(format!(".fouine/{k}"), v);
+        }
+        let combined_sources: Vec<(String, String)> = src_map.into_iter().collect();
+        let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
+        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
+
+        let mut merged = Self::from_parts(rules, merged_models, yaml_sources_zstd);
+        merged.bundle_version = self.bundle_version.clone();
+        (merged, collision_notices)
     }
 }
 

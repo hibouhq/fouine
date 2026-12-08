@@ -73,6 +73,24 @@ pub struct CodeFlowStep {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct InSourceSuppression {
     pub justification: String,
+    #[serde(default)]
+    pub external: bool,
+}
+
+impl InSourceSuppression {
+    pub fn in_source(justification: impl Into<String>) -> Self {
+        Self {
+            justification: justification.into(),
+            external: false,
+        }
+    }
+
+    pub fn external(justification: impl Into<String>) -> Self {
+        Self {
+            justification: justification.into(),
+            external: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -571,9 +589,7 @@ fn match_suppression(
 ) -> Option<InSourceSuppression> {
     for rec in records {
         if rec.target_line == target_line && rec.rule_ids.iter().any(|r| r.as_str() == rule_id) {
-            return Some(InSourceSuppression {
-                justification: rec.justification.clone(),
-            });
+            return Some(InSourceSuppression::in_source(rec.justification.clone()));
         }
     }
     None

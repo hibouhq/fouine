@@ -79,12 +79,14 @@ impl SkipReason {
     }
 }
 
-/// Stable refusal and configuration diagnostic codes (`ADR-007`, `ADR-010`).
+/// Stable refusal and configuration diagnostic codes (`ADR-007`, `ADR-010`, `ADR-014`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum DiagnosticCode {
     RulePythonEval,
     RuleUnsupportedOp,
     RuleInvalidCwe,
+    RuleDuplicateId,
+    RuleNamespaceMismatch,
     InvalidSuppression,
     ExternalModuleUnresolved,
     SubchartMissing,
@@ -96,6 +98,8 @@ impl DiagnosticCode {
             Self::RulePythonEval => "E_RULE_PYTHON_EVAL",
             Self::RuleUnsupportedOp => "E_RULE_UNSUPPORTED_OP",
             Self::RuleInvalidCwe => "E_RULE_INVALID_CWE",
+            Self::RuleDuplicateId => "E_RULE_DUPLICATE_ID",
+            Self::RuleNamespaceMismatch => "E_RULE_NAMESPACE_MISMATCH",
             Self::InvalidSuppression => "FM001",
             Self::ExternalModuleUnresolved => "fouine.boundary.external_module_unresolved",
             Self::SubchartMissing => "fouine.boundary.subchart_missing",

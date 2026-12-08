@@ -49,6 +49,19 @@ pub struct HibouCoverage {
     pub recomputed_units: usize,
     pub recomputed_sccs: usize,
     pub early_cutoff_hits: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulepackProvenance {
+    #[serde(rename = "ref")]
+    pub pack_ref: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub blake3: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -72,6 +85,8 @@ pub struct Driver {
 pub struct DriverProperties {
     pub engine_blake3: String,
     pub rulepack_blake3: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rulepacks: Vec<RulepackProvenance>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -257,12 +272,19 @@ pub enum ScanNotification {
         descriptor_id: String,
         detail: String,
     },
+    /// Non-degrading informational notice (`level: "note"`, `ADR-010 §4.2`), e.g.
+    /// `fouine.info.managed_config_ignored` or `fouine.info.rule_id_collision`.
+    Info {
+        descriptor_id: String,
+        detail: String,
+    },
 }
 
 pub struct SarifBuildInput<'a> {
     pub engine_version: &'a str,
     pub engine_digest: ContentDigest,
     pub rulepack_digest: ContentDigest,
+    pub rulepacks: &'a [RulepackProvenance],
     pub findings: &'a [Finding],
     pub notifications: &'a [ScanNotification],
     pub coverage: HibouCoverage,
@@ -419,7 +441,7 @@ impl SarifLog {
 
             let suppressions = match &f.suppression {
                 Some(sup) => vec![Suppression {
-                    kind: "inSource",
+                    kind: if sup.external { "external" } else { "inSource" },
                     status: "accepted",
                     justification: sup.justification.clone(),
                 }],
@@ -515,6 +537,18 @@ impl SarifLog {
                     message: Message { text: detail },
                     locations: Vec::new(),
                 },
+                ScanNotification::Info {
+                    descriptor_id,
+                    detail,
+                } => Notification {
+                    descriptor: ReportingDescriptorReference {
+                        id: descriptor_id,
+                        tool_component: None,
+                    },
+                    level: "note",
+                    message: Message { text: detail },
+                    locations: Vec::new(),
+                },
             })
             .collect();
 
@@ -530,6 +564,7 @@ impl SarifLog {
                         properties: Some(DriverProperties {
                             engine_blake3: format!("blake3:{}", input.engine_digest.to_hex()),
                             rulepack_blake3: format!("blake3:{}", input.rulepack_digest.to_hex()),
+                            rulepacks: input.rulepacks.to_vec(),
                         }),
                     },
                 },
@@ -604,21 +639,33 @@ mod tests {
                     kind: CodeFlowStepKind::Sink,
                 },
             ],
-            suppression: Some(InSourceSuppression {
-                justification: "table name from compile-time enum".into(),
-            }),
+            suppression: Some(InSourceSuppression::in_source(
+                "table name from compile-time enum",
+            )),
         };
 
         let log = SarifLog::from_scan(&SarifBuildInput {
             engine_version: "0.1.0",
             engine_digest: ContentDigest::zero(),
             rulepack_digest: ContentDigest::zero(),
-            findings: &[finding],
-            notifications: &[ScanNotification::FileSkipped {
-                path: RepoPath::new("src/Huge.java").unwrap(),
-                reason: SkipReason::ResourceLimit,
-                detail: "memory/fuel limit reached".into(),
+            rulepacks: &[RulepackProvenance {
+                pack_ref: "embedded".into(),
+                version: "0.1.0".into(),
+                sha256: None,
+                blake3: format!("blake3:{}", ContentDigest::zero().to_hex()),
             }],
+            findings: &[finding],
+            notifications: &[
+                ScanNotification::FileSkipped {
+                    path: RepoPath::new("src/Huge.java").unwrap(),
+                    reason: SkipReason::ResourceLimit,
+                    detail: "memory/fuel limit reached".into(),
+                },
+                ScanNotification::Info {
+                    descriptor_id: "fouine.info.managed_config_ignored".into(),
+                    detail: "ignored repo .fouine.yaml policy under --managed".into(),
+                },
+            ],
             coverage: HibouCoverage {
                 mode: "incremental-equivalent".into(),
                 effective_scope: "full".into(),
@@ -629,6 +676,7 @@ mod tests {
                 recomputed_units: 1,
                 recomputed_sccs: 1,
                 early_cutoff_hits: 1,
+                excluded_paths: vec!["vendor/**".into()],
             },
             execution_successful: true,
         });
@@ -647,6 +695,18 @@ mod tests {
         assert_eq!(
             json["runs"][0]["properties"]["hibouCoverage"]["effectiveScope"],
             "full"
+        );
+        assert_eq!(
+            json["runs"][0]["properties"]["hibouCoverage"]["excludedPaths"][0],
+            "vendor/**"
+        );
+        assert_eq!(
+            json["runs"][0]["tool"]["driver"]["properties"]["rulepacks"][0]["ref"],
+            "embedded"
+        );
+        assert_eq!(
+            json["runs"][0]["invocations"][0]["toolExecutionNotifications"][1]["level"],
+            "note"
         );
     }
 }

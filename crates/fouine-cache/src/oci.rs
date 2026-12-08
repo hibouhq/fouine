@@ -1,0 +1,1041 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust OCI Distribution v2 rulepack client & stateless blob cache (`ADR-014 §4`).
+//!
+//! Speaks standard OCI v2 over `rustls` (`ureq`) with zero forge-specific APIs, working
+//! identically across GitHub (`ghcr.io`), GitLab (`registry.gitlab.com`), Codeberg
+//! (`codeberg.org`), self-hosted Forgejo / Gitea, Artifactory, Harbor, and Nexus.
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use ureq::Agent;
+
+use fouine_core::DetMap;
+
+use crate::CacheError;
+
+pub const MAX_RPACK_BYTES: usize = 16 * 1024 * 1024;
+pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const OCI_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+pub const FOUINE_RPACK_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.v1+zstd";
+pub const FOUINE_CONFIG_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.config.v1+json";
+
+pub const ANN_VERSION: &str = "org.opencontainers.image.version";
+pub const ANN_FORMAT_VERSION: &str = "dev.hibou.fouine.rpack.format_version";
+pub const ANN_MIN_ENGINE_VERSION: &str = "dev.hibou.fouine.min_engine_version";
+pub const ANN_SIGNATURE: &str = "dev.hibou.fouine.signature";
+
+/// Audited FIPS 180-4 SHA-256 (`sha2` crate, already in workspace lockfile via `ed25519-dalek`)
+/// for standard OCI `@sha256:<64-hex>` transport digest verification (`ADR-014 §4.1`).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in sha256_bytes(data) {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Stateless content-addressed rulepack blob cache (`${XDG_CACHE_HOME:-~/.cache}/fouine/rulepacks/`).
+/// Holds immutable `<sha256>.rpack` blobs and tag-to-sha256 indexes — NEVER a sticky `active.ptr`!
+#[derive(Clone, Debug)]
+pub struct RulepackBlobCache {
+    root: PathBuf,
+}
+
+impl RulepackBlobCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn default_user_cache() -> Self {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Self::new(PathBuf::from(xdg).join("fouine/rulepacks"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Self::new(PathBuf::from(home).join(".cache/fouine/rulepacks"));
+        }
+        Self::new(std::env::temp_dir().join("fouine-rulepacks"))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn blob_path(&self, sha256: &str) -> PathBuf {
+        self.root
+            .join("blobs")
+            .join(format!("{}.rpack", sha256.to_ascii_lowercase()))
+    }
+
+    fn ref_index_path(&self, ref_key: &str) -> PathBuf {
+        let safe = sha256_hex(ref_key.as_bytes());
+        self.root.join("refs").join(format!("{safe}.sha256"))
+    }
+
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<(PathBuf, String), CacheError> {
+        if bytes.len() > MAX_RPACK_BYTES {
+            return Err(CacheError::Http(format!(
+                "rulepack exceeds {MAX_RPACK_BYTES} byte cap"
+            )));
+        }
+        let digest = sha256_hex(bytes);
+        let path = self.blob_path(&digest);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !path.exists() {
+            fs::write(&path, bytes)?;
+        }
+        Ok((path, digest))
+    }
+
+    pub fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, CacheError> {
+        let path = self.blob_path(sha256);
+        let bytes = fs::read(&path)?;
+        if sha256_hex(&bytes) != sha256.to_ascii_lowercase() {
+            return Err(CacheError::PackDigestMismatch);
+        }
+        Ok(bytes)
+    }
+
+    pub fn record_ref_alias(&self, ref_key: &str, sha256: &str) -> Result<(), CacheError> {
+        let path = self.ref_index_path(ref_key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, sha256.to_ascii_lowercase())?;
+        Ok(())
+    }
+
+    pub fn resolve_ref_alias(&self, ref_key: &str) -> Option<String> {
+        let path = self.ref_index_path(ref_key);
+        fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OciDescriptor {
+    pub media_type: String,
+    pub digest: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "DetMap::is_empty")]
+    pub annotations: DetMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OciManifest {
+    pub schema_version: u32,
+    pub media_type: String,
+    pub config: OciDescriptor,
+    pub layers: Vec<OciDescriptor>,
+    #[serde(default, skip_serializing_if = "DetMap::is_empty")]
+    pub annotations: DetMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OciImageIndex {
+    pub schema_version: u32,
+    pub media_type: String,
+    pub manifests: Vec<OciDescriptor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredOciVersion {
+    pub version: String,
+    pub min_engine_version: String,
+    pub format_version: u32,
+    pub manifest_sha256: String,
+    pub layer_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PulledRpack {
+    pub blob_path: PathBuf,
+    pub rpack_bytes: Vec<u8>,
+    pub manifest_sha256: String,
+    pub layer_sha256: String,
+    pub version: Option<String>,
+    pub min_engine_version: Option<String>,
+    pub format_version: Option<u32>,
+}
+
+pub struct OciRulepackClient {
+    username: Option<String>,
+    secret_token: Option<String>,
+    exchanged_bearer: Mutex<Option<String>>,
+    http: Agent,
+}
+
+impl OciRulepackClient {
+    pub fn new(secret_token: Option<String>) -> Self {
+        let username = std::env::var("FOUINE_OCI_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Self::with_credentials(username, secret_token)
+    }
+
+    pub fn with_credentials(username: Option<String>, secret_token: Option<String>) -> Self {
+        let config = Agent::config_builder()
+            .user_agent(concat!("fouine/", env!("CARGO_PKG_VERSION")))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            username,
+            secret_token,
+            exchanged_bearer: Mutex::new(None),
+            http: Agent::new_with_config(config),
+        }
+    }
+
+    fn current_auth_header(&self) -> Option<String> {
+        if let Ok(guard) = self.exchanged_bearer.lock()
+            && let Some(ref jwt) = *guard
+        {
+            return Some(format!("Bearer {jwt}"));
+        }
+        self.secret_token
+            .as_ref()
+            .map(|tok| format!("Bearer {tok}"))
+    }
+
+    /// Performs standard OCI Distribution v2 `WWW-Authenticate: Bearer realm="...",service="...",scope="..."`
+    /// token exchange (required by GHCR `ghcr.io`, GitLab `registry.gitlab.com`, Codeberg, Forgejo, and Harbor).
+    fn exchange_bearer_token(&self, www_authenticate: &str) -> Result<String, CacheError> {
+        let rest = www_authenticate
+            .trim()
+            .strip_prefix("Bearer ")
+            .or_else(|| www_authenticate.trim().strip_prefix("bearer "))
+            .ok_or_else(|| {
+                CacheError::Http(format!("unsupported auth challenge: {www_authenticate}"))
+            })?;
+
+        let params = parse_www_authenticate_params(rest);
+        let realm = params
+            .get("realm")
+            .ok_or_else(|| CacheError::Http("OCI Bearer challenge missing realm".into()))?;
+        let mut token_url = realm.clone();
+        let mut sep = if token_url.contains('?') { '&' } else { '?' };
+        if let Some(service) = params.get("service") {
+            token_url.push(sep);
+            token_url.push_str("service=");
+            token_url.push_str(&pct_encode_query(service));
+            sep = '&';
+        }
+        if let Some(scope) = params.get("scope") {
+            token_url.push(sep);
+            token_url.push_str("scope=");
+            token_url.push_str(&pct_encode_query(scope));
+        }
+
+        let mut req = self.http.get(&token_url);
+        if let Some(ref tok) = self.secret_token {
+            let user = self.username.as_deref().unwrap_or("token");
+            let b64 = base64_encode(format!("{user}:{tok}").as_bytes());
+            req = req.header("Authorization", &format!("Basic {b64}"));
+        }
+        let mut resp = req.call().map_err(|e| CacheError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(CacheError::Http(format!(
+                "OCI token exchange at `{realm}` returned HTTP {status}"
+            )));
+        }
+        let json: serde_json::Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| CacheError::Http(e.to_string()))?;
+        let jwt = json
+            .get("token")
+            .or_else(|| json.get("access_token"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CacheError::Http("OCI token response missing `token` field".into()))?
+            .to_string();
+
+        if let Ok(mut guard) = self.exchanged_bearer.lock() {
+            *guard = Some(jwt.clone());
+        }
+        Ok(jwt)
+    }
+
+    fn oci_get(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
+        for attempt in 0..2 {
+            let mut req = self.http.get(url);
+            if let Some(a) = accept {
+                req = req.header("Accept", a);
+            }
+            if let Some(auth) = self.current_auth_header() {
+                req = req.header("Authorization", &auth);
+            }
+            let resp = req.call().map_err(|e| CacheError::Http(e.to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401
+                && attempt == 0
+                && let Some(challenge) = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+            {
+                self.exchange_bearer_token(challenge)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(CacheError::Http(format!(
+                    "GET {url} returned HTTP {status}"
+                )));
+            }
+            return Ok(resp);
+        }
+        Err(CacheError::Http(format!("GET {url} unauthorized")))
+    }
+
+    fn oci_post_empty(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
+        for attempt in 0..2 {
+            let mut req = self.http.post(url);
+            if let Some(auth) = self.current_auth_header() {
+                req = req.header("Authorization", &auth);
+            }
+            let resp = req
+                .send(&[][..])
+                .map_err(|e| CacheError::Http(e.to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401
+                && attempt == 0
+                && let Some(challenge) = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+            {
+                self.exchange_bearer_token(challenge)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(CacheError::Http(format!(
+                    "POST {url} returned HTTP {status}"
+                )));
+            }
+            return Ok(resp);
+        }
+        Err(CacheError::Http(format!("POST {url} unauthorized")))
+    }
+
+    fn oci_put(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
+        for attempt in 0..2 {
+            let mut req = self.http.put(url).header("Content-Type", content_type);
+            if let Some(auth) = self.current_auth_header() {
+                req = req.header("Authorization", &auth);
+            }
+            let resp = req
+                .send(body)
+                .map_err(|e| CacheError::Http(e.to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401
+                && attempt == 0
+                && let Some(challenge) = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+            {
+                self.exchange_bearer_token(challenge)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(CacheError::Http(format!(
+                    "PUT {url} returned HTTP {status}"
+                )));
+            }
+            return Ok(resp);
+        }
+        Err(CacheError::Http(format!("PUT {url} unauthorized")))
+    }
+
+    /// Discovers available SemVer rulepack versions on an OCI registry (`ADR-014 §4.1`):
+    /// 1. Tries `GET /v2/<repo>/manifests/index` (works with pull-only tokens where `/tags/list` is disabled);
+    /// 2. Falls back to standard OCI `GET /v2/<repo>/tags/list` + lightweight manifest fetches.
+    pub fn list_versions(
+        &self,
+        base_url: &str,
+        repository: &str,
+    ) -> Result<Vec<DiscoveredOciVersion>, CacheError> {
+        let base = base_url.trim_end_matches('/');
+
+        // 1. Try `:index` OCI Image Index first.
+        let index_url = format!("{base}/v2/{repository}/manifests/index");
+        let accept = format!("{OCI_INDEX_MEDIA_TYPE}, application/json");
+        if let Ok(mut resp) = self.oci_get(&index_url, Some(&accept))
+            && let Ok(index) = resp.body_mut().read_json::<OciImageIndex>()
+            && !index.manifests.is_empty()
+        {
+            let mut out = Vec::new();
+            for desc in index.manifests {
+                let version = desc
+                    .annotations
+                    .get(ANN_VERSION)
+                    .cloned()
+                    .unwrap_or_default();
+                if version.is_empty() {
+                    continue;
+                }
+                let min_engine = desc
+                    .annotations
+                    .get(ANN_MIN_ENGINE_VERSION)
+                    .cloned()
+                    .unwrap_or_else(|| "0.1.0".into());
+                let format_version = desc
+                    .annotations
+                    .get(ANN_FORMAT_VERSION)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let manifest_sha256 = desc
+                    .digest
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&desc.digest)
+                    .to_ascii_lowercase();
+                out.push(DiscoveredOciVersion {
+                    version,
+                    min_engine_version: min_engine,
+                    format_version,
+                    manifest_sha256,
+                    layer_sha256: None,
+                });
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+
+        // 2. Fallback: standard OCI `GET /v2/<repo>/tags/list`
+        let tags_url = format!("{base}/v2/{repository}/tags/list?n=100");
+        let mut resp = self.oci_get(&tags_url, None)?;
+        let body: serde_json::Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| CacheError::Http(e.to_string()))?;
+        let tags: Vec<String> = body
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .filter(|t| t != "index")
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for tag in tags {
+            if let Ok((manifest, manifest_sha)) = self.fetch_manifest(base, repository, &tag) {
+                let version = manifest
+                    .annotations
+                    .get(ANN_VERSION)
+                    .cloned()
+                    .unwrap_or_else(|| tag.clone());
+                let min_engine = manifest
+                    .annotations
+                    .get(ANN_MIN_ENGINE_VERSION)
+                    .cloned()
+                    .unwrap_or_else(|| "0.1.0".into());
+                let format_version = manifest
+                    .annotations
+                    .get(ANN_FORMAT_VERSION)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let layer_sha = manifest.layers.first().and_then(|l| {
+                    l.digest
+                        .strip_prefix("sha256:")
+                        .map(str::to_ascii_lowercase)
+                });
+                out.push(DiscoveredOciVersion {
+                    version,
+                    min_engine_version: min_engine,
+                    format_version,
+                    manifest_sha256: manifest_sha,
+                    layer_sha256: layer_sha,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn fetch_manifest(
+        &self,
+        base_url: &str,
+        repository: &str,
+        reference: &str,
+    ) -> Result<(OciManifest, String), CacheError> {
+        let url = format!("{base_url}/v2/{repository}/manifests/{reference}");
+        let accept = format!("{OCI_MANIFEST_MEDIA_TYPE}, application/json");
+        let mut resp = self.oci_get(&url, Some(&accept))?;
+        let mut raw = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take((1024 * 1024) as u64)
+            .read_to_end(&mut raw)?;
+        let computed_sha = sha256_hex(&raw);
+        let manifest: OciManifest = serde_json::from_slice(&raw)?;
+        Ok((manifest, computed_sha))
+    }
+
+    /// Pulls a verified `.rpack` from an OCI v2 registry into `cache`, checking `@sha256:`
+    /// integrity (against either manifest or layer digest) and optional Ed25519 signature.
+    pub fn pull_rpack(
+        &self,
+        base_url: &str,
+        repository: &str,
+        tag_or_digest: &str,
+        expected_sha256: Option<&str>,
+        verifying_key: Option<&VerifyingKey>,
+        cache: &RulepackBlobCache,
+    ) -> Result<PulledRpack, CacheError> {
+        let base = base_url.trim_end_matches('/');
+        let manifest_ref = match expected_sha256 {
+            Some(sha) if tag_or_digest.is_empty() => format!("sha256:{sha}"),
+            _ => tag_or_digest.to_string(),
+        };
+        let (manifest, manifest_sha) = self.fetch_manifest(base, repository, &manifest_ref)?;
+        let layer = manifest
+            .layers
+            .first()
+            .ok_or_else(|| CacheError::Http("OCI rulepack manifest has no layers".into()))?;
+        let layer_sha = layer
+            .digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| CacheError::Http("OCI layer digest missing sha256: prefix".into()))?
+            .to_ascii_lowercase();
+
+        if let Some(exp) = expected_sha256 {
+            let exp_lower = exp.to_ascii_lowercase();
+            if manifest_sha != exp_lower && layer_sha != exp_lower {
+                return Err(CacheError::PackDigestMismatch);
+            }
+        }
+
+        let blob_url = format!("{base}/v2/{repository}/blobs/sha256:{layer_sha}");
+        let mut resp = self.oci_get(&blob_url, None)?;
+        let mut rpack_bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take((MAX_RPACK_BYTES + 1) as u64)
+            .read_to_end(&mut rpack_bytes)?;
+        if rpack_bytes.len() > MAX_RPACK_BYTES {
+            return Err(CacheError::Http(format!(
+                "rulepack blob exceeded {MAX_RPACK_BYTES} byte cap"
+            )));
+        }
+        if sha256_hex(&rpack_bytes) != layer_sha {
+            return Err(CacheError::PackDigestMismatch);
+        }
+
+        if let Some(vk) = verifying_key {
+            let sig_str = manifest
+                .annotations
+                .get(ANN_SIGNATURE)
+                .map(String::as_str)
+                .ok_or(CacheError::InvalidManifestSignature)?;
+            verify_rpack_signature(&rpack_bytes, sig_str, vk)?;
+        }
+
+        let (blob_path, _) = cache.put_blob(&rpack_bytes)?;
+        // Also alias the manifest sha256 so offline lookups by OCI manifest digest succeed in O(1)!
+        let _ = cache.record_ref_alias(&format!("sha256:{manifest_sha}"), &layer_sha);
+        if !tag_or_digest.is_empty() {
+            let _ =
+                cache.record_ref_alias(&format!("{base}/{repository}:{tag_or_digest}"), &layer_sha);
+        }
+
+        Ok(PulledRpack {
+            blob_path,
+            rpack_bytes,
+            manifest_sha256: manifest_sha,
+            layer_sha256: layer_sha,
+            version: manifest.annotations.get(ANN_VERSION).cloned(),
+            min_engine_version: manifest.annotations.get(ANN_MIN_ENGINE_VERSION).cloned(),
+            format_version: manifest
+                .annotations
+                .get(ANN_FORMAT_VERSION)
+                .and_then(|s| s.parse::<u32>().ok()),
+        })
+    }
+
+    /// Pushes a compiled `.rpack` blob + annotated OCI manifest at `<repo>:<version>` AND
+    /// updates `<repo>:index` OCI Image Index (`fouine rules push`, `ADR-014 §4.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_rpack(
+        &self,
+        base_url: &str,
+        repository: &str,
+        version: &str,
+        min_engine_version: &str,
+        format_version: u32,
+        rpack_bytes: &[u8],
+        signing_key: Option<&SigningKey>,
+    ) -> Result<String, CacheError> {
+        let base = base_url.trim_end_matches('/');
+
+        let config_bytes = br#"{}"#;
+        let config_sha = sha256_hex(config_bytes);
+        self.upload_blob(base, repository, &config_sha, config_bytes)?;
+
+        let layer_sha = sha256_hex(rpack_bytes);
+        self.upload_blob(base, repository, &layer_sha, rpack_bytes)?;
+
+        let mut annotations = DetMap::new();
+        annotations.insert(ANN_VERSION.into(), version.to_string());
+        annotations.insert(ANN_FORMAT_VERSION.into(), format_version.to_string());
+        annotations.insert(
+            ANN_MIN_ENGINE_VERSION.into(),
+            min_engine_version.to_string(),
+        );
+        if let Some(sk) = signing_key {
+            annotations.insert(ANN_SIGNATURE.into(), sign_rpack_bytes(rpack_bytes, sk));
+        }
+
+        let manifest = OciManifest {
+            schema_version: 2,
+            media_type: OCI_MANIFEST_MEDIA_TYPE.into(),
+            config: OciDescriptor {
+                media_type: FOUINE_CONFIG_MEDIA_TYPE.into(),
+                digest: format!("sha256:{config_sha}"),
+                size: config_bytes.len() as u64,
+                annotations: DetMap::new(),
+            },
+            layers: vec![OciDescriptor {
+                media_type: FOUINE_RPACK_MEDIA_TYPE.into(),
+                digest: format!("sha256:{layer_sha}"),
+                size: rpack_bytes.len() as u64,
+                annotations: DetMap::new(),
+            }],
+            annotations: annotations.clone(),
+        };
+
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let manifest_sha = sha256_hex(&manifest_bytes);
+        let manifest_url = format!("{base}/v2/{repository}/manifests/{version}");
+        let _ = self.oci_put(&manifest_url, OCI_MANIFEST_MEDIA_TYPE, &manifest_bytes)?;
+
+        // Best-effort update of `<repo>:index` OCI Image Index for pull-only token discovery.
+        let index_url = format!("{base}/v2/{repository}/manifests/index");
+        let mut index = self
+            .oci_get(&index_url, Some(OCI_INDEX_MEDIA_TYPE))
+            .ok()
+            .and_then(|mut r| r.body_mut().read_json::<OciImageIndex>().ok())
+            .unwrap_or_else(|| OciImageIndex {
+                schema_version: 2,
+                media_type: OCI_INDEX_MEDIA_TYPE.into(),
+                manifests: Vec::new(),
+            });
+        index
+            .manifests
+            .retain(|m| m.annotations.get(ANN_VERSION).map(String::as_str) != Some(version));
+        index.manifests.push(OciDescriptor {
+            media_type: OCI_MANIFEST_MEDIA_TYPE.into(),
+            digest: format!("sha256:{manifest_sha}"),
+            size: manifest_bytes.len() as u64,
+            annotations,
+        });
+        let index_bytes = serde_json::to_vec(&index)?;
+        let _ = self.oci_put(&index_url, OCI_INDEX_MEDIA_TYPE, &index_bytes);
+
+        Ok(manifest_sha)
+    }
+
+    fn upload_blob(
+        &self,
+        base: &str,
+        repository: &str,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<(), CacheError> {
+        let init_url = format!("{base}/v2/{repository}/blobs/uploads/");
+        let init_resp = self.oci_post_empty(&init_url)?;
+        let loc = init_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{base}/v2/{repository}/blobs/uploads/direct"));
+
+        let sep = if loc.contains('?') { '&' } else { '?' };
+        let upload_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+            format!("{loc}{sep}digest=sha256:{sha256}")
+        } else {
+            format!("{base}{loc}{sep}digest=sha256:{sha256}")
+        };
+        let _ = self.oci_put(&upload_url, "application/octet-stream", bytes)?;
+        Ok(())
+    }
+}
+
+fn parse_www_authenticate_params(input: &str) -> DetMap<String, String> {
+    let mut out = DetMap::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = input[k_start..i].trim().to_ascii_lowercase();
+        i += 1; // skip '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = input[v_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            input[v_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            out.insert(key, val);
+        }
+    }
+    out
+}
+
+fn pct_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn sign_rpack_bytes(rpack_bytes: &[u8], signing_key: &SigningKey) -> String {
+    let digest = sha256_bytes(rpack_bytes);
+    let sig: Signature = signing_key.sign(&digest);
+    let mut hex = String::with_capacity(128);
+    for b in sig.to_bytes() {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("ed25519:{hex}")
+}
+
+pub fn verify_rpack_signature(
+    rpack_bytes: &[u8],
+    sig_str: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<(), CacheError> {
+    let hex = sig_str
+        .strip_prefix("ed25519:")
+        .ok_or(CacheError::InvalidManifestSignature)?;
+    if hex.len() != 128 {
+        return Err(CacheError::InvalidManifestSignature);
+    }
+    let mut sig_bytes = [0u8; 64];
+    for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_nibble(pair[0]).ok_or(CacheError::InvalidManifestSignature)?;
+        let lo = hex_nibble(pair[1]).ok_or(CacheError::InvalidManifestSignature)?;
+        sig_bytes[i] = (hi << 4) | lo;
+    }
+    let sig = Signature::from_bytes(&sig_bytes);
+    let digest = sha256_bytes(rpack_bytes);
+    verifying_key
+        .verify(&digest, &sig)
+        .map_err(|_| CacheError::InvalidManifestSignature)
+}
+
+pub fn parse_ed25519_public_key(raw: &str) -> Result<VerifyingKey, CacheError> {
+    let hex = raw.trim().strip_prefix("ed25519:").unwrap_or(raw.trim());
+    if hex.len() != 64 {
+        return Err(CacheError::InvalidManifestSignature);
+    }
+    let mut bytes = [0u8; 32];
+    for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_nibble(pair[0]).ok_or(CacheError::InvalidManifestSignature)?;
+        let lo = hex_nibble(pair[1]).ok_or(CacheError::InvalidManifestSignature)?;
+        bytes[i] = (hi << 4) | lo;
+    }
+    VerifyingKey::from_bytes(&bytes).map_err(|_| CacheError::InvalidManifestSignature)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn oci_push_list_and_signed_pull_roundtrip_over_mock_registry() {
+        let blobs: Arc<Mutex<DetMap<String, Vec<u8>>>> = Arc::new(Mutex::new(DetMap::new()));
+        let manifests: Arc<Mutex<DetMap<String, Vec<u8>>>> = Arc::new(Mutex::new(DetMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let b_srv = Arc::clone(&blobs);
+        let m_srv = Arc::clone(&manifests);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && req_buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(hend) = header_end else { continue };
+                let hdr_str = String::from_utf8_lossy(&req_buf[..hend - 4]).to_string();
+                let body = req_buf[hend..hend + content_len].to_vec();
+                let mut first = hdr_str.lines().next().unwrap_or("").split_whitespace();
+                let method = first.next().unwrap_or("");
+                let target = first.next().unwrap_or("");
+
+                if method == "POST" && target.contains("/blobs/uploads/") {
+                    let resp = "HTTP/1.1 202 Accepted\r\nLocation: /v2/acme/rules/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if method == "PUT" && target.contains("/blobs/uploads/") {
+                    if let Some(dig) = target.split("digest=sha256:").nth(1) {
+                        b_srv.lock().unwrap().insert(dig.to_string(), body);
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                } else if method == "PUT" && target.contains("/manifests/") {
+                    let tag = target.rsplit('/').next().unwrap_or("").to_string();
+                    let sha = sha256_hex(&body);
+                    let mut guard = m_srv.lock().unwrap();
+                    guard.insert(tag, body.clone());
+                    guard.insert(format!("sha256:{sha}"), body);
+                    let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                } else if method == "GET" && target.contains("/manifests/") {
+                    let tag = target.rsplit('/').next().unwrap_or("");
+                    if let Some(data) = m_srv.lock().unwrap().get(tag).cloned() {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&data);
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                } else if method == "GET" && target.contains("/blobs/sha256:") {
+                    let dig = target.rsplit("sha256:").next().unwrap_or("");
+                    if let Some(data) = b_srv.lock().unwrap().get(dig).cloned() {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&data);
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let client = OciRulepackClient::new(None);
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let base = format!("http://{addr}");
+        let payload = b"FRPK\x00\x00\x00\x01mock-rpack-bytes";
+
+        let m_sha = client
+            .push_rpack(&base, "acme/rules", "1.2.3", "0.1.0", 1, payload, Some(&sk))
+            .unwrap();
+        let versions = client.list_versions(&base, "acme/rules").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "1.2.3");
+        assert_eq!(versions[0].manifest_sha256, m_sha);
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("fouine-oci-test-{}", std::process::id()));
+        let cache = RulepackBlobCache::new(&cache_dir);
+        let pulled = client
+            .pull_rpack(
+                &base,
+                "acme/rules",
+                "1.2.3",
+                Some(&m_sha),
+                Some(&vk),
+                &cache,
+            )
+            .unwrap();
+        assert_eq!(pulled.rpack_bytes, payload);
+        assert_eq!(pulled.version.as_deref(), Some("1.2.3"));
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn oci_www_authenticate_bearer_exchange_matches_ghcr_gitlab_codeberg() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let realm = format!("{base}/token");
+
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_lower = req.to_ascii_lowercase();
+                let first = req.lines().next().unwrap_or("");
+                if first.starts_with("GET /token?") {
+                    let jwt = if req_lower.contains("authorization: basic ") {
+                        "authed-jwt-xyz"
+                    } else {
+                        "anon-jwt-abc"
+                    };
+                    let body = format!(r#"{{"token":"{jwt}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first.starts_with("GET /v2/hibouhq/fouine-rules/manifests/index") {
+                    if !req_lower.contains("authorization: bearer authed-jwt-xyz")
+                        && !req_lower.contains("authorization: bearer anon-jwt-abc")
+                    {
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"ghcr.io\",scope=\"repository:hibouhq/fouine-rules:pull\"\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":42,"annotations":{"org.opencontainers.image.version":"1.2.3","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"1"}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let authed = OciRulepackClient::with_credentials(
+            Some("ggjulio".into()),
+            Some("ghs_mock_token".into()),
+        );
+        let versions = authed.list_versions(&base, "hibouhq/fouine-rules").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "1.2.3");
+
+        let anon = OciRulepackClient::with_credentials(None, None);
+        let versions = anon.list_versions(&base, "hibouhq/fouine-rules").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "1.2.3");
+    }
+}

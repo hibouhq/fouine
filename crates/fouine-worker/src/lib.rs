@@ -15,8 +15,10 @@ use fouine_lang_java::JavaFrontend;
 use fouine_lang_python::PythonFrontend;
 use fouine_lang_rust::RustFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
-use fouine_rules::CompiledRulePack;
-use fouine_sarif::{HibouCoverage, SarifBuildInput, SarifLog, ScanNotification};
+use fouine_rules::{CompiledRulePack, IgnoreEntry, apply_repo_ignores, glob_matches};
+use fouine_sarif::{
+    HibouCoverage, RulepackProvenance, SarifBuildInput, SarifLog, ScanNotification,
+};
 use fouine_scheduler::{BackpressureController, ResourceBudget, WorkItem, run_lpt_stage1};
 use fouine_taint::{
     Finding, NoopSummaryCache, SummaryCache, SummarySolveStats, SymbolGraph,
@@ -35,6 +37,11 @@ pub struct ScanConfig {
     pub debug_disable_prefilter: bool,
     pub engine_version: String,
     pub base_commit_sha: Option<String>,
+    pub exclude_paths: Vec<String>,
+    pub ignores: Vec<IgnoreEntry>,
+    pub reference_date: Option<String>,
+    pub rulepacks: Vec<RulepackProvenance>,
+    pub extra_notifications: Vec<ScanNotification>,
 }
 
 impl Default for ScanConfig {
@@ -51,6 +58,11 @@ impl Default for ScanConfig {
             debug_disable_prefilter: false,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             base_commit_sha: None,
+            exclude_paths: Vec::new(),
+            ignores: Vec::new(),
+            reference_date: None,
+            rulepacks: Vec::new(),
+            extra_notifications: Vec::new(),
         }
     }
 }
@@ -79,12 +91,71 @@ pub fn consistent_shard(path: &RepoPath, shard_total: usize) -> usize {
 
 /// Loads all eligible source & IaC files under `root`, normalizing `\r\n` -> `\n` (`ADR-002 §3.2`).
 pub fn load_workspace_files(root: &Path) -> io::Result<DetMap<RepoPath, String>> {
+    load_workspace_files_filtered(root, &[], &[])
+}
+
+/// Loads eligible files under `root` restricted to optional `targets` and excluding `exclude_globs`
+/// (`ADR-014 §4.5` multi-target `-- <targets...>` + repeatable `--exclude=<glob>`).
+pub fn load_workspace_files_filtered(
+    root: &Path,
+    targets: &[PathBuf],
+    exclude_globs: &[String],
+) -> io::Result<DetMap<RepoPath, String>> {
     let mut out = DetMap::new();
-    walk_dir(root, root, &mut out)?;
+    if targets.is_empty() {
+        walk_dir(root, root, exclude_globs, &mut out)?;
+        return Ok(out);
+    }
+
+    for target in targets {
+        let abs = if target.is_absolute() {
+            target.clone()
+        } else {
+            root.join(target)
+        };
+        if abs.is_dir() {
+            walk_dir(root, &abs, exclude_globs, &mut out)?;
+        } else if abs.is_file() {
+            load_single_file(root, &abs, exclude_globs, &mut out);
+        }
+    }
     Ok(out)
 }
 
-fn walk_dir(root: &Path, dir: &Path, out: &mut DetMap<RepoPath, String>) -> io::Result<()> {
+fn load_single_file(
+    root: &Path,
+    path: &Path,
+    exclude_globs: &[String],
+    out: &mut DetMap<RepoPath, String>,
+) {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == ".fouine.yaml" {
+        return;
+    }
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if exclude_globs.iter().any(|g| glob_matches(g, &rel_str)) {
+        return;
+    }
+    let Ok(repo_path) = RepoPath::new(rel_str) else {
+        return;
+    };
+    if is_supported_file(&repo_path)
+        && let Ok(raw) = fs::read(path)
+    {
+        let normalized = normalize_newlines(&raw);
+        if let Ok(text) = String::from_utf8(normalized) {
+            out.insert(repo_path, text);
+        }
+    }
+}
+
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    exclude_globs: &[String],
+    out: &mut DetMap<RepoPath, String>,
+) -> io::Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
@@ -94,28 +165,21 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut DetMap<RepoPath, String>) -> io::
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if matches!(
             name,
-            ".git" | "target" | "node_modules" | ".terraform" | "vendor" | "dist" | "build"
+            ".git"
+                | ".fouine"
+                | "target"
+                | "node_modules"
+                | ".terraform"
+                | "vendor"
+                | "dist"
+                | "build"
         ) {
             continue;
         }
         if path.is_dir() {
-            walk_dir(root, &path, out)?;
+            walk_dir(root, &path, exclude_globs, out)?;
         } else if path.is_file() {
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let Ok(repo_path) = RepoPath::new(rel_str) else {
-                continue;
-            };
-            if is_supported_file(&repo_path)
-                && let Ok(raw) = fs::read(&path)
-            {
-                let normalized = normalize_newlines(&raw);
-                if let Ok(text) = String::from_utf8(normalized) {
-                    out.insert(repo_path, text);
-                }
-            }
+            load_single_file(root, &path, exclude_globs, out);
         }
     }
     Ok(())
@@ -271,7 +335,7 @@ pub fn scan_workspace_in_memory(
     }
 
     let ast_meta = pack.ast_rule_meta();
-    let findings = stitch_findings(
+    let mut findings = stitch_findings(
         &units,
         &normalized_files,
         &graph,
@@ -279,8 +343,13 @@ pub fn scan_workspace_in_memory(
         &pack.taint_specs,
         &ast_meta,
     );
+    apply_repo_ignores(
+        &mut findings,
+        &config.ignores,
+        config.reference_date.as_deref(),
+    );
 
-    let mut notifications: Vec<ScanNotification> = Vec::new();
+    let mut notifications: Vec<ScanNotification> = config.extra_notifications.clone();
     for unit in &units {
         if let Some(reason) = unit.skipped {
             notifications.push(ScanNotification::FileSkipped {
@@ -321,12 +390,14 @@ pub fn scan_workspace_in_memory(
         recomputed_units,
         recomputed_sccs: solved.stats.recomputed_sccs,
         early_cutoff_hits: solved.stats.early_cutoff_hits,
+        excluded_paths: config.exclude_paths.clone(),
     };
 
     let sarif = SarifLog::from_scan(&SarifBuildInput {
         engine_version: &config.engine_version,
         engine_digest: engine_digest(),
         rulepack_digest: pack.rpack_digest,
+        rulepacks: &config.rulepacks,
         findings: &findings,
         notifications: &notifications,
         coverage,
@@ -344,13 +415,24 @@ pub fn scan_workspace_in_memory(
     }
 }
 
-/// Scans a directory on disk using `load_workspace_files` + `scan_workspace_in_memory`.
+/// Scans a directory on disk using `load_workspace_files_filtered` + `scan_workspace_in_memory`.
 pub fn scan_directory(
     root: &Path,
     pack: &CompiledRulePack,
     config: &ScanConfig,
 ) -> io::Result<ScanOutput> {
-    let files = load_workspace_files(root)?;
+    let files = load_workspace_files_filtered(root, &[], &config.exclude_paths)?;
+    Ok(scan_workspace_in_memory(&files, pack, config))
+}
+
+/// Scans one or more target paths relative to `root` (`fouine scan -- <targets...>`).
+pub fn scan_targets(
+    root: &Path,
+    targets: &[PathBuf],
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+) -> io::Result<ScanOutput> {
+    let files = load_workspace_files_filtered(root, targets, &config.exclude_paths)?;
     Ok(scan_workspace_in_memory(&files, pack, config))
 }
 

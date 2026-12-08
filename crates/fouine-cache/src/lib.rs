@@ -19,7 +19,12 @@ use fouine_core::{CallableId, ContentDigest, DetMap, RepoPath};
 use fouine_ir::{CallableSummary, UnitFacts};
 use fouine_taint::SummaryCache;
 
+pub mod oci;
 pub mod remote;
+pub use oci::{
+    DiscoveredOciVersion, OciRulepackClient, PulledRpack, RulepackBlobCache,
+    parse_ed25519_public_key, sha256_hex, sign_rpack_bytes, verify_rpack_signature,
+};
 pub use remote::{RemoteCasClient, sign_manifest, verify_manifest};
 
 const MAGIC: &[u8; 4] = b"FPK1";

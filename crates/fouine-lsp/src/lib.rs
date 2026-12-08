@@ -469,11 +469,20 @@ pub fn finding_to_lsp_diagnostic(root_uri: &str, f: &Finding) -> LspDiagnostic {
 
 /// Standards-compliant LSP 3.17/3.18 JSON-RPC stdio server (`fouine lsp --stdio`).
 pub fn run_stdio_server(cache_dir: Option<PathBuf>) -> io::Result<()> {
+    run_stdio_server_with_pack(cache_dir, CompiledRulePack::embedded_default())
+}
+
+/// Starts the stdio LSP server with an explicit resolved `CompiledRulePack` (`--managed --rpack ...` or `.fouine.yaml`).
+pub fn run_stdio_server_with_pack(
+    cache_dir: Option<PathBuf>,
+    pack: CompiledRulePack,
+) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
     let mut state = LspServerState::new("file://", cache_dir);
+    state.pack = pack;
 
     while let Some(msg) = read_lsp_message(&mut reader)? {
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");

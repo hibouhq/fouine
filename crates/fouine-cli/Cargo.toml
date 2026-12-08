@@ -11,11 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+ed25519-dalek.workspace = true
 fouine-bench.workspace = true
 fouine-cache.workspace = true
 fouine-core.workspace = true
 fouine-lsp.workspace = true
 fouine-rules.workspace = true
+fouine-sarif.workspace = true
 fouine-scheduler.workspace = true
 fouine-taint.workspace = true
 fouine-worker.workspace = true

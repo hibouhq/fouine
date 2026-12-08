@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod rules_cmd;
+
 use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use fouine_bench::{
     RunnerSpec, compare_observations, execute_bench_run, parse_ghas_alerts,
@@ -15,11 +17,16 @@ use fouine_bench::{
 };
 use fouine_cache::{Fpack, LocalCas, RemoteAccess, RemoteCasClient, RemoteEndpoint};
 use fouine_core::{ContentDigest, DetSet, FuelLimits, RepoPath};
-use fouine_rules::{CompiledRulePack, verify::evaluate_annotations};
+use fouine_rules::{CompiledRulePack, UpgradeLevel, verify::evaluate_annotations};
 use fouine_scheduler::{ResourceBudget, ResourceProfile, parse_memory_size};
+use fouine_taint::FindingSeverity;
 use fouine_worker::{
-    ScanConfig, load_workspace_files, run_worker_stage1_shard, scan_directory,
+    ScanConfig, load_workspace_files, run_worker_stage1_shard, scan_directory, scan_targets,
     scan_workspace_in_memory,
+};
+use rules_cmd::{
+    ResolveOptions, cmd_rules_diff, cmd_rules_pull, cmd_rules_push, cmd_rules_show,
+    cmd_rules_upgrade, collect_yaml_rules, resolve_scan_setup,
 };
 
 #[derive(Parser)]
@@ -33,45 +40,81 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args)]
+struct ScanArgs {
+    /// One or more target directories/files (defaults to `.`; supports `-- <target_1> [<target_2>...]`).
+    #[arg(default_value = ".")]
+    targets: Vec<PathBuf>,
+    #[arg(long)]
+    sarif_output: Option<PathBuf>,
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+    #[arg(long)]
+    max_memory: Option<String>,
+    #[arg(long, default_value = "balanced")]
+    profile: String,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    rpack_cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    remote_cache: Option<String>,
+    #[arg(long, default_value = "hibouhq")]
+    remote_org: String,
+    #[arg(long, default_value = "default")]
+    remote_repo: String,
+    #[arg(long, default_value = "latest")]
+    remote_ref: String,
+    #[arg(long)]
+    remote_write: bool,
+    #[arg(long)]
+    scip: Option<PathBuf>,
+    #[arg(long)]
+    no_cache: bool,
+    /// Explicit `.fouine.yaml` path (env: `FOUINE_CONFIG`).
+    #[arg(long, env = "FOUINE_CONFIG")]
+    config: Option<PathBuf>,
+    /// Hibou-managed mode: ignores `.fouine.yaml` policy fields in favor of plan-pinned `--rpack` flags (`ADR-014 §4.5`).
+    #[arg(long)]
+    managed: bool,
+    /// Repeatable exact base `.rpack` stack (omits embedded Layer 1 unless `embedded` is listed).
+    #[arg(long = "rpack", env = "FOUINE_RPACK", value_delimiter = ',')]
+    rpacks: Vec<PathBuf>,
+    /// Repeatable custom `.rpack` files appended on top of default Layer 1.
+    #[arg(long = "extra-rpack")]
+    extra_rpacks: Vec<PathBuf>,
+    /// Ephemeral one-shot SemVer version or `embedded` without editing `.fouine.yaml`.
+    #[arg(long, env = "FOUINE_RULES_VERSION")]
+    rules_version: Option<String>,
+    #[arg(long)]
+    rules: Option<PathBuf>,
+    #[arg(long)]
+    no_default_rules: bool,
+    #[arg(long)]
+    no_repo_rules: bool,
+    #[arg(long)]
+    no_repo_ignore: bool,
+    #[arg(long)]
+    allow_repo_ignore: bool,
+    /// Repeatable glob exclusions (`--exclude=vendor/**`).
+    #[arg(long = "exclude")]
+    excludes: Vec<String>,
+    /// Repeatable rule IDs to disable (`--exclude-rule FJ327`).
+    #[arg(long = "exclude-rule")]
+    exclude_rules: Vec<String>,
+    /// Optional ISO `YYYY-MM-DD` date for deterministic `.fouine.yaml` `ignore[].expires` evaluation.
+    #[arg(long)]
+    reference_date: Option<String>,
+    #[arg(long)]
+    debug_disable_prefilter: bool,
+    #[arg(long)]
+    fail_on_findings: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a repository or directory (Code SAST + IaC) and optionally emit SARIF 2.1.0.
-    Scan {
-        #[arg(default_value = ".")]
-        target: PathBuf,
-        #[arg(long)]
-        sarif_output: Option<PathBuf>,
-        #[arg(short = 'j', long)]
-        jobs: Option<usize>,
-        #[arg(long)]
-        max_memory: Option<String>,
-        #[arg(long, default_value = "balanced")]
-        profile: String,
-        #[arg(long)]
-        cache_dir: Option<PathBuf>,
-        #[arg(long)]
-        remote_cache: Option<String>,
-        #[arg(long, default_value = "hibouhq")]
-        remote_org: String,
-        #[arg(long, default_value = "default")]
-        remote_repo: String,
-        #[arg(long, default_value = "latest")]
-        remote_ref: String,
-        #[arg(long)]
-        remote_write: bool,
-        #[arg(long)]
-        scip: Option<PathBuf>,
-        #[arg(long)]
-        no_cache: bool,
-        #[arg(long)]
-        rpack: Option<PathBuf>,
-        #[arg(long)]
-        rules: Option<PathBuf>,
-        #[arg(long)]
-        debug_disable_prefilter: bool,
-        #[arg(long)]
-        fail_on_findings: bool,
-    },
+    /// Scan a repository or one or more target paths (Code SAST + IaC) and optionally emit SARIF 2.1.0.
+    Scan(Box<ScanArgs>),
     /// Run a stateless distributed Stage 1 shard worker (`--shard-index k --shard-total N`).
     Worker {
         #[arg(default_value = ".")]
@@ -82,6 +125,14 @@ enum Commands {
         shard_total: usize,
         #[arg(long)]
         cache_dir: PathBuf,
+        #[arg(long)]
+        managed: bool,
+        #[arg(long = "rpack", env = "FOUINE_RPACK", value_delimiter = ',')]
+        rpacks: Vec<PathBuf>,
+        #[arg(long, env = "FOUINE_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        rpack_cache_dir: Option<PathBuf>,
     },
     /// Run the long-lived stdio Language Server (`fouine lsp --stdio`).
     Lsp {
@@ -89,6 +140,16 @@ enum Commands {
         stdio: bool,
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        managed: bool,
+        #[arg(long = "rpack", env = "FOUINE_RPACK", value_delimiter = ',')]
+        rpacks: Vec<PathBuf>,
+        #[arg(long, env = "FOUINE_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        rpack_cache_dir: Option<PathBuf>,
     },
     /// Compile and verify OpenGrep/native YAML rules and test fixtures.
     Rules {
@@ -109,13 +170,86 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum RulesAction {
+    /// Compile YAML rules & taint models into a deterministic `FRPK` `.rpack` bundle.
     Compile {
         dir: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        #[arg(long)]
+        namespace: Option<String>,
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        bundle_version: String,
     },
-    Verify {
-        dir: PathBuf,
+    /// Verify `// ruleid:` and `// ok:` annotated rule fixtures.
+    Verify { dir: PathBuf },
+    /// Push a compiled `.rpack` to an OCI v2 registry (`ghcr.io`, GitLab, Codeberg, Forgejo, Artifactory) and update `:index`.
+    Push {
+        oci_ref: String,
+        rpack: PathBuf,
+        #[arg(long, env = "FOUINE_RPACK_SIGNING_KEY")]
+        signing_key: Option<String>,
+        #[arg(long, env = "FOUINE_OCI_TOKEN")]
+        token: Option<String>,
+    },
+    /// Fetch and verify rulepacks pinned in `.fouine.yaml` into the stateless blob cache (`ADR-014 §4.4`).
+    Pull {
+        /// Optional explicit OCI ref to cache (otherwise pulls all pins in `.fouine.yaml`).
+        oci_ref: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, env = "FOUINE_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        rpack_cache_dir: Option<PathBuf>,
+        #[arg(long, env = "FOUINE_OCI_TOKEN")]
+        token: Option<String>,
+    },
+    /// Upgrade pinned rulepacks in `.fouine.yaml` (defaults to `--major` compatible with running engine).
+    Upgrade {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, env = "FOUINE_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        rpack_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["minor", "patch"])]
+        major: bool,
+        #[arg(long, conflicts_with_all = ["major", "patch"])]
+        minor: bool,
+        #[arg(long, conflicts_with_all = ["major", "minor"])]
+        patch: bool,
+        #[arg(long)]
+        dry_run: bool,
+        /// Preview exact codebase finding delta (`+ introduced`, `- eliminated`) using warm `.fpack` CAS.
+        #[arg(long)]
+        impact: Option<PathBuf>,
+        #[arg(long)]
+        default_registry: Option<String>,
+        #[arg(long, env = "FOUINE_OCI_TOKEN")]
+        token: Option<String>,
+    },
+    /// Diff two `.rpack` bundles offline (YAML patch + optional warm-CAS `--impact <dir>` finding delta).
+    Diff {
+        /// Base pack (omit both args to diff `embedded` vs `.fouine.yaml` stack).
+        from: Option<String>,
+        /// Target pack (when only `from` is provided, compares `embedded` against `from`).
+        to: Option<String>,
+        #[arg(short = 'p', long)]
+        patch: bool,
+        #[arg(long)]
+        impact: Option<PathBuf>,
+        #[arg(long)]
+        rpack_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Print the exact Apache-2.0 YAML source, CWEs, and metadata of a rule.
+    Show {
+        rule_id: String,
+        #[arg(long)]
+        rpack: Option<PathBuf>,
     },
 }
 
@@ -201,26 +335,62 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Scan {
-            target,
-            sarif_output,
-            jobs,
-            max_memory,
-            profile,
-            cache_dir,
-            remote_cache,
-            remote_org,
-            remote_repo,
-            remote_ref,
-            remote_write,
-            scip,
-            no_cache,
-            rpack,
-            rules,
-            debug_disable_prefilter,
-            fail_on_findings,
-        } => {
-            let pack = load_rule_pack(rpack.as_deref(), rules.as_deref())?;
+        Commands::Scan(args) => {
+            let ScanArgs {
+                targets,
+                sarif_output,
+                jobs,
+                max_memory,
+                profile,
+                cache_dir,
+                rpack_cache_dir,
+                remote_cache,
+                remote_org,
+                remote_repo,
+                remote_ref,
+                remote_write,
+                scip,
+                no_cache,
+                config,
+                managed,
+                rpacks,
+                extra_rpacks,
+                rules_version,
+                rules,
+                no_default_rules,
+                no_repo_rules,
+                no_repo_ignore,
+                allow_repo_ignore,
+                excludes,
+                exclude_rules,
+                reference_date,
+                debug_disable_prefilter,
+                fail_on_findings,
+            } = *args;
+            let (workspace_root, sub_targets): (PathBuf, Vec<PathBuf>) =
+                if targets.len() == 1 && targets[0].is_dir() {
+                    (targets[0].clone(), Vec::new())
+                } else {
+                    (PathBuf::from("."), targets)
+                };
+
+            let resolved = resolve_scan_setup(&ResolveOptions {
+                workspace_root: &workspace_root,
+                config_path: config.as_deref(),
+                managed,
+                rpacks: &rpacks,
+                extra_rpacks: &extra_rpacks,
+                rules_version: rules_version.as_deref(),
+                rules_dir: rules.as_deref(),
+                no_default_rules,
+                no_repo_rules,
+                no_repo_ignore,
+                allow_repo_ignore,
+                cli_exclude_paths: &excludes,
+                cli_exclude_rules: &exclude_rules,
+                rpack_cache_dir: rpack_cache_dir.as_deref(),
+            })?;
+
             let detected = ResourceBudget::detect().unwrap_or(ResourceBudget {
                 jobs: 2,
                 max_memory_bytes: None,
@@ -252,7 +422,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
 
-            let config = ScanConfig {
+            let scan_cfg = ScanConfig {
                 budget,
                 limits: FuelLimits::default(),
                 cache_dir: effective_cache_dir.clone(),
@@ -261,9 +431,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 debug_disable_prefilter,
                 engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 base_commit_sha: None,
+                exclude_paths: resolved.exclude_paths,
+                ignores: resolved.ignores,
+                reference_date,
+                rulepacks: resolved.provenance,
+                extra_notifications: resolved.extra_notifications,
             };
 
-            let out = scan_directory(&target, &pack, &config)?;
+            let out = if sub_targets.is_empty() {
+                scan_directory(&workspace_root, &resolved.pack, &scan_cfg)?
+            } else {
+                scan_targets(&workspace_root, &sub_targets, &resolved.pack, &scan_cfg)?
+            };
 
             if remote_write
                 && let (Some(remote_uri), Some(local_dir)) = (&remote_cache, &effective_cache_dir)
@@ -322,7 +501,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 suppressed_count
             );
 
-            if fail_on_findings && active_count > 0 {
+            let failed_threshold = if let Some(min_sev) = resolved.fail_on_severity {
+                out.findings
+                    .iter()
+                    .any(|f| f.suppression.is_none() && severity_meets(f.severity, min_sev))
+            } else {
+                false
+            };
+
+            if (fail_on_findings && active_count > 0) || failed_threshold {
                 Ok(ExitCode::from(2))
             } else {
                 Ok(ExitCode::SUCCESS)
@@ -333,6 +520,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             shard_index,
             shard_total,
             cache_dir,
+            managed,
+            rpacks,
+            config,
+            rpack_cache_dir,
         } => {
             if shard_total == 0 || shard_index >= shard_total {
                 return Err(format!(
@@ -340,12 +531,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            let resolved = resolve_scan_setup(&ResolveOptions {
+                workspace_root: &target,
+                config_path: config.as_deref(),
+                managed,
+                rpacks: &rpacks,
+                extra_rpacks: &[],
+                rules_version: None,
+                rules_dir: None,
+                no_default_rules: false,
+                no_repo_rules: false,
+                no_repo_ignore: true,
+                allow_repo_ignore: false,
+                cli_exclude_paths: &[],
+                cli_exclude_rules: &[],
+                rpack_cache_dir: rpack_cache_dir.as_deref(),
+            })?;
             let files = load_workspace_files(&target)?;
-            let pack = CompiledRulePack::builtin_default();
             let cas = LocalCas::new(&cache_dir);
             let (units, recomputed) = run_worker_stage1_shard(
                 &files,
-                &pack,
+                &resolved.pack,
                 &ScanConfig::default(),
                 shard_index,
                 shard_total,
@@ -360,23 +566,60 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Lsp {
             stdio: _,
             cache_dir,
+            workspace,
+            managed,
+            rpacks,
+            config,
+            rpack_cache_dir,
         } => {
-            fouine_lsp::run_stdio_server(cache_dir)?;
+            let resolved = resolve_scan_setup(&ResolveOptions {
+                workspace_root: &workspace,
+                config_path: config.as_deref(),
+                managed,
+                rpacks: &rpacks,
+                extra_rpacks: &[],
+                rules_version: None,
+                rules_dir: None,
+                no_default_rules: false,
+                no_repo_rules: false,
+                no_repo_ignore: false,
+                allow_repo_ignore: false,
+                cli_exclude_paths: &[],
+                cli_exclude_rules: &[],
+                rpack_cache_dir: rpack_cache_dir.as_deref(),
+            })?;
+            fouine_lsp::run_stdio_server_with_pack(cache_dir, resolved.pack)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Rules { action } => match action {
-            RulesAction::Compile { dir, output } => {
+            RulesAction::Compile {
+                dir,
+                output,
+                namespace,
+                bundle_version,
+            } => {
                 let yaml_files = collect_yaml_rules(&dir)?;
                 let refs: Vec<(&str, &str)> = yaml_files
                     .iter()
                     .map(|(n, s)| (n.as_str(), s.as_str()))
                     .collect();
-                let pack = CompiledRulePack::compile_yaml_documents(&refs)?;
+                let epoch = std::env::var("SOURCE_DATE_EPOCH")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let pack = CompiledRulePack::compile_yaml_documents_with_options(
+                    &refs,
+                    namespace.as_deref(),
+                    false,
+                )?
+                .with_bundle_version(bundle_version)
+                .with_bundle_epoch(epoch);
                 fs::write(&output, pack.to_bytes()?)?;
                 println!(
-                    "compiled {} rules into {} (blake3:{})",
+                    "compiled {} rules into {} (v{}, blake3:{})",
                     pack.rules.len(),
                     output.display(),
+                    pack.bundle_version,
                     pack.rpack_digest.to_hex()
                 );
                 Ok(ExitCode::SUCCESS)
@@ -387,7 +630,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .iter()
                     .map(|(n, s)| (n.as_str(), s.as_str()))
                     .collect();
-                let mut pack = CompiledRulePack::builtin_default();
+                let mut pack = CompiledRulePack::embedded_default();
                 if !refs.is_empty() {
                     let custom = CompiledRulePack::compile_yaml_documents(&refs)?;
                     pack = pack.merge_rules(&custom);
@@ -426,6 +669,131 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     Ok(ExitCode::FAILURE)
                 }
+            }
+            RulesAction::Push {
+                oci_ref,
+                rpack,
+                signing_key,
+                token,
+            } => {
+                cmd_rules_push(&oci_ref, &rpack, signing_key.as_deref(), token)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Pull {
+                oci_ref,
+                workspace,
+                config,
+                rpack_cache_dir,
+                token,
+            } => {
+                cmd_rules_pull(
+                    &workspace,
+                    config.as_deref(),
+                    rpack_cache_dir.as_deref(),
+                    oci_ref.as_deref(),
+                    token,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Upgrade {
+                workspace,
+                config,
+                rpack_cache_dir,
+                cache_dir,
+                major: _,
+                minor,
+                patch,
+                dry_run,
+                impact,
+                default_registry,
+                token,
+            } => {
+                let level = if patch {
+                    UpgradeLevel::Patch
+                } else if minor {
+                    UpgradeLevel::Minor
+                } else {
+                    UpgradeLevel::Major
+                };
+                cmd_rules_upgrade(
+                    &workspace,
+                    config.as_deref(),
+                    rpack_cache_dir.as_deref(),
+                    cache_dir.as_deref(),
+                    level,
+                    dry_run,
+                    impact.as_deref(),
+                    default_registry.as_deref(),
+                    token,
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Diff {
+                from,
+                to,
+                patch,
+                impact,
+                rpack_cache_dir,
+                cache_dir,
+            } => {
+                match (from, to) {
+                    (Some(a), Some(b)) => cmd_rules_diff(
+                        &a,
+                        &b,
+                        patch,
+                        impact.as_deref(),
+                        rpack_cache_dir.as_deref(),
+                        cache_dir.as_deref(),
+                    )?,
+                    (Some(target_pack), None) => cmd_rules_diff(
+                        "embedded",
+                        &target_pack,
+                        patch,
+                        impact.as_deref(),
+                        rpack_cache_dir.as_deref(),
+                        cache_dir.as_deref(),
+                    )?,
+                    (None, _) => {
+                        let resolved = resolve_scan_setup(&ResolveOptions {
+                            workspace_root: Path::new("."),
+                            config_path: None,
+                            managed: false,
+                            rpacks: &[],
+                            extra_rpacks: &[],
+                            rules_version: None,
+                            rules_dir: None,
+                            no_default_rules: false,
+                            no_repo_rules: false,
+                            no_repo_ignore: false,
+                            allow_repo_ignore: false,
+                            cli_exclude_paths: &[],
+                            cli_exclude_rules: &[],
+                            rpack_cache_dir: rpack_cache_dir.as_deref(),
+                        })?;
+                        let base = CompiledRulePack::embedded_default();
+                        let diff = fouine_rules::diff_packs(&base, &resolved.pack);
+                        if patch {
+                            print!("{}", diff.render_patch());
+                        } else {
+                            print!("{}", diff.render_summary());
+                        }
+                        if let Some(dir) = impact.as_deref() {
+                            let cfg = ScanConfig {
+                                cache_dir,
+                                ..Default::default()
+                            };
+                            let b_out = scan_directory(dir, &base, &cfg)?;
+                            let a_out = scan_directory(dir, &resolved.pack, &cfg)?;
+                            let imp = fouine_rules::diff_findings(&b_out.findings, &a_out.findings);
+                            print!("{}", imp.render());
+                        }
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Show { rule_id, rpack } => {
+                cmd_rules_show(&rule_id, rpack.as_deref())?;
+                Ok(ExitCode::SUCCESS)
             }
         },
         Commands::Cache { action } => match action {
@@ -577,60 +945,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
-fn load_rule_pack(
-    rpack: Option<&Path>,
-    rules_dir: Option<&Path>,
-) -> Result<CompiledRulePack, Box<dyn std::error::Error>> {
-    if let Some(path) = rpack {
-        let bytes = fs::read(path)?;
-        return Ok(CompiledRulePack::from_bytes(&bytes)?);
-    }
-    if let Some(dir) = rules_dir {
-        let docs = collect_yaml_rules(dir)?;
-        let refs: Vec<(&str, &str)> = docs.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
-        return Ok(CompiledRulePack::compile_yaml_documents(&refs)?);
-    }
-    Ok(CompiledRulePack::builtin_default())
-}
-
-fn collect_yaml_rules(dir: &Path) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let mut out = Vec::new();
-    collect_yaml_rec(dir, &mut out)?;
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
-}
-
-fn collect_yaml_rec(
-    dir: &Path,
-    out: &mut Vec<(String, String)>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_yaml_rec(&path, out)?;
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "yaml" | "yml")
-        {
-            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.ends_with(".k8s.yaml")
-                || fname == "Chart.yaml"
-                || fname.starts_with("values")
-                || fname.starts_with("kustomization.")
-            {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path)
-                && (text.contains("apiVersion: fouine.hibou.dev/v1")
-                    || (!text.contains("apiVersion:")
-                        && (text.contains("\nrules:") || text.starts_with("rules:"))))
-            {
-                out.push((path.display().to_string(), text));
-            }
+fn severity_meets(actual: FindingSeverity, threshold: FindingSeverity) -> bool {
+    match threshold {
+        FindingSeverity::Error => actual == FindingSeverity::Error,
+        FindingSeverity::Warning => {
+            matches!(actual, FindingSeverity::Error | FindingSeverity::Warning)
         }
+        FindingSeverity::Note => true,
     }
-    Ok(())
 }
