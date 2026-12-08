@@ -401,3 +401,26 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
   defaults + Git-tracked `.fouine.yaml` + `fouine rules upgrade` ensures two developers
   and CI on the same commit **always** run the exact same rules, while `fouine rules diff --impact .`
   previews exact codebase effects in seconds before committing an upgrade.
+
+## Amendment — Official Rulepack Signing & Key Rotation (Keyless GitHub OIDC / Sigstore)
+
+- **Decision:** Official `ghcr.io/hibouhq/fouine-rules` releases **must not** use a
+  long-lived Ed25519 private key (`FOUINE_RPACK_SIGNING_KEY`) or a single static compiled-in
+  public key (`FOUINE_OFFICIAL_RPACK_PUBLIC_KEY`).
+- **Why:** A single static compiled-in public key creates both private-key exfiltration risk
+  and key-rotation / revocation breakage across already-installed `fouine` binaries,
+  undermining decoupled rulepack releases.
+- **Official trust model:**
+  1. `.github/workflows/release-rules.yml` signs every `rules/v*` release with **keyless
+     GitHub OIDC** (`actions/attest-build-provenance` SLSA Build L3 + `cosign sign-blob --yes`
+     via Sigstore Fulcio/Rekor) — zero long-lived private keys exist anywhere.
+  2. Consumers pin immutable `@sha256:<digest>` refs in `.fouine.yaml` and Hibou's
+     `scancatalog`, verifiable out-of-band via `gh attestation verify` / `cosign verify-blob`
+     pinned to workflow identity `hibouhq/fouine/.github/workflows/release-rules.yml@refs/tags/rules/v*`.
+  3. Future native verification inside `fouine rules pull/upgrade` will verify Sigstore /
+     GitHub OIDC bundles directly against that workflow identity (zero key rotation needed).
+- **Optional Ed25519 retained strictly for third-party / air-gapped packs:** `fouine rules keygen`,
+  `--signing-key`, and `.fouine.yaml` `publicKey: "ed25519:<hex>"` remain supported for
+  self-hosted or non-GitHub OCI registries (GitLab, Codeberg, Forgejo, Artifactory) where
+  operators manage their own internal keys.
+

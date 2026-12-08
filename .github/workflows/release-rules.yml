@@ -47,7 +47,6 @@ jobs:
         env:
           FOUINE_OCI_USER: ${{ github.actor }}
           FOUINE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FOUINE_RPACK_SIGNING_KEY: ${{ secrets.FOUINE_RPACK_SIGNING_KEY }}
         run: |
           VERSION="${GITHUB_REF_NAME#rules/v}"
           cargo run --locked --release -p fouine-cli -- rules push \

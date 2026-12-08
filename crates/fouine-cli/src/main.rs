@@ -251,6 +251,8 @@ enum RulesAction {
         #[arg(long)]
         rpack: Option<PathBuf>,
     },
+    /// Generate a fresh Ed25519 signing/verifying keypair for signed OCI `.rpack` releases.
+    Keygen,
 }
 
 #[derive(Subcommand)]
@@ -833,6 +835,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             RulesAction::Show { rule_id, rpack } => {
                 cmd_rules_show(&rule_id, rpack.as_deref())?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Keygen => {
+                rules_cmd::cmd_rules_keygen()?;
                 Ok(ExitCode::SUCCESS)
             }
         },

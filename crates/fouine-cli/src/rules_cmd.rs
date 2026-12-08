@@ -21,6 +21,24 @@ use fouine_sarif::{RulepackProvenance, ScanNotification};
 use fouine_taint::FindingSeverity;
 use fouine_worker::{ScanConfig, scan_directory};
 
+/// Generates a fresh Ed25519 signing/verifying keypair from OS entropy (`/dev/urandom`)
+/// for optional self-hosted / air-gapped third-party rulepacks.
+/// Official `hibouhq/fouine-rules` releases use keyless GitHub OIDC / Sigstore (`ADR-014 §4.1`).
+pub fn cmd_rules_keygen() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    let mut urandom = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to read OS CSPRNG (/dev/urandom): {e}"))?;
+    urandom.read_exact(&mut seed)?;
+    let sk = SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    let sk_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    let vk_hex: String = vk.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    println!("FOUINE_RPACK_SIGNING_KEY={sk_hex}");
+    println!("publicKey: \"ed25519:{vk_hex}\"");
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedScanSetup {
     pub pack: CompiledRulePack,
