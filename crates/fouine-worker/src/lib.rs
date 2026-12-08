@@ -208,6 +208,7 @@ pub fn scan_workspace_in_memory(
 
     let known_ids = pack.known_rule_ids();
     let mut iac_units = analyze_iac_workspace(&normalized_files, config.limits, Some(&known_ids));
+    pack.evaluate_iac_graph_rules(&mut iac_units);
     units.append(&mut iac_units);
     apply_cst_rules_to_units(
         &mut units,
@@ -370,6 +371,7 @@ fn extract_code_units(
         let unit_key = UnitFacts::unit_cache_key(
             ENGINE_IR_VERSION,
             frontend.grammar_version(),
+            pack.taint_model_pack_digest,
             src.as_bytes(),
         );
         if let Some(cas) = cas
@@ -405,11 +407,13 @@ fn extract_code_units(
         &bp,
         |path, (src, key), _arena| {
             let frontend = frontend_for_path(path).expect("filtered frontend exists");
+            let lang_models = pack.taint_models.for_language(frontend.language_id());
             let facts = frontend.extract_unit_facts(&ExtractionInput {
                 path,
                 normalized_source: src,
                 limits: config.limits,
                 known_rule_ids: Some(&known_ids),
+                taint_models: lang_models,
             });
             (*key, facts)
         },

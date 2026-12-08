@@ -8,8 +8,16 @@ use fouine_core::{
 };
 use fouine_ir::{
     BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator,
-    UnitFacts, models,
+    LanguageId, LanguageTaintModels, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind,
+    Terminator, UnitFacts,
+};
+
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
+    param_sources: Vec::new(),
+    expr_sources: Vec::new(),
+    sanitizers: Vec::new(),
+    propagators: Vec::new(),
+    sinks: Vec::new(),
 };
 
 pub struct RustFrontend;
@@ -80,7 +88,15 @@ impl LanguageFrontend for RustFrontend {
             .as_str()
             .trim_end_matches(".rs")
             .replace('/', "::");
-        walk_rust_items(tree.root_node(), src, input.path, &mod_prefix, &mut facts);
+        let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
+        walk_rust_items(
+            tree.root_node(),
+            src,
+            input.path,
+            &mod_prefix,
+            models,
+            &mut facts,
+        );
         facts
     }
 }
@@ -112,11 +128,18 @@ fn span_of(node: Node<'_>) -> SourceSpan {
     SourceSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
-fn walk_rust_items(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut UnitFacts) {
+fn walk_rust_items(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    owner: &str,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         match ch.kind() {
-            "function_item" => extract_rust_fn(ch, src, path, owner, facts),
+            "function_item" => extract_rust_fn(ch, src, path, owner, models, facts),
             "impl_item" => {
                 let ty = ch
                     .child_by_field_name("type")
@@ -135,7 +158,7 @@ fn walk_rust_items(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
                     });
                 }
                 if let Some(body) = ch.child_by_field_name("body") {
-                    walk_rust_items(body, src, path, &ty, facts);
+                    walk_rust_items(body, src, path, &ty, models, facts);
                 }
             }
             "mod_item" => {
@@ -144,7 +167,7 @@ fn walk_rust_items(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
                         .child_by_field_name("name")
                         .map(|n| text_of(n, src))
                         .unwrap_or("mod");
-                    walk_rust_items(body, src, path, &format!("{owner}::{mname}"), facts);
+                    walk_rust_items(body, src, path, &format!("{owner}::{mname}"), models, facts);
                 }
             }
             _ => {}
@@ -155,6 +178,7 @@ fn walk_rust_items(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
 struct RustLowerer<'a> {
     src: &'a str,
     cid: CallableId,
+    models: &'a LanguageTaintModels,
     spans: &'a mut SpanTable,
     next_local: u32,
     next_anchor: u32,
@@ -415,70 +439,100 @@ impl<'a> RustLowerer<'a> {
                     }
                 }
                 let dst = self.alloc_local(None);
+                let (recv_text, method_name) = func_text
+                    .rsplit_once("::")
+                    .or_else(|| func_text.rsplit_once('.'))
+                    .unwrap_or(("", func_text));
 
-                // Sources
-                if func_text.ends_with("env::var") || func_text.ends_with("env::args") {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SRC_ENV_OR_CLI,
-                        label_bits: 1,
-                        anchor: anc,
-                    });
+                // 1. Data-driven Sources
+                let matched_sources =
+                    self.models
+                        .match_call_sources(func_text, recv_text, method_name);
+                if !matched_sources.is_empty() {
+                    for (model_id, label_bits) in matched_sources {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::SourceAnchor {
+                            place: Place::local(dst),
+                            model_id,
+                            label_bits,
+                            anchor: anc,
+                        });
+                    }
                     return Operand::Place(Place::local(dst));
                 }
 
-                // Sanitizers: `.parse::<i64>()` / `.parse::<u64>()` / `Uuid::parse_str`
-                if func_text.contains(".parse")
-                    && (func_text.contains("i64")
-                        || func_text.contains("u64")
-                        || func_text.contains("usize"))
-                    && let Some(fn_node) = node.child_by_field_name("function")
-                    && let Some(recv) = fn_node.child_by_field_name("value")
-                    && let Operand::Place(p) = self.lower_expr(recv)
-                {
-                    self.push_stmt(FlowStmt::Assign {
-                        dst: Place::local(dst),
-                        src: Operand::Place(p),
-                    });
-                    let anc = self.alloc_anchor(node, "parse::<int>");
-                    self.push_stmt(FlowStmt::SanitizerAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SAN_INT_PARSE,
-                        sanitizer_bits: models::SAN_BIT_INT_PARSE,
-                        exact: true,
-                        anchor: anc,
-                    });
-                    return Operand::Place(Place::local(dst));
+                // 2. Data-driven Sanitizers (receiver or arg0)
+                let matched_sans =
+                    self.models
+                        .match_call_sanitizers(func_text, recv_text, method_name);
+                if !matched_sans.is_empty() {
+                    let sanitized_src = node
+                        .child_by_field_name("function")
+                        .and_then(|fn_node| fn_node.child_by_field_name("value"))
+                        .and_then(|recv| match self.lower_expr(recv) {
+                            Operand::Place(p) => Some(p),
+                            Operand::Constant(_) => None,
+                        })
+                        .or_else(|| {
+                            args.first().and_then(|op| match op {
+                                Operand::Place(p) => Some(p.clone()),
+                                Operand::Constant(_) => None,
+                            })
+                        });
+                    if let Some(p) = sanitized_src {
+                        self.push_stmt(FlowStmt::Assign {
+                            dst: Place::local(dst),
+                            src: Operand::Place(p),
+                        });
+                        for (san_id, san_bits) in matched_sans {
+                            let anc = self.alloc_anchor(node, func_text);
+                            self.push_stmt(FlowStmt::SanitizerAnchor {
+                                place: Place::local(dst),
+                                model_id: san_id,
+                                sanitizer_bits: san_bits,
+                                exact: true,
+                                anchor: anc,
+                            });
+                        }
+                        return Operand::Place(Place::local(dst));
+                    }
                 }
 
-                // Sinks: `sqlx::raw_sql`, `Command::new`
-                if (func_text.ends_with("raw_sql") || func_text.ends_with("execute_unprepared"))
+                // 3. Data-driven Propagators
+                let matched_props = self.models.match_call_propagators(func_text, method_name);
+                if !matched_props.is_empty()
                     && let Some(Operand::Place(p)) = args.first()
                 {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_SQL_EXEC,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
-                    return Operand::Place(Place::local(dst));
-                }
-                if func_text.ends_with("Command::new")
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    let anc = self.alloc_anchor(node, "Command::new");
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_CMD_EXEC,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
+                    for (prop_id, _) in matched_props {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::PropagatorAnchor {
+                            src: p.clone(),
+                            dst: Place::local(dst),
+                            model_id: prop_id,
+                            anchor: anc,
+                        });
+                    }
                     return Operand::Place(Place::local(dst));
                 }
 
-                // Method combinators `.unwrap()`, `.to_string()`, `.as_str()`, `.clone()`
+                // 4. Data-driven Sinks
+                let matched_sinks = self.models.match_call_sinks(func_text, method_name);
+                if !matched_sinks.is_empty() {
+                    for sink in matched_sinks {
+                        if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
+                            let anc = self.alloc_anchor(node, func_text);
+                            self.push_stmt(FlowStmt::SinkAnchor {
+                                place: p.clone(),
+                                model_id: sink.model_id,
+                                arg_slot: sink.arg_slot,
+                                anchor: anc,
+                            });
+                        }
+                    }
+                    return Operand::Place(Place::local(dst));
+                }
+
+                // 5. Rust stdlib value-forwarding combinators (`.unwrap()`, `.to_string()`, `.as_str()`, `.clone()`)
                 if let Some(fn_node) = node.child_by_field_name("function")
                     && fn_node.kind() == "field_expression"
                     && let Some(recv) = fn_node.child_by_field_name("value")
@@ -512,23 +566,27 @@ impl<'a> RustLowerer<'a> {
     }
 }
 
-fn extract_rust_fn(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut UnitFacts) {
+fn extract_rust_fn(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    owner: &str,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
     let name = text_of(name_node, src);
     let qname = format!("{owner}::{name}");
 
-    let mut params_info: Vec<(String, bool, Node<'_>)> = Vec::new();
+    let mut params_info = Vec::new();
     if let Some(params) = node.child_by_field_name("parameters") {
         let mut c = params.walk();
         for ch in params.named_children(&mut c) {
             if ch.kind() == "parameter" {
                 let raw = text_of(ch, src);
-                let is_axum_source = raw.contains("Query(")
-                    || raw.contains("Path(")
-                    || raw.contains("Json(")
-                    || raw.contains("Form(");
+                let matched = models.match_param_sources(&[], &[], "", raw);
                 let pname = ch
                     .child_by_field_name("pattern")
                     .map(|p| {
@@ -543,7 +601,7 @@ fn extract_rust_fn(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
                     })
                     .unwrap_or_default();
                 if !pname.is_empty() {
-                    params_info.push((pname, is_axum_source, ch));
+                    params_info.push((pname, matched, ch));
                 }
             }
         }
@@ -554,6 +612,7 @@ fn extract_rust_fn(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
     let mut lowerer = RustLowerer {
         src,
         cid,
+        models,
         spans: &mut facts.spans,
         next_local: 0,
         next_anchor: 0,
@@ -568,15 +627,15 @@ fn extract_rust_fn(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
     };
 
     let mut param_locals = Vec::new();
-    for (pname, is_src, pnode) in params_info {
+    for (pname, matched_sources, pnode) in params_info {
         let loc = lowerer.alloc_local(Some(&pname));
         param_locals.push(loc);
-        if is_src {
-            let anc = lowerer.alloc_anchor(pnode, format!("axum_extractor:{pname}"));
+        for (model_id, label_bits) in matched_sources {
+            let anc = lowerer.alloc_anchor(pnode, format!("param:{pname}"));
             lowerer.push_stmt(FlowStmt::SourceAnchor {
                 place: Place::local(loc),
-                model_id: models::SRC_HTTP_INPUT,
-                label_bits: 1,
+                model_id,
+                label_bits,
                 anchor: anc,
             });
         }

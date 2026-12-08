@@ -1,0 +1,35 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: ts-node-express-dom
+languages: [typescript]
+
+sources:
+  - category: http-input
+    member_prefixes:
+      - req.query
+      - req.params
+      - req.body
+      - req.headers
+  - category: env-or-cli
+    member_prefixes:
+      - process.env
+
+sanitizers:
+  - category: int-parse
+    call_equals: [parseInt, Number]
+  - category: html-escape
+    call_equals: [escapeHtml]
+    call_suffixes: [sanitize]
+
+sinks:
+  - category: sql-exec
+    arg_slot: 0
+    call_suffixes: [.query, .$queryRawUnsafe]
+  - category: cmd-exec
+    arg_slot: 0
+    call_equals: [exec, execSync]
+    call_suffixes: [.exec, .execSync]
+  - category: xss-html
+    arg_slot: 0
+    call_suffixes: [.send]
+    assign_lhs_suffixes: [.innerHTML]

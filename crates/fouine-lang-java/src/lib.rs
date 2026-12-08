@@ -8,8 +8,16 @@ use fouine_core::{
 };
 use fouine_ir::{
     BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, Operand, Place, Projection, SourceSpan, SpanTable, SymbolDecl, SymbolKind,
-    Terminator, UnitFacts, models,
+    LanguageId, LanguageTaintModels, Operand, Place, Projection, SourceSpan, SpanTable, SymbolDecl,
+    SymbolKind, Terminator, UnitFacts,
+};
+
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
+    param_sources: Vec::new(),
+    expr_sources: Vec::new(),
+    sanitizers: Vec::new(),
+    propagators: Vec::new(),
+    sinks: Vec::new(),
 };
 
 pub struct JavaFrontend;
@@ -115,7 +123,8 @@ impl LanguageFrontend for JavaFrontend {
                 | "interface_declaration"
                 | "record_declaration"
                 | "enum_declaration" => {
-                    extract_type_decl(child, src, input.path, &mut facts);
+                    let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
+                    extract_type_decl(child, src, input.path, models, &mut facts);
                 }
                 _ => {}
             }
@@ -182,7 +191,13 @@ fn collect_annotations(node: Node<'_>, src: &str) -> Vec<String> {
     out
 }
 
-fn extract_type_decl(node: Node<'_>, src: &str, path: &RepoPath, facts: &mut UnitFacts) {
+fn extract_type_decl(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -301,11 +316,12 @@ fn extract_type_decl(node: Node<'_>, src: &str, path: &RepoPath, facts: &mut Uni
                         &qname,
                         &annotations,
                         &field_types,
+                        models,
                         facts,
                     );
                 }
                 "class_declaration" | "interface_declaration" | "record_declaration" => {
-                    extract_type_decl(member, src, path, facts);
+                    extract_type_decl(member, src, path, models, facts);
                 }
                 _ => {}
             }
@@ -379,6 +395,7 @@ struct JavaLowerer<'a> {
     src: &'a str,
     cid: CallableId,
     imports: &'a ImportScope,
+    models: &'a LanguageTaintModels,
     spans: &'a mut SpanTable,
     next_local: u32,
     next_anchor: u32,
@@ -664,32 +681,19 @@ impl<'a> JavaLowerer<'a> {
                 let args = self.lower_args(node.child_by_field_name("arguments"), cur_bb);
                 let tmp = self.alloc_local(None);
 
-                if ty.ends_with("File") || ty.ends_with("FileInputStream") {
-                    if let Some(Operand::Place(p)) = args.first() {
+                for sink in self.models.match_constructor_sinks(ty) {
+                    if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
                         let anc = self.alloc_anchor(node, format!("new {ty}"));
                         self.push_stmt(
                             cur_bb,
                             FlowStmt::SinkAnchor {
                                 place: p.clone(),
-                                model_id: models::SINK_PATH_TRAVERSAL,
-                                arg_slot: 0,
+                                model_id: sink.model_id,
+                                arg_slot: sink.arg_slot,
                                 anchor: anc,
                             },
                         );
                     }
-                } else if ty.ends_with("ProcessBuilder")
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    let anc = self.alloc_anchor(node, "new ProcessBuilder");
-                    self.push_stmt(
-                        cur_bb,
-                        FlowStmt::SinkAnchor {
-                            place: p.clone(),
-                            model_id: models::SINK_CMD_EXEC,
-                            arg_slot: 0,
-                            anchor: anc,
-                        },
-                    );
                 }
 
                 if !args.is_empty() {
@@ -725,81 +729,48 @@ impl<'a> JavaLowerer<'a> {
             .unwrap_or("");
         let obj_node = node.child_by_field_name("object");
         let obj_text = obj_node.map(|o| text_of(o, self.src)).unwrap_or("");
+        let full_call = if obj_text.is_empty() {
+            method.to_string()
+        } else {
+            format!("{obj_text}.{method}")
+        };
         let args = self.lower_args(node.child_by_field_name("arguments"), cur_bb);
         let dst = self.alloc_local(None);
 
-        // 1. Source APIs
-        if matches!(
-            method,
-            "getParameter" | "getHeader" | "getQueryString" | "getInputStream" | "getRequestURI"
-        ) {
-            let anc = self.alloc_anchor(node, format!("{method}()"));
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SourceAnchor {
-                    place: Place::local(dst),
-                    model_id: models::SRC_HTTP_INPUT,
-                    label_bits: 1,
-                    anchor: anc,
-                },
-            );
-            return Operand::Place(Place::local(dst));
-        }
-        if method == "getenv" && obj_text.ends_with("System") {
-            let anc = self.alloc_anchor(node, "System.getenv");
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SourceAnchor {
-                    place: Place::local(dst),
-                    model_id: models::SRC_ENV_OR_CLI,
-                    label_bits: 1,
-                    anchor: anc,
-                },
-            );
-            return Operand::Place(Place::local(dst));
-        }
-
-        // 2. Sanitizer APIs
-        if matches!(method, "parseInt" | "parseLong" | "valueOf")
-            && matches!(obj_text, "Integer" | "Long" | "UUID")
-        {
-            if let Some(Operand::Place(p)) = args.first() {
+        // 1. Data-driven Source APIs (from `.fouine-models.yaml` / `mode: taint`)
+        let matched_sources = self.models.match_call_sources(&full_call, obj_text, method);
+        if !matched_sources.is_empty() {
+            for (model_id, label_bits) in matched_sources {
+                let anc = self.alloc_anchor(node, full_call.clone());
                 self.push_stmt(
                     cur_bb,
-                    FlowStmt::Assign {
-                        dst: Place::local(dst),
-                        src: Operand::Place(p.clone()),
-                    },
-                );
-                let anc = self.alloc_anchor(node, format!("{obj_text}.{method}"));
-                self.push_stmt(
-                    cur_bb,
-                    FlowStmt::SanitizerAnchor {
+                    FlowStmt::SourceAnchor {
                         place: Place::local(dst),
-                        model_id: models::SAN_INT_PARSE,
-                        sanitizer_bits: models::SAN_BIT_INT_PARSE,
-                        exact: true,
+                        model_id,
+                        label_bits,
                         anchor: anc,
                     },
                 );
-                return Operand::Place(Place::local(dst));
             }
+            return Operand::Place(Place::local(dst));
         }
-        if matches!(method, "encodeForHTML" | "escapeHtml4" | "getName") {
-            if let Some(Operand::Place(p)) = args.first() {
-                self.push_stmt(
-                    cur_bb,
-                    FlowStmt::Assign {
-                        dst: Place::local(dst),
-                        src: Operand::Place(p.clone()),
-                    },
-                );
-                let (san_id, san_bits) = if method == "getName" {
-                    (models::SAN_PATH_CLEAN, models::SAN_BIT_PATH_CLEAN)
-                } else {
-                    (models::SAN_HTML_ESCAPE, models::SAN_BIT_HTML_ESCAPE)
-                };
-                let anc = self.alloc_anchor(node, method);
+
+        // 2. Data-driven Sanitizer APIs
+        let matched_sans = self
+            .models
+            .match_call_sanitizers(&full_call, obj_text, method);
+        if !matched_sans.is_empty()
+            && let Some(Operand::Place(p)) = args.first()
+        {
+            self.push_stmt(
+                cur_bb,
+                FlowStmt::Assign {
+                    dst: Place::local(dst),
+                    src: Operand::Place(p.clone()),
+                },
+            );
+            for (san_id, san_bits) in matched_sans {
+                let anc = self.alloc_anchor(node, full_call.clone());
                 self.push_stmt(
                     cur_bb,
                     FlowStmt::SanitizerAnchor {
@@ -810,76 +781,101 @@ impl<'a> JavaLowerer<'a> {
                         anchor: anc,
                     },
                 );
+            }
+            return Operand::Place(Place::local(dst));
+        }
+
+        // 3. Data-driven Propagator APIs
+        let matched_props = self.models.match_call_propagators(&full_call, method);
+        if !matched_props.is_empty() {
+            let src_place = matched_props.first().and_then(|(_, slot)| match slot {
+                Some(idx) => args.get(*idx as usize).and_then(|op| match op {
+                    Operand::Place(p) => Some(p.clone()),
+                    Operand::Constant(_) => None,
+                }),
+                None => obj_node
+                    .and_then(|on| match self.lower_expr(on, cur_bb) {
+                        Operand::Place(p) => Some(p),
+                        Operand::Constant(_) => None,
+                    })
+                    .or_else(|| {
+                        args.first().and_then(|op| match op {
+                            Operand::Place(p) => Some(p.clone()),
+                            Operand::Constant(_) => None,
+                        })
+                    }),
+            });
+            if let Some(sp) = src_place {
+                for (prop_id, _) in matched_props {
+                    let anc = self.alloc_anchor(node, full_call.clone());
+                    self.push_stmt(
+                        cur_bb,
+                        FlowStmt::PropagatorAnchor {
+                            src: sp.clone(),
+                            dst: Place::local(dst),
+                            model_id: prop_id,
+                            anchor: anc,
+                        },
+                    );
+                }
                 return Operand::Place(Place::local(dst));
             }
         }
 
-        // 3. Sink APIs (SQL, Command, Path, Deserialization)
-        if matches!(
-            method,
-            "executeQuery" | "executeUpdate" | "execute" | "createNativeQuery" | "createQuery"
-        ) && let Some(Operand::Place(p)) = args.first()
-        {
-            let anc = self.alloc_anchor(node, format!("{method}(arg0)"));
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SinkAnchor {
-                    place: p.clone(),
-                    model_id: models::SINK_SQL_EXEC,
-                    arg_slot: 0,
-                    anchor: anc,
-                },
-            );
-            return Operand::Place(Place::local(dst));
-        }
-        if method == "exec"
-            && let Some(Operand::Place(p)) = args.first()
-        {
-            let anc = self.alloc_anchor(node, "Runtime.exec(arg0)");
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SinkAnchor {
-                    place: p.clone(),
-                    model_id: models::SINK_CMD_EXEC,
-                    arg_slot: 0,
-                    anchor: anc,
-                },
-            );
-            return Operand::Place(Place::local(dst));
-        }
-        if matches!(method, "readString" | "readAllBytes" | "newInputStream")
-            && let Some(Operand::Place(p)) = args.first()
-        {
-            let anc = self.alloc_anchor(node, format!("Files.{method}(arg0)"));
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SinkAnchor {
-                    place: p.clone(),
-                    model_id: models::SINK_PATH_TRAVERSAL,
-                    arg_slot: 0,
-                    anchor: anc,
-                },
-            );
-            return Operand::Place(Place::local(dst));
-        }
-        if method == "readObject"
-            && let Some(on) = obj_node
-            && let Operand::Place(recv) = self.lower_expr(on, cur_bb)
-        {
-            let anc = self.alloc_anchor(node, "ObjectInputStream.readObject()");
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::SinkAnchor {
-                    place: recv,
-                    model_id: models::SINK_DESERIALIZATION,
-                    arg_slot: 0,
-                    anchor: anc,
-                },
-            );
+        // 4. Data-driven Sink APIs
+        let matched_sinks = self.models.match_call_sinks(&full_call, method);
+        if !matched_sinks.is_empty() {
+            let recv_place = obj_node.and_then(|on| match self.lower_expr(on, cur_bb) {
+                Operand::Place(p) => Some(p),
+                Operand::Constant(_) => None,
+            });
+            for sink in matched_sinks {
+                if sink.sink_on_receiver {
+                    if let Some(ref rp) = recv_place {
+                        let anc = self.alloc_anchor(node, format!("{full_call}()"));
+                        self.push_stmt(
+                            cur_bb,
+                            FlowStmt::SinkAnchor {
+                                place: rp.clone(),
+                                model_id: sink.model_id,
+                                arg_slot: 0,
+                                anchor: anc,
+                            },
+                        );
+                    }
+                } else if sink.scan_all_args {
+                    for (slot, arg) in args.iter().enumerate() {
+                        if let Operand::Place(p) = arg {
+                            let anc = self.alloc_anchor(node, format!("{full_call}(arg{slot})"));
+                            self.push_stmt(
+                                cur_bb,
+                                FlowStmt::SinkAnchor {
+                                    place: p.clone(),
+                                    model_id: sink.model_id,
+                                    arg_slot: slot as u8,
+                                    anchor: anc,
+                                },
+                            );
+                            break;
+                        }
+                    }
+                } else if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
+                    let anc = self.alloc_anchor(node, format!("{method}(arg{})", sink.arg_slot));
+                    self.push_stmt(
+                        cur_bb,
+                        FlowStmt::SinkAnchor {
+                            place: p.clone(),
+                            model_id: sink.model_id,
+                            arg_slot: sink.arg_slot,
+                            anchor: anc,
+                        },
+                    );
+                }
+            }
             return Operand::Place(Place::local(dst));
         }
 
-        // 4. StringBuilder.append / String.format propagation
+        // 5. StringBuilder.append language semantics
         if method == "append"
             && let Some(on) = obj_node
             && let Operand::Place(recv) = self.lower_expr(on, cur_bb)
@@ -986,6 +982,7 @@ fn find_first_known_local(text: &str, locals: &DetMap<String, LocalId>) -> Optio
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_java_method(
     node: Node<'_>,
     src: &str,
@@ -993,6 +990,7 @@ fn extract_java_method(
     owner_qname: &str,
     class_annotations: &[String],
     field_types: &DetMap<String, String>,
+    models: &LanguageTaintModels,
     facts: &mut UnitFacts,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -1000,17 +998,10 @@ fn extract_java_method(
     };
     let method_name = text_of(name_node, src);
     let method_annotations = collect_annotations(node, src);
-    let is_http_endpoint = class_annotations
-        .iter()
-        .any(|a| matches!(a.as_str(), "RestController" | "Controller"))
-        || method_annotations.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "GetMapping" | "PostMapping" | "PutMapping" | "DeleteMapping" | "RequestMapping"
-            )
-        });
+    let mut combined_scope_anns: Vec<String> = class_annotations.to_vec();
+    combined_scope_anns.extend(method_annotations.iter().cloned());
 
-    let mut raw_params: Vec<(String, String, bool, Node<'_>)> = Vec::new();
+    let mut raw_params = Vec::new();
     if let Some(params_node) = node.child_by_field_name("parameters") {
         let mut pc = params_node.walk();
         for ch in params_node.children(&mut pc) {
@@ -1031,15 +1022,14 @@ fn extract_java_method(
                     })
                     .unwrap_or_default();
                 let p_ann = collect_annotations(ch, src);
-                let is_taint_param = is_http_endpoint
-                    && (p_ann.iter().any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "RequestParam" | "PathVariable" | "RequestBody" | "RequestHeader"
-                        )
-                    }) || ptype == "String");
+                let matched = models.match_param_sources(
+                    &combined_scope_anns,
+                    &p_ann,
+                    &ptype,
+                    text_of(ch, src),
+                );
                 if !pname.is_empty() {
-                    raw_params.push((pname, ptype, is_taint_param, ch));
+                    raw_params.push((pname, ptype, matched, ch));
                 }
             }
         }
@@ -1054,6 +1044,7 @@ fn extract_java_method(
         src,
         cid,
         imports: &imports_snapshot,
+        models,
         spans: &mut facts.spans,
         next_local: 0,
         next_anchor: 0,
@@ -1076,7 +1067,7 @@ fn extract_java_method(
 
     let entry_bb = lowerer.alloc_block();
     let mut param_locals = Vec::with_capacity(raw_params.len());
-    for (pname, ptype, is_taint_param, pnode) in raw_params {
+    for (pname, ptype, matched_sources, pnode) in raw_params {
         let ploc = lowerer.alloc_local(Some(&pname));
         if !ptype.is_empty() {
             let resolved = imports_snapshot
@@ -1087,14 +1078,14 @@ fn extract_java_method(
             lowerer.local_types.insert(ploc, resolved);
         }
         param_locals.push(ploc);
-        if is_taint_param {
-            let anc = lowerer.alloc_anchor(pnode, format!("@RequestParam {pname}"));
+        for (model_id, label_bits) in matched_sources {
+            let anc = lowerer.alloc_anchor(pnode, format!("param:{pname}"));
             lowerer.push_stmt(
                 entry_bb,
                 FlowStmt::SourceAnchor {
                     place: Place::local(ploc),
-                    model_id: models::SRC_HTTP_INPUT,
-                    label_bits: 1,
+                    model_id,
+                    label_bits,
                     anchor: anc,
                 },
             );
@@ -1236,8 +1227,13 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                     .unwrap_or(src.len());
                 let body = &src[body_start..body_end];
 
+                let mybatis_sinks = input
+                    .taint_models
+                    .unwrap_or(&EMPTY_MODELS)
+                    .mybatis_interpolation_sinks();
                 if let Some(method_id) = xml_attr(head, "id")
                     && let Some(interp_rel) = body.find("${")
+                    && !mybatis_sinks.is_empty()
                 {
                     let qname = format!("{namespace}.{method_id}");
                     let cid = CallableId::new(input.path, &qname, 1);
@@ -1246,13 +1242,22 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                         .find('}')
                         .map(|e| interp_byte + e + 1)
                         .unwrap_or(interp_byte + 2);
-                    let anc = AnchorOrdinal(0);
-                    facts.spans.insert_with_token(
-                        cid,
-                        anc,
-                        SourceSpan::new(interp_byte as u32, interp_end as u32),
-                        format!("mybatis:${{{method_id}}}"),
-                    );
+                    let mut stmts = Vec::with_capacity(mybatis_sinks.len());
+                    for (idx, sink_id) in mybatis_sinks.into_iter().enumerate() {
+                        let anc = AnchorOrdinal(idx as u32);
+                        facts.spans.insert_with_token(
+                            cid,
+                            anc,
+                            SourceSpan::new(interp_byte as u32, interp_end as u32),
+                            format!("mybatis:${{{method_id}}}"),
+                        );
+                        stmts.push(FlowStmt::SinkAnchor {
+                            place: Place::local(LocalId(0)),
+                            model_id: sink_id,
+                            arg_slot: 0,
+                            anchor: anc,
+                        });
+                    }
                     facts.callables.insert(
                         cid,
                         CallableIr {
@@ -1262,12 +1267,7 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                             local_types: DetMap::new(),
                             blocks: vec![BasicBlock {
                                 id: BlockId(0),
-                                statements: vec![FlowStmt::SinkAnchor {
-                                    place: Place::local(LocalId(0)),
-                                    model_id: models::SINK_SQL_EXEC,
-                                    arg_slot: 0,
-                                    anchor: anc,
-                                }],
+                                statements: stmts,
                                 terminator: Terminator::Return { value: None },
                             }],
                         },

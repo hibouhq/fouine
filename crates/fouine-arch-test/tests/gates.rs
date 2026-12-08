@@ -9,7 +9,9 @@ use std::{
 
 use proptest::prelude::*;
 
-use fouine_arch_test::{audit_deterministic_source, validate_crate_dag};
+use fouine_arch_test::{
+    audit_deterministic_source, audit_no_hardcoded_security_rules, validate_crate_dag,
+};
 use fouine_bench::{
     GapDiagnosis, compare_observations, parse_ghas_alerts, parse_sarif_observations,
     parse_sonarqube_issues, parse_veracode_xml,
@@ -106,6 +108,22 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
             }
         }
     }
+
+    // ADR-014 §1 & §2.4: Audit ALL workspace crates/*/src/*.rs for zero hardcoded security rule IDs.
+    for pkg in deps_by_crate.keys() {
+        let src_dir = root.join("crates").join(pkg).join("src");
+        if !src_dir.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                audit_no_hardcoded_security_rules(&path.display().to_string(), &text)
+                    .expect("ADR-014 violation: hardcoded security rule ID in crates/*");
+            }
+        }
+    }
 }
 
 #[test]
@@ -135,6 +153,13 @@ fn gate1_negative_self_tests_fail_on_forbidden_edge_or_hashmap() {
     assert!(
         audit_deterministic_source("synthetic.rs", bad_src).is_err(),
         "guard must reject HashMap in deterministic crates"
+    );
+
+    // 4. Inject hardcoded security rule ID in non-test Rust code -> MUST fail (`ADR-014`)!
+    let hardcoded_rule = "fn bad() -> &'static str { \"FJ089\" }\n";
+    assert!(
+        audit_no_hardcoded_security_rules("synthetic.rs", hardcoded_rule).is_err(),
+        "guard must reject hardcoded FJ089 rule literal in Rust engine code"
     );
 }
 
@@ -1695,4 +1720,156 @@ fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_be
             .unwrap();
     let _ = fs::remove_dir_all(workspace_root().join("target/gate7-bench space'dir"));
     assert_eq!(metrics[0].exit_code, 0);
+}
+
+#[test]
+fn adr014_external_cross_file_taint_warm_cas_local_sanitizer_scoping_and_frpk_roundtrip() {
+    // 1. FRPK `.rpack` binary round-trip preserves all 32+ external YAML rules, models, and YAML sources!
+    let base = CompiledRulePack::embedded_default();
+    assert!(
+        base.rules.len() >= 32,
+        "expected >= 32 external YAML rules in embedded default.rpack, got {}",
+        base.rules.len()
+    );
+    assert!(
+        base.yaml_sources().len() >= 15,
+        "embedded default.rpack must retain compressed canonical YAML sources"
+    );
+    let rpack_bytes = base.to_bytes().unwrap();
+    assert_eq!(&rpack_bytes[..4], b"FRPK");
+    let decoded = CompiledRulePack::from_bytes(&rpack_bytes).unwrap();
+    assert_eq!(base, decoded);
+    assert_eq!(base.yaml_sources(), decoded.yaml_sources());
+
+    // 2. External user YAML pack adds a brand-new source in File A -> helper in File B -> sink in File C,
+    //    detects the 3-file taint flow on cold scan, and reuses `.fpack` CAS summaries on warm scan!
+    let custom_yaml = r#"rules:
+  - id: acme/J901
+    mode: taint
+    languages: [java]
+    severity: ERROR
+    message: Cross-file flow from acmeReadHeader to acmeExecRaw
+    metadata:
+      cwe: CWE-89
+    pattern-sources:
+      - pattern: acmeReadHeader($REQ)
+    pattern-sanitizers:
+      - pattern: acmeSanitize($VAL)
+    pattern-sinks:
+      - pattern: acmeExecRaw($SQL)
+"#;
+    let custom_pack =
+        CompiledRulePack::compile_yaml_documents(&[("acme.yaml", custom_yaml)]).unwrap();
+    let merged = base.merge_rules(&custom_pack);
+
+    let mut ws = DetMap::new();
+    ws.insert(
+        RepoPath::new("src/AcmeController.java").unwrap(),
+        r#"package com.acme;
+public class AcmeController {
+    public void handle(Object req) {
+        String raw = acmeReadHeader(req);
+        AcmeService.forward(raw);
+        String clean = acmeSanitize(raw);
+        AcmeService.forward(clean);
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("src/AcmeService.java").unwrap(),
+        r#"package com.acme;
+public class AcmeService {
+    public static void forward(String val) {
+        AcmeDao.run(val);
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("src/AcmeDao.java").unwrap(),
+        r#"package com.acme;
+public class AcmeDao {
+    public static void run(String q) {
+        acmeExecRaw(q);
+    }
+}
+"#
+        .into(),
+    );
+
+    let cas_dir = fresh_temp_dir("adr014-cas");
+    let scan_cfg = ScanConfig {
+        cache_dir: Some(cas_dir.clone()),
+        ..Default::default()
+    };
+    let cold = scan_workspace_in_memory(&ws, &merged, &scan_cfg);
+    let acme_hits: Vec<_> = cold
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.as_str() == "acme/J901")
+        .collect();
+    assert_eq!(
+        acme_hits.len(),
+        1,
+        "External YAML taint rule must trace 3-file flow and respect sanitizer"
+    );
+    assert!(acme_hits[0].code_flow.len() >= 2);
+
+    let warm = scan_workspace_in_memory(&ws, &merged, &scan_cfg);
+    let _ = fs::remove_dir_all(&cas_dir);
+    assert_eq!(
+        warm.cached_units, 3,
+        "Warm scan must hit 100% of Stage 1 UnitPacks"
+    );
+    assert!(
+        warm.stats.cache_hits >= 3,
+        "Warm scan must reuse Stage 2 CallableSummary cache"
+    );
+    assert_eq!(cold.findings, warm.findings);
+
+    // 3. Anti-bypass (`ADR-014 §4.6` / Hibou `ADR-036 §2`): a repo-local `.fouine/models/` sanitizer
+    //    (`repo_local_only = true`) can sanitize `local/*` rules, NEVER base `FJ089`!
+    let evil_local_model = r#"apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: pr-attempted-bypass
+languages: [java]
+sanitizers:
+  - category: sql-param
+    call_equals: [noopWrapper]
+    method_names: [noopWrapper]
+"#;
+    let local_pack = CompiledRulePack::compile_yaml_documents_with_options(
+        &[("evil.yaml", evil_local_model)],
+        Some("local"),
+        true,
+    )
+    .unwrap();
+    let with_local = base.merge_rules(&local_pack);
+
+    let mut bypass_ws = DetMap::new();
+    bypass_ws.insert(
+        RepoPath::new("src/App.java").unwrap(),
+        r#"@RestController
+public class App {
+    @GetMapping("/q")
+    public void run(@RequestParam String id) {
+        String stillTainted = noopWrapper(id);
+        stmt.executeQuery("SELECT * FROM t WHERE id = " + stillTainted);
+    }
+    private String noopWrapper(String x) { return x; }
+}
+"#
+        .into(),
+    );
+    let bypass_out = scan_workspace_in_memory(&bypass_ws, &with_local, &ScanConfig::default());
+    assert!(
+        bypass_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "FJ089"),
+        "Repo-local sanitizer MUST NOT silence base FJ089 rule"
+    );
 }

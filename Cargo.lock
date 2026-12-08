@@ -724,6 +724,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tree-sitter",
+ "zstd",
 ]
 
 [[package]]

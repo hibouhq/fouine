@@ -1,0 +1,52 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: FH001
+    name: terraform-open-security-group
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform resource `{id}` allows unrestricted 0.0.0.0/0 ingress (CWE-284)."
+    match:
+      kinds:
+        - aws_security_group
+        - aws_security_group_rule
+        - aws_vpc_security_group_ingress_rule
+      origin_attr: effective_cidr
+      where:
+        - attr: effective_cidr
+          op: contains
+          value: "0.0.0.0/0"
+  - kind: GraphRule
+    id: FH002
+    name: terraform-public-s3-bucket
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: ERROR
+    message: "Terraform S3 resource `{id}` grants public-read or public-read-write ACL (CWE-732)."
+    match:
+      kinds:
+        - aws_s3_bucket
+        - aws_s3_bucket_acl
+      origin_attr: acl
+      where:
+        - attr: acl
+          op: contains_any
+          values: [public-read, public-read-write]
+  - kind: GraphRule
+    id: FH003
+    name: terraform-wildcard-iam-policy
+    languages: [terraform]
+    cwe: [CWE-269]
+    severity: ERROR
+    message: "Terraform IAM policy `{id}` grants wildcard '*' permissions (CWE-269)."
+    match:
+      kinds:
+        - aws_iam_policy
+        - aws_iam_role_policy
+        - aws_iam_user_policy
+      where:
+        - attr: iam_wildcard_action
+          op: eq
+          value: "true"

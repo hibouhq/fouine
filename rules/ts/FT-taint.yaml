@@ -1,0 +1,33 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: FT089
+    name: ts-sql-injection
+    languages: [typescript]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into raw SQL query execution (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: FT078
+    name: ts-child-process-injection
+    languages: [typescript]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into child_process exec/execSync (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: FT079
+    name: ts-xss-inner-html
+    languages: [typescript]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input flows into HTML/DOM sink without escaping (CWE-79).
+    sources: [http-input, env-or-cli]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]

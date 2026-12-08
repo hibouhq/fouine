@@ -5,4 +5,11 @@ name: privileged-container
 languages: [kubernetes, helm]
 cwe: [CWE-250]
 severity: ERROR
-message: Container sets securityContext.privileged=true.
+message: "Container `{name}` in `{id}` sets securityContext.privileged=true (CWE-250)."
+match:
+  kinds: [K8sContainer]
+  origin_attr: privileged
+  where:
+    - attr: privileged
+      op: eq
+      value: "true"

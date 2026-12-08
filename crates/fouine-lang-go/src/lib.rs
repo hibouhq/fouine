@@ -8,8 +8,16 @@ use fouine_core::{
 };
 use fouine_ir::{
     BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator,
-    UnitFacts, models,
+    LanguageId, LanguageTaintModels, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind,
+    Terminator, UnitFacts,
+};
+
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
+    param_sources: Vec::new(),
+    expr_sources: Vec::new(),
+    sanitizers: Vec::new(),
+    propagators: Vec::new(),
+    sinks: Vec::new(),
 };
 
 pub struct GoFrontend;
@@ -86,7 +94,8 @@ impl LanguageFrontend for GoFrontend {
                     .to_string();
                 facts.imports.package_or_module = Some(pkg.clone());
             } else if ch.kind() == "function_declaration" || ch.kind() == "method_declaration" {
-                extract_go_func(ch, src, input.path, &pkg, &mut facts);
+                let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
+                extract_go_func(ch, src, input.path, &pkg, models, &mut facts);
             }
         }
         facts
@@ -123,6 +132,7 @@ fn span_of(node: Node<'_>) -> SourceSpan {
 struct GoLowerer<'a> {
     src: &'a str,
     cid: CallableId,
+    models: &'a LanguageTaintModels,
     spans: &'a mut SpanTable,
     next_local: u32,
     next_anchor: u32,
@@ -335,116 +345,100 @@ impl<'a> GoLowerer<'a> {
                     }
                 }
                 let dst = self.alloc_local(None);
+                let (recv_text, method_name) =
+                    func_text.rsplit_once('.').unwrap_or(("", func_text));
 
-                // Sources
-                if func_text.ends_with(".FormValue")
-                    || func_text.ends_with("Query().Get")
-                    || func_text.ends_with(".Header.Get")
-                    || func_text.ends_with(".Query") && func_text.starts_with("c.")
-                    || func_text.ends_with(".Param")
+                // 1. Data-driven Sources
+                let matched_sources =
+                    self.models
+                        .match_call_sources(func_text, recv_text, method_name);
+                if !matched_sources.is_empty() {
+                    for (model_id, label_bits) in matched_sources {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::SourceAnchor {
+                            place: Place::local(dst),
+                            model_id,
+                            label_bits,
+                            anchor: anc,
+                        });
+                    }
+                    return Operand::Place(Place::local(dst));
+                }
+
+                // 2. Data-driven Sanitizers
+                let matched_sans =
+                    self.models
+                        .match_call_sanitizers(func_text, recv_text, method_name);
+                if !matched_sans.is_empty()
+                    && let Some(Operand::Place(p)) = args.first()
                 {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SRC_HTTP_INPUT,
-                        label_bits: 1,
-                        anchor: anc,
+                    self.push_stmt(FlowStmt::Assign {
+                        dst: Place::local(dst),
+                        src: Operand::Place(p.clone()),
                     });
-                    return Operand::Place(Place::local(dst));
-                }
-                if func_text == "os.Getenv" {
-                    let anc = self.alloc_anchor(node, "os.Getenv");
-                    self.push_stmt(FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SRC_ENV_OR_CLI,
-                        label_bits: 1,
-                        anchor: anc,
-                    });
-                    return Operand::Place(Place::local(dst));
-                }
-
-                // Sanitizers
-                if func_text == "strconv.Atoi" || func_text == "strconv.ParseInt" {
-                    if let Some(Operand::Place(p)) = args.first() {
-                        self.push_stmt(FlowStmt::Assign {
-                            dst: Place::local(dst),
-                            src: Operand::Place(p.clone()),
-                        });
+                    for (san_id, san_bits) in matched_sans {
                         let anc = self.alloc_anchor(node, func_text);
                         self.push_stmt(FlowStmt::SanitizerAnchor {
                             place: Place::local(dst),
-                            model_id: models::SAN_INT_PARSE,
-                            sanitizer_bits: models::SAN_BIT_INT_PARSE,
+                            model_id: san_id,
+                            sanitizer_bits: san_bits,
                             exact: true,
                             anchor: anc,
                         });
-                        return Operand::Place(Place::local(dst));
                     }
-                }
-                if func_text == "filepath.Base" || func_text == "filepath.Clean" {
-                    if let Some(Operand::Place(p)) = args.first() {
-                        self.push_stmt(FlowStmt::Assign {
-                            dst: Place::local(dst),
-                            src: Operand::Place(p.clone()),
-                        });
-                        let anc = self.alloc_anchor(node, func_text);
-                        self.push_stmt(FlowStmt::SanitizerAnchor {
-                            place: Place::local(dst),
-                            model_id: models::SAN_PATH_CLEAN,
-                            sanitizer_bits: models::SAN_BIT_PATH_CLEAN,
-                            exact: true,
-                            anchor: anc,
-                        });
-                        return Operand::Place(Place::local(dst));
-                    }
+                    return Operand::Place(Place::local(dst));
                 }
 
-                // Concatenation
+                // 3. String formatting language semantics (`fmt.Sprintf`)
                 if func_text == "fmt.Sprintf" {
                     self.push_stmt(FlowStmt::Concat { dst, parts: args });
                     return Operand::Place(Place::local(dst));
                 }
 
-                // Sinks
-                if (func_text.ends_with(".Query")
-                    || func_text.ends_with(".Exec")
-                    || func_text.ends_with(".QueryRow"))
+                // 4. Data-driven Propagators
+                let matched_props = self.models.match_call_propagators(func_text, method_name);
+                if !matched_props.is_empty()
                     && let Some(Operand::Place(p)) = args.first()
                 {
-                    let anc = self.alloc_anchor(node, format!("{func_text}(arg0)"));
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_SQL_EXEC,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
-                    return Operand::Place(Place::local(dst));
-                }
-                if func_text == "exec.Command" || func_text == "exec.CommandContext" {
-                    for (slot, arg) in args.iter().enumerate() {
-                        if let Operand::Place(p) = arg {
-                            let anc = self.alloc_anchor(node, "exec.Command");
-                            self.push_stmt(FlowStmt::SinkAnchor {
-                                place: p.clone(),
-                                model_id: models::SINK_CMD_EXEC,
-                                arg_slot: slot as u8,
-                                anchor: anc,
-                            });
-                            break;
-                        }
+                    for (prop_id, _) in matched_props {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::PropagatorAnchor {
+                            src: p.clone(),
+                            dst: Place::local(dst),
+                            model_id: prop_id,
+                            anchor: anc,
+                        });
                     }
                     return Operand::Place(Place::local(dst));
                 }
-                if (func_text == "os.ReadFile" || func_text == "os.Open")
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_PATH_TRAVERSAL,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
+
+                // 5. Data-driven Sinks
+                let matched_sinks = self.models.match_call_sinks(func_text, method_name);
+                if !matched_sinks.is_empty() {
+                    for sink in matched_sinks {
+                        if sink.scan_all_args {
+                            for (slot, arg) in args.iter().enumerate() {
+                                if let Operand::Place(p) = arg {
+                                    let anc = self.alloc_anchor(node, func_text);
+                                    self.push_stmt(FlowStmt::SinkAnchor {
+                                        place: p.clone(),
+                                        model_id: sink.model_id,
+                                        arg_slot: slot as u8,
+                                        anchor: anc,
+                                    });
+                                    break;
+                                }
+                            }
+                        } else if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
+                            let anc = self.alloc_anchor(node, format!("{func_text}(arg0)"));
+                            self.push_stmt(FlowStmt::SinkAnchor {
+                                place: p.clone(),
+                                model_id: sink.model_id,
+                                arg_slot: sink.arg_slot,
+                                anchor: anc,
+                            });
+                        }
+                    }
                     return Operand::Place(Place::local(dst));
                 }
 
@@ -462,7 +456,14 @@ impl<'a> GoLowerer<'a> {
     }
 }
 
-fn extract_go_func(node: Node<'_>, src: &str, path: &RepoPath, pkg: &str, facts: &mut UnitFacts) {
+fn extract_go_func(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    pkg: &str,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -489,6 +490,7 @@ fn extract_go_func(node: Node<'_>, src: &str, path: &RepoPath, pkg: &str, facts:
     let mut lowerer = GoLowerer {
         src,
         cid,
+        models,
         spans: &mut facts.spans,
         next_local: 0,
         next_anchor: 0,

@@ -1,0 +1,26 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: python-flask-django-stdlib
+languages: [python]
+
+sources:
+  - category: http-input
+    call_prefixes:
+      - request.args.get
+      - request.form.get
+      - request.GET.get
+    call_equals: [input]
+  - category: env-or-cli
+    call_equals: [os.getenv, os.environ.get]
+
+sanitizers:
+  - category: int-parse
+    call_equals: [int]
+
+sinks:
+  - category: sql-exec
+    arg_slot: 0
+    call_suffixes: [.execute]
+  - category: cmd-exec
+    arg_slot: 0
+    call_equals: [os.system, subprocess.run, subprocess.Popen]

@@ -1,0 +1,34 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: go-stdlib-and-web
+languages: [go]
+
+sources:
+  - category: http-input
+    call_suffixes:
+      - .FormValue
+      - Query().Get
+      - .Header.Get
+      - .Param
+  - category: http-input
+    method_names: [Query]
+    receiver_prefixes: [c]
+  - category: env-or-cli
+    call_equals: [os.Getenv]
+
+sanitizers:
+  - category: int-parse
+    call_equals: [strconv.Atoi, strconv.ParseInt]
+  - category: path-clean
+    call_equals: [filepath.Base, filepath.Clean]
+
+sinks:
+  - category: sql-exec
+    arg_slot: 0
+    call_suffixes: [.Query, .Exec, .QueryRow]
+  - category: cmd-exec
+    scan_all_args: true
+    call_equals: [exec.Command, exec.CommandContext]
+  - category: path-traversal
+    arg_slot: 0
+    call_equals: [os.ReadFile, os.Open]

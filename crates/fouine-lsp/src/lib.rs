@@ -191,6 +191,7 @@ impl LspServerState {
         let known = self.pack.known_rule_ids();
         let mut units = code_units;
         let mut iac_units = analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
+        self.pack.evaluate_iac_graph_rules(&mut iac_units);
         units.append(&mut iac_units);
         units.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -316,7 +317,13 @@ impl LspServerState {
     }
 
     fn refresh_single_unit(&mut self, path: &RepoPath, text: &str) -> UnitFacts {
-        let digest = ContentDigest::hash("fouine.lsp-buf.v1", &[text.as_bytes()]);
+        let digest = ContentDigest::hash(
+            "fouine.lsp-buf.v1",
+            &[
+                text.as_bytes(),
+                self.pack.taint_model_pack_digest.as_bytes(),
+            ],
+        );
         if let Some((cached_digest, facts)) = self.cached_units.get(path)
             && *cached_digest == digest
         {
@@ -325,11 +332,13 @@ impl LspServerState {
         }
         if let Some(frontend) = frontend_for(path) {
             let known = self.pack.known_rule_ids();
+            let lang_models = self.pack.taint_models.for_language(frontend.language_id());
             let facts = frontend.extract_unit_facts(&ExtractionInput {
                 path,
                 normalized_source: text,
                 limits: FuelLimits::default(),
                 known_rule_ids: Some(&known),
+                taint_models: lang_models,
             });
             self.cached_units
                 .insert(path.clone(), (digest, facts.clone()));

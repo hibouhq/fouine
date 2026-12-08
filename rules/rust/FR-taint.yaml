@@ -1,0 +1,23 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: FR089
+    name: rust-raw-sql-injection
+    languages: [rust]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into raw SQL query execution (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: FR078
+    name: rust-command-injection
+    languages: [rust]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into std::process::Command / tokio::process::Command (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]

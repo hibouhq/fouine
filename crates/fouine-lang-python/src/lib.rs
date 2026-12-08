@@ -8,8 +8,16 @@ use fouine_core::{
 };
 use fouine_ir::{
     BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator,
-    UnitFacts, models,
+    LanguageId, LanguageTaintModels, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind,
+    Terminator, UnitFacts,
+};
+
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
+    param_sources: Vec::new(),
+    expr_sources: Vec::new(),
+    sanitizers: Vec::new(),
+    propagators: Vec::new(),
+    sinks: Vec::new(),
 };
 
 /// Tier-2 `LanguageFrontend` proof (`ADR-002 §2`, `ADR-013 M5`): adds full cross-file Python
@@ -82,7 +90,15 @@ impl LanguageFrontend for PythonFrontend {
             .as_str()
             .trim_end_matches(".py")
             .replace('/', ".");
-        walk_py(tree.root_node(), src, input.path, &mod_name, &mut facts);
+        let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
+        walk_py(
+            tree.root_node(),
+            src,
+            input.path,
+            &mod_name,
+            models,
+            &mut facts,
+        );
         facts
     }
 }
@@ -114,16 +130,23 @@ fn span_of(node: Node<'_>) -> SourceSpan {
     SourceSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
-fn walk_py(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut UnitFacts) {
+fn walk_py(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    owner: &str,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         match ch.kind() {
-            "function_definition" => extract_py_func(ch, src, path, owner, facts),
+            "function_definition" => extract_py_func(ch, src, path, owner, models, facts),
             "decorated_definition" => {
-                if let Some(def) = ch.child_by_field_name("definition") {
-                    if def.kind() == "function_definition" {
-                        extract_py_func(def, src, path, owner, facts);
-                    }
+                if let Some(def) = ch.child_by_field_name("definition")
+                    && def.kind() == "function_definition"
+                {
+                    extract_py_func(def, src, path, owner, models, facts);
                 }
             }
             "class_definition" => {
@@ -132,7 +155,7 @@ fn walk_py(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut 
                     .map(|n| text_of(n, src))
                     .unwrap_or("Class");
                 if let Some(body) = ch.child_by_field_name("body") {
-                    walk_py(body, src, path, &format!("{owner}.{cname}"), facts);
+                    walk_py(body, src, path, &format!("{owner}.{cname}"), models, facts);
                 }
             }
             _ => {}
@@ -143,6 +166,7 @@ fn walk_py(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut 
 struct PyLowerer<'a> {
     src: &'a str,
     cid: CallableId,
+    models: &'a LanguageTaintModels,
     spans: &'a mut SpanTable,
     next_local: u32,
     next_anchor: u32,
@@ -354,72 +378,81 @@ impl<'a> PyLowerer<'a> {
                     }
                 }
                 let dst = self.alloc_local(None);
+                let (recv_text, method_name) =
+                    func_text.rsplit_once('.').unwrap_or(("", func_text));
 
-                if func_text.starts_with("request.args.get")
-                    || func_text.starts_with("request.form.get")
-                    || func_text.starts_with("request.GET.get")
-                    || func_text == "input"
-                {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SRC_HTTP_INPUT,
-                        label_bits: 1,
-                        anchor: anc,
-                    });
+                // 1. Data-driven Sources
+                let matched_sources =
+                    self.models
+                        .match_call_sources(func_text, recv_text, method_name);
+                if !matched_sources.is_empty() {
+                    for (model_id, label_bits) in matched_sources {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::SourceAnchor {
+                            place: Place::local(dst),
+                            model_id,
+                            label_bits,
+                            anchor: anc,
+                        });
+                    }
                     return Operand::Place(Place::local(dst));
                 }
-                if func_text == "os.getenv" || func_text == "os.environ.get" {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SRC_ENV_OR_CLI,
-                        label_bits: 1,
-                        anchor: anc,
-                    });
-                    return Operand::Place(Place::local(dst));
-                }
-                if func_text == "int"
+
+                // 2. Data-driven Sanitizers
+                let matched_sans =
+                    self.models
+                        .match_call_sanitizers(func_text, recv_text, method_name);
+                if !matched_sans.is_empty()
                     && let Some(Operand::Place(p)) = args.first()
                 {
                     self.push_stmt(FlowStmt::Assign {
                         dst: Place::local(dst),
                         src: Operand::Place(p.clone()),
                     });
-                    let anc = self.alloc_anchor(node, "int()");
-                    self.push_stmt(FlowStmt::SanitizerAnchor {
-                        place: Place::local(dst),
-                        model_id: models::SAN_INT_PARSE,
-                        sanitizer_bits: models::SAN_BIT_INT_PARSE,
-                        exact: true,
-                        anchor: anc,
-                    });
+                    for (san_id, san_bits) in matched_sans {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::SanitizerAnchor {
+                            place: Place::local(dst),
+                            model_id: san_id,
+                            sanitizer_bits: san_bits,
+                            exact: true,
+                            anchor: anc,
+                        });
+                    }
                     return Operand::Place(Place::local(dst));
                 }
-                if func_text.ends_with(".execute")
+
+                // 3. Data-driven Propagators
+                let matched_props = self.models.match_call_propagators(func_text, method_name);
+                if !matched_props.is_empty()
                     && let Some(Operand::Place(p)) = args.first()
                 {
-                    let anc = self.alloc_anchor(node, "cursor.execute");
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_SQL_EXEC,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
+                    for (prop_id, _) in matched_props {
+                        let anc = self.alloc_anchor(node, func_text);
+                        self.push_stmt(FlowStmt::PropagatorAnchor {
+                            src: p.clone(),
+                            dst: Place::local(dst),
+                            model_id: prop_id,
+                            anchor: anc,
+                        });
+                    }
                     return Operand::Place(Place::local(dst));
                 }
-                if (func_text == "os.system"
-                    || func_text == "subprocess.run"
-                    || func_text == "subprocess.Popen")
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    let anc = self.alloc_anchor(node, func_text);
-                    self.push_stmt(FlowStmt::SinkAnchor {
-                        place: p.clone(),
-                        model_id: models::SINK_CMD_EXEC,
-                        arg_slot: 0,
-                        anchor: anc,
-                    });
+
+                // 4. Data-driven Sinks
+                let matched_sinks = self.models.match_call_sinks(func_text, method_name);
+                if !matched_sinks.is_empty() {
+                    for sink in matched_sinks {
+                        if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
+                            let anc = self.alloc_anchor(node, func_text);
+                            self.push_stmt(FlowStmt::SinkAnchor {
+                                place: p.clone(),
+                                model_id: sink.model_id,
+                                arg_slot: sink.arg_slot,
+                                anchor: anc,
+                            });
+                        }
+                    }
                     return Operand::Place(Place::local(dst));
                 }
 
@@ -437,7 +470,14 @@ impl<'a> PyLowerer<'a> {
     }
 }
 
-fn extract_py_func(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, facts: &mut UnitFacts) {
+fn extract_py_func(
+    node: Node<'_>,
+    src: &str,
+    path: &RepoPath,
+    owner: &str,
+    models: &LanguageTaintModels,
+    facts: &mut UnitFacts,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -467,6 +507,7 @@ fn extract_py_func(node: Node<'_>, src: &str, path: &RepoPath, owner: &str, fact
     let mut lowerer = PyLowerer {
         src,
         cid,
+        models,
         spans: &mut facts.spans,
         next_local: 0,
         next_anchor: 0,

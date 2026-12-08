@@ -6,8 +6,8 @@ use fouine_core::{
     ContentDigest, DetMap, DetSet, FileId, RepoPath, SuppressionPolicy, extract_suppressions,
 };
 use fouine_ir::{
-    AstFindingCandidate, FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode,
-    SourceSpan, SpanTable, UnitFacts,
+    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode, SourceSpan,
+    SpanTable, UnitFacts,
 };
 
 use crate::helm::ProvenancedString;
@@ -17,7 +17,7 @@ pub fn looks_like_k8s_manifest(src: &str) -> bool {
 }
 
 /// Parses one or more YAML documents (raw K8s or Helm-rendered with `ProvenancedString`)
-/// into `UnitFacts` with typed `ResourceNode`s and container security findings (`FK001`–`FK003`).
+/// into `UnitFacts` with typed `ResourceNode`s, edges, and `OriginSpan` provenance (`ADR-008`, `ADR-014`).
 pub fn analyze_k8s_documents(
     path: &RepoPath,
     yaml_src: &str,
@@ -208,76 +208,75 @@ fn extract_k8s_resource(
                             .and_then(|v| v.as_str())
                             .unwrap_or("container");
                         let sc = container.get("securityContext");
+                        let mut c_attrs = DetMap::new();
+                        let mut c_origins = DetMap::new();
+                        c_attrs.insert("workload_kind".into(), kind.to_string());
+                        c_attrs.insert("workload_name".into(), name.clone());
 
-                        // FK001: privileged container
-                        if sc
+                        let is_priv = sc
                             .and_then(|s| s.get("privileged"))
                             .and_then(|v| v.as_bool())
-                            == Some(true)
-                        {
-                            let (span, origin) = find_key_span(
+                            == Some(true);
+                        c_attrs.insert("privileged".into(), is_priv.to_string());
+                        if is_priv
+                            && let (_, Some(orig)) = find_key_span(
                                 path,
                                 doc_src,
                                 doc_offset,
                                 "privileged: true",
                                 provenance,
-                            );
-                            facts.ast_findings.push(AstFindingCandidate {
-                                rule_id: "FK001".into(),
-                                message: format!(
-                                    "Container `{cname}` in {kind}/{name} sets securityContext.privileged=true (CWE-250)."
-                                ),
-                                callable_qname: format!("{kind}/{name}/{cname}"),
-                                span,
-                                normalized_match: format!("privileged:true:{kind}:{name}:{cname}"),
-                                origin,
-                            });
+                            )
+                        {
+                            c_origins.insert("privileged".into(), orig);
                         }
 
-                        // FK002: runAsNonRoot explicitly false or runAsUser == 0
                         let c_non_root = sc
                             .and_then(|s| s.get("runAsNonRoot"))
                             .and_then(|v| v.as_bool())
                             .or(pod_run_as_non_root);
                         let c_uid = sc.and_then(|s| s.get("runAsUser")).and_then(|v| v.as_u64());
-                        if c_non_root == Some(false) || c_uid == Some(0) {
+                        let runs_as_root = c_non_root == Some(false) || c_uid == Some(0);
+                        c_attrs.insert("runs_as_root".into(), runs_as_root.to_string());
+                        if runs_as_root {
                             let needle = if c_uid == Some(0) {
                                 "runAsUser: 0"
                             } else {
                                 "runAsNonRoot: false"
                             };
-                            let (span, origin) =
-                                find_key_span(path, doc_src, doc_offset, needle, provenance);
-                            facts.ast_findings.push(AstFindingCandidate {
-                                rule_id: "FK002".into(),
-                                message: format!(
-                                    "Container `{cname}` in {kind}/{name} runs as root (CWE-250)."
-                                ),
-                                callable_qname: format!("{kind}/{name}/{cname}"),
-                                span,
-                                normalized_match: format!("runAsRoot:{kind}:{name}:{cname}"),
-                                origin,
-                            });
+                            if let (_, Some(orig)) =
+                                find_key_span(path, doc_src, doc_offset, needle, provenance)
+                            {
+                                c_origins.insert("runs_as_root".into(), orig);
+                            }
                         }
 
-                        // FK003: mutable `:latest` image tag without `@sha256:`
-                        if let Some(img) = container.get("image").and_then(|v| v.as_str())
-                            && img.ends_with(":latest")
-                            && !img.contains("@sha256:")
-                        {
-                            let (span, origin) =
-                                find_key_span(path, doc_src, doc_offset, img, provenance);
-                            facts.ast_findings.push(AstFindingCandidate {
-                                rule_id: "FK003".into(),
-                                message: format!(
-                                    "Container `{cname}` uses mutable image `{img}` without immutable digest (CWE-829)."
-                                ),
-                                callable_qname: format!("{kind}/{name}/{cname}"),
-                                span,
-                                normalized_match: format!("image:latest:{kind}:{name}:{cname}"),
-                                origin,
-                            });
+                        if let Some(img) = container.get("image").and_then(|v| v.as_str()) {
+                            c_attrs.insert("image".into(), img.to_string());
+                            let mutable_latest =
+                                img.ends_with(":latest") && !img.contains("@sha256:");
+                            c_attrs.insert("mutable_latest_tag".into(), mutable_latest.to_string());
+                            if let (_, Some(orig)) =
+                                find_key_span(path, doc_src, doc_offset, img, provenance)
+                            {
+                                c_origins.insert("image".into(), orig.clone());
+                                c_origins.insert("mutable_latest_tag".into(), orig);
+                            }
                         }
+
+                        let (_, c_origin) =
+                            find_key_span(path, doc_src, doc_offset, cname, provenance);
+                        facts.resources.push(ResourceNode {
+                            id: format!("{kind}/{name}/{cname}"),
+                            kind: "K8sContainer".into(),
+                            name: cname.to_string(),
+                            namespace: namespace.clone(),
+                            deployment_unit: deployment_unit.clone(),
+                            attributes: c_attrs,
+                            attribute_origins: c_origins,
+                            labels: labels.clone(),
+                            edges: Vec::new(),
+                            origin: c_origin,
+                        });
                     }
                 }
             }
@@ -364,53 +363,27 @@ fn extract_k8s_resource(
         namespace,
         deployment_unit: deployment_unit.clone(),
         attributes,
+        attribute_origins: DetMap::new(),
         labels,
         edges,
         origin,
     });
 }
 
-/// Evaluates cross-resource Kubernetes graph rules (`FK012` Workload -> ServiceAccount ->
-/// RoleBinding -> Role granting secrets; `ADR-008 §2`).
-pub fn evaluate_k8s_cross_resource_graph(units: &mut [UnitFacts]) {
-    let mut secret_reader_roles: DetSet<String> = DetSet::new();
-    let mut sa_to_secret_role: DetMap<String, String> = DetMap::new();
-
+/// Enriches Kubernetes workload `ResourceNode`s with cross-resource `has_network_policy`
+/// facts within each deployment unit (`ADR-008 §2`), with zero hardcoded rule IDs in Rust.
+pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
+    let mut netpol_selectors: Vec<(Option<String>, DetMap<String, String>)> = Vec::new();
     for unit in units.iter() {
         for res in &unit.resources {
-            if (res.kind == "Role" || res.kind == "ClusterRole")
-                && res
-                    .attributes
-                    .get("grants_secrets_read")
-                    .map(String::as_str)
-                    == Some("true")
-            {
-                secret_reader_roles.insert(res.name.clone());
-            }
-        }
-    }
-
-    for unit in units.iter() {
-        for res in &unit.resources {
-            if res.kind == "RoleBinding" || res.kind == "ClusterRoleBinding" {
-                let role_name = res
-                    .edges
-                    .iter()
-                    .find(|e| e.relation == "role_ref")
-                    .map(|e| e.target_name.as_str());
-                if let Some(rn) = role_name
-                    && secret_reader_roles.contains(rn)
-                {
-                    for subj in res.edges.iter().filter(|e| e.relation == "binds_subject") {
-                        sa_to_secret_role.insert(subj.target_name.clone(), rn.to_string());
-                    }
-                }
+            if res.kind == "NetworkPolicy" {
+                netpol_selectors.push((res.deployment_unit.clone(), res.labels.clone()));
             }
         }
     }
 
     for unit in units.iter_mut() {
-        for res in &unit.resources {
+        for res in &mut unit.resources {
             let is_workload = matches!(
                 res.kind.as_str(),
                 "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob" | "Pod"
@@ -418,40 +391,19 @@ pub fn evaluate_k8s_cross_resource_graph(units: &mut [UnitFacts]) {
             if !is_workload {
                 continue;
             }
-            let automount = res
-                .attributes
-                .get("automountServiceAccountToken")
-                .map(String::as_str)
-                != Some("false");
-            if !automount {
-                continue;
-            }
-            if let Some(sa_edge) = res
-                .edges
+            let unit_has_any_netpol = netpol_selectors
                 .iter()
-                .find(|e| e.relation == "uses_service_account")
-                && let Some(role_name) = sa_to_secret_role.get(&sa_edge.target_name)
-            {
-                let span = res
-                    .origin
-                    .as_ref()
-                    .map(|o| o.template_span.span)
-                    .unwrap_or(SourceSpan::new(0, 1));
-                unit.ast_findings.push(AstFindingCandidate {
-                    rule_id: "FK012".into(),
-                    message: format!(
-                        "Workload {}/{} mounts ServiceAccount `{}` bound to secret-reading role `{}` (CWE-250, CWE-269).",
-                        res.kind, res.name, sa_edge.target_name, role_name
-                    ),
-                    callable_qname: format!("{}/{}", res.kind, res.name),
-                    span,
-                    normalized_match: format!(
-                        "rbac:secrets:{}:{}:{}:{}",
-                        res.kind, res.name, sa_edge.target_name, role_name
-                    ),
-                    origin: res.origin.clone(),
-                });
-            }
+                .any(|(du, _)| du == &res.deployment_unit);
+            let covered = netpol_selectors.iter().any(|(du, sel)| {
+                du == &res.deployment_unit
+                    && (sel.is_empty() || sel.iter().all(|(k, v)| res.labels.get(k) == Some(v)))
+            });
+            res.attributes
+                .insert("has_network_policy".into(), covered.to_string());
+            res.attributes.insert(
+                "missing_network_policy".into(),
+                (unit_has_any_netpol && !covered).to_string(),
+            );
         }
     }
 }

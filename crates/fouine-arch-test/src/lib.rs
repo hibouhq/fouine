@@ -113,3 +113,47 @@ pub fn audit_deterministic_source(file_label: &str, src: &str) -> Result<(), Vec
         Err(errors)
     }
 }
+
+/// Enforces `ADR-014 §1, §2.4` (Gate 1): non-test Rust source files under `crates/*` must
+/// contain ZERO hardcoded security rule ID literals (`"F[JGRTPKHD][0-9]{3}"`).
+pub fn audit_no_hardcoded_security_rules(file_label: &str, src: &str) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[cfg(test)]") {
+            break;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        while i + 6 < bytes.len() {
+            if bytes[i] == b'"'
+                && bytes[i + 1] == b'F'
+                && matches!(
+                    bytes[i + 2],
+                    b'J' | b'G' | b'R' | b'T' | b'P' | b'K' | b'H' | b'D'
+                )
+                && bytes[i + 3].is_ascii_digit()
+                && bytes[i + 4].is_ascii_digit()
+                && bytes[i + 5].is_ascii_digit()
+                && bytes[i + 6] == b'"'
+            {
+                let lit = &trimmed[i..=i + 6];
+                errors.push(format!(
+                    "{file_label}:{}: hardcoded security rule ID {lit} forbidden in Rust engine code (ADR-014)",
+                    idx + 1
+                ));
+                i += 7;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}

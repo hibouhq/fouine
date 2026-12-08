@@ -206,6 +206,7 @@ impl CompiledFormula {
 }
 
 /// Single SIMD-accelerated `aho-corasick` prefilter over all rules in a language (`ADR-007 §2.1`).
+#[derive(Clone, Debug)]
 pub struct PrefilterIndex {
     automaton: Option<AhoCorasick>,
     atom_count: usize,

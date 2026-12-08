@@ -1,0 +1,55 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: FD001
+    name: dockerfile-final-stage-root
+    languages: [dockerfile]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "Final Dockerfile runtime stage `{name}` runs as root without dropping privileges via USER (CWE-250)."
+    match:
+      kinds: [DockerStage]
+      where:
+        - attr: final_runs_as_root
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FD002
+    name: dockerfile-latest-base-image
+    languages: [dockerfile]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "Dockerfile FROM stage `{name}` uses mutable ':latest' tag without pinned digest (CWE-829)."
+    match:
+      kinds: [DockerStage]
+      where:
+        - attr: mutable_latest_tag
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FD003
+    name: dockerfile-secret-in-arg-or-env
+    languages: [dockerfile]
+    cwe: [CWE-798]
+    severity: ERROR
+    message: "Sensitive secret/token passed via Dockerfile `{name}` persists in image metadata (CWE-798)."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: exposes_secret_in_metadata
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FD004
+    name: dockerfile-curl-pipe-shell
+    languages: [dockerfile]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: "Dockerfile `{name}` downloads and pipes remote script directly into shell without integrity check (CWE-829)."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: pipes_download_to_shell
+          op: eq
+          value: "true"

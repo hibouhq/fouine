@@ -10,7 +10,7 @@ pub mod terraform;
 
 pub use docker::analyze_dockerfile;
 pub use helm::{HelmChartInput, ProvenancedString, render_helm_chart};
-pub use k8s::{analyze_k8s_documents, evaluate_k8s_cross_resource_graph};
+pub use k8s::{analyze_k8s_documents, annotate_k8s_cross_resource_facts};
 pub use terraform::{analyze_terraform_workspace, parse_tfvars};
 
 /// Runs all unified IaC analyzers (`Helm`, `Kubernetes`/`Kustomize`, `Terraform`/`OpenTofu`,
@@ -48,7 +48,7 @@ pub fn analyze_iac_workspace(
     // 2. Kustomize overlays (`kustomization.yaml` / `kustomization.yml`, `ADR-008 §2`).
     let mut kustomize_units =
         k8s::analyze_kustomize_overlays(files, &handled_by_helm, known_rule_ids);
-    k8s::evaluate_k8s_cross_resource_graph(&mut kustomize_units);
+    k8s::annotate_k8s_cross_resource_facts(&mut kustomize_units);
     units.append(&mut kustomize_units);
 
     // 3. Standalone Kubernetes YAML files (not inside a Helm chart's templates/).
@@ -69,7 +69,7 @@ pub fn analyze_iac_workspace(
             standalone_k8s_units.push(unit);
         }
     }
-    k8s::evaluate_k8s_cross_resource_graph(&mut standalone_k8s_units);
+    k8s::annotate_k8s_cross_resource_facts(&mut standalone_k8s_units);
     units.append(&mut standalone_k8s_units);
 
     // 3. Terraform / OpenTofu workspace modules (`.tf` + `.tfvars`).

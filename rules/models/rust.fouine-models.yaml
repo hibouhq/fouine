@@ -1,0 +1,33 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: rust-axum-sqlx-std
+languages: [rust]
+
+param_sources:
+  - category: http-input
+    param_raw_contains:
+      - "Query("
+      - "Path("
+      - "Json("
+      - "Form("
+
+sources:
+  - category: env-or-cli
+    call_suffixes:
+      - "env::var"
+      - "env::args"
+
+sanitizers:
+  - category: int-parse
+    call_contains_all:
+      - [".parse", "i64"]
+      - [".parse", "u64"]
+      - [".parse", "usize"]
+
+sinks:
+  - category: sql-exec
+    arg_slot: 0
+    call_suffixes: [raw_sql, execute_unprepared]
+  - category: cmd-exec
+    arg_slot: 0
+    call_suffixes: ["Command::new"]

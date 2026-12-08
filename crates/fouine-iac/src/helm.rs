@@ -222,7 +222,7 @@ pub fn analyze_helm_chart_root(
                 }
             }
         }
-        k8s::evaluate_k8s_cross_resource_graph(&mut overlay_units);
+        k8s::annotate_k8s_cross_resource_facts(&mut overlay_units);
         all_units.append(&mut overlay_units);
     }
 

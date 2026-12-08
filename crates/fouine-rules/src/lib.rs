@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, sync::OnceLock};
 
 use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
@@ -8,35 +8,87 @@ use serde::{Deserialize, Serialize};
 use fouine_core::{
     ContentDigest, DetMap, DetSet, DiagnosticCode, RuleId, SinkModelId, SourceModelId,
 };
-use fouine_ir::{LabelBitSet, LanguageId, SanitizerBitSet};
+use fouine_ir::{LabelBitSet, LanguageId, SanitizerBitSet, TaintModelSet, UnitFacts};
 use fouine_taint::{FindingSeverity, TaintRuleSpec};
 
 pub mod cwe;
+pub mod graph_rule;
 pub mod matcher;
 pub mod prefilter;
+pub mod taint_models;
 pub mod verify;
 
 pub use cwe::{CweValidationError, normalize_cwe_string, validate_cwe_id};
+pub use graph_rule::{AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evaluate_graph_rules};
 pub use matcher::{CmpOp, CstMatch, PatToken, RuleClause, match_cst_clauses, tokenize_pattern};
 pub use prefilter::{LiteralFormula, PatternExpr, PrefilterIndex};
 pub use verify::{RuleAnnotation, RuleTestFailure, RuleVerifyReport, parse_annotations};
 
-/// Compiled binary `.rpack` bundle (`ADR-007 §1`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+include!(concat!(env!("OUT_DIR"), "/embedded_rules_manifest.rs"));
+
+const RPACK_MAGIC: &[u8; 4] = b"FRPK";
+
+fn default_min_engine_version() -> String {
+    "0.1.0".into()
+}
+
+fn default_bundle_version() -> String {
+    env!("CARGO_PKG_VERSION").into()
+}
+
+/// Compiled binary `.rpack` bundle (`ADR-007 §1`, `ADR-014`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompiledRulePack {
     pub format_version: u32,
+    #[serde(default = "default_min_engine_version")]
+    pub min_engine_version: String,
+    #[serde(default = "default_bundle_version")]
+    pub bundle_version: String,
     pub rules: Vec<CompiledRule>,
     pub taint_specs: Vec<TaintRuleSpec>,
+    #[serde(default)]
+    pub taint_models: TaintModelSet,
+    #[serde(default)]
+    pub yaml_sources_zstd: Vec<u8>,
     pub rpack_digest: ContentDigest,
     pub taint_model_pack_digest: ContentDigest,
+    #[serde(skip)]
+    prefilters: OnceLock<DetMap<LanguageId, PrefilterIndex>>,
 }
+
+impl PartialEq for CompiledRulePack {
+    fn eq(&self, other: &Self) -> bool {
+        self.format_version == other.format_version
+            && self.min_engine_version == other.min_engine_version
+            && self.bundle_version == other.bundle_version
+            && self.rules == other.rules
+            && self.taint_specs == other.taint_specs
+            && self.taint_models == other.taint_models
+            && self.rpack_digest == other.rpack_digest
+            && self.taint_model_pack_digest == other.taint_model_pack_digest
+    }
+}
+
+impl Eq for CompiledRulePack {}
+
+static EMBEDDED_DEFAULT_PACK: OnceLock<CompiledRulePack> = OnceLock::new();
 
 impl CompiledRulePack {
     pub fn compile_yaml_documents(docs: &[(&str, &str)]) -> Result<Self, RuleCompileError> {
+        Self::compile_yaml_documents_with_options(docs, None, false)
+    }
+
+    pub fn compile_yaml_documents_with_options(
+        docs: &[(&str, &str)],
+        namespace: Option<&str>,
+        repo_local_only: bool,
+    ) -> Result<Self, RuleCompileError> {
         let mut rules = Vec::new();
-        let mut taint_specs = Vec::new();
+        let mut taint_models = TaintModelSet::default();
+        let mut canonical_sources: Vec<(String, String)> = Vec::new();
 
         for (file_label, yaml_src) in docs {
+            canonical_sources.push(((*file_label).to_string(), (*yaml_src).to_string()));
             let value: serde_json::Value =
                 serde_saphyr::from_str(yaml_src).map_err(|e| RuleCompileError {
                     code: DiagnosticCode::RuleUnsupportedOp,
@@ -44,20 +96,52 @@ impl CompiledRulePack {
                     message: format!("invalid YAML: {e}"),
                 })?;
 
-            // Native `fouine/v1` single rule or OpenGrep/Semgrep `rules: [...]` document.
             if value.get("apiVersion").and_then(|v| v.as_str()) == Some("fouine.hibou.dev/v1") {
-                let compiled = compile_fouine_v1_rule(file_label, &value)?;
-                if let Some(spec) = compiled.to_taint_spec() {
-                    taint_specs.push(spec);
+                let kind = value
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("SearchRule");
+                if kind == "TaintModelPack" {
+                    let model_set = taint_models::compile_taint_model_pack_doc(
+                        file_label,
+                        &value,
+                        repo_local_only,
+                    )?;
+                    taint_models.merge_from(&model_set);
+                } else if kind == "RuleSet" {
+                    let list = value
+                        .get("rules")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| RuleCompileError {
+                            code: DiagnosticCode::RuleUnsupportedOp,
+                            source: (*file_label).to_string(),
+                            message: "RuleSet must contain `rules: [...]`".into(),
+                        })?;
+                    for item in list {
+                        rules.push(compile_fouine_v1_rule(
+                            file_label,
+                            item,
+                            namespace,
+                            repo_local_only,
+                        )?);
+                    }
+                } else {
+                    rules.push(compile_fouine_v1_rule(
+                        file_label,
+                        &value,
+                        namespace,
+                        repo_local_only,
+                    )?);
                 }
-                rules.push(compiled);
             } else if let Some(list) = value.get("rules").and_then(|v| v.as_array()) {
                 for raw_rule in list {
-                    let compiled = compile_opengrep_rule(file_label, raw_rule)?;
-                    if let Some(spec) = compiled.to_taint_spec() {
-                        taint_specs.push(spec);
-                    }
-                    rules.push(compiled);
+                    rules.push(compile_opengrep_rule(
+                        file_label,
+                        raw_rule,
+                        namespace,
+                        repo_local_only,
+                        &mut taint_models,
+                    )?);
                 }
             } else {
                 return Err(RuleCompileError {
@@ -68,23 +152,18 @@ impl CompiledRulePack {
             }
         }
 
-        rules.sort_by(|a, b| a.id.cmp(&b.id));
-        taint_specs.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
+        canonical_sources.sort_by(|a, b| a.0.cmp(&b.0));
+        let sources_json = serde_json::to_vec(&canonical_sources).unwrap_or_default();
+        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
 
-        let rules_json = serde_json::to_vec(&rules).expect("CompiledRule serializes");
-        let taint_json = serde_json::to_vec(&taint_specs).expect("TaintRuleSpec serializes");
-
-        Ok(Self {
-            format_version: 1,
-            rules,
-            taint_specs,
-            rpack_digest: ContentDigest::hash("fouine.rpack.v1", &[&rules_json]),
-            taint_model_pack_digest: ContentDigest::hash("fouine.taint-models.v1", &[&taint_json]),
-        })
+        Ok(Self::from_parts(rules, taint_models, yaml_sources_zstd))
     }
 
-    pub fn builtin_default() -> Self {
-        let mut rules = builtin_rules();
+    fn from_parts(
+        mut rules: Vec<CompiledRule>,
+        taint_models: TaintModelSet,
+        yaml_sources_zstd: Vec<u8>,
+    ) -> Self {
         rules.sort_by(|a, b| a.id.cmp(&b.id));
         let mut taint_specs: Vec<TaintRuleSpec> = rules
             .iter()
@@ -92,16 +171,53 @@ impl CompiledRulePack {
             .collect();
         taint_specs.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
+        let models_json = serde_json::to_vec(&taint_models).expect("TaintModelSet serializes");
         let rules_json = serde_json::to_vec(&rules).expect("CompiledRule serializes");
         let taint_json = serde_json::to_vec(&taint_specs).expect("TaintRuleSpec serializes");
 
-        Self {
+        let taint_model_pack_digest =
+            ContentDigest::hash("fouine.taint-models.v1", &[&models_json]);
+        let rpack_digest =
+            ContentDigest::hash("fouine.rpack.v1", &[&rules_json, &taint_json, &models_json]);
+
+        let pack = Self {
             format_version: 1,
+            min_engine_version: default_min_engine_version(),
+            bundle_version: default_bundle_version(),
             rules,
             taint_specs,
-            rpack_digest: ContentDigest::hash("fouine.rpack.v1", &[&rules_json]),
-            taint_model_pack_digest: ContentDigest::hash("fouine.taint-models.v1", &[&taint_json]),
+            taint_models,
+            yaml_sources_zstd,
+            rpack_digest,
+            taint_model_pack_digest,
+            prefilters: OnceLock::new(),
+        };
+        let _ = pack.ensure_prefilters();
+        pack
+    }
+
+    /// Returns the baseline first-party rulepack compiled from `rules/**/*.yaml` (`ADR-014 §3`).
+    pub fn embedded_default() -> Self {
+        EMBEDDED_DEFAULT_PACK
+            .get_or_init(|| {
+                Self::compile_yaml_documents(EMBEDDED_RULE_YAML_DOCS)
+                    .expect("first-party rules/**/*.yaml must compile cleanly")
+            })
+            .clone()
+    }
+
+    pub fn builtin_default() -> Self {
+        Self::embedded_default()
+    }
+
+    /// Decompresses the canonical `(file_path, yaml_text)` sources embedded in this `.rpack`.
+    pub fn yaml_sources(&self) -> Vec<(String, String)> {
+        if self.yaml_sources_zstd.is_empty() {
+            return Vec::new();
         }
+        let raw = zstd::decode_all(&self.yaml_sources_zstd[..])
+            .unwrap_or_else(|_| self.yaml_sources_zstd.clone());
+        serde_json::from_slice(&raw).unwrap_or_default()
     }
 
     pub fn known_rule_ids(&self) -> DetSet<String> {
@@ -123,26 +239,64 @@ impl CompiledRulePack {
             .collect()
     }
 
+    /// Encodes this pack into a `zstd`-compressed `FRPK` binary `.rpack` artifact (`ADR-014 §4.1`).
     pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+        let json = serde_json::to_vec(self)?;
+        let compressed = zstd::encode_all(&json[..], 3).unwrap_or(json);
+        let mut out = Vec::with_capacity(8 + compressed.len());
+        out.extend_from_slice(RPACK_MAGIC);
+        out.extend_from_slice(&self.format_version.to_be_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
     }
 
+    /// Decodes a `FRPK` `.rpack` artifact (or uncompressed JSON fallback) and precomputes prefilters.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
+        let payload = if bytes.len() >= 8 && &bytes[..4] == RPACK_MAGIC {
+            zstd::decode_all(&bytes[8..]).unwrap_or_else(|_| bytes[8..].to_vec())
+        } else {
+            bytes.to_vec()
+        };
+        let pack: Self = serde_json::from_slice(&payload)?;
+        let _ = pack.ensure_prefilters();
+        Ok(pack)
+    }
+
+    fn ensure_prefilters(&self) -> &DetMap<LanguageId, PrefilterIndex> {
+        self.prefilters.get_or_init(|| {
+            let mut map = DetMap::new();
+            for lang in [
+                LanguageId::Java,
+                LanguageId::Go,
+                LanguageId::Rust,
+                LanguageId::TypeScript,
+                LanguageId::Python,
+                LanguageId::Helm,
+                LanguageId::Kubernetes,
+                LanguageId::Terraform,
+                LanguageId::Dockerfile,
+            ] {
+                let entries: Vec<(RuleId, PatternExpr)> = self
+                    .rules
+                    .iter()
+                    .filter(|r| r.languages.contains(&lang))
+                    .filter_map(|r| r.pattern_expr.clone().map(|expr| (r.id.clone(), expr)))
+                    .collect();
+                map.insert(lang, PrefilterIndex::compile(&entries));
+            }
+            map
+        })
     }
 
     pub fn build_prefilter_for_language(&self, lang: LanguageId) -> PrefilterIndex {
-        let entries: Vec<(RuleId, PatternExpr)> = self
-            .rules
-            .iter()
-            .filter(|r| r.languages.contains(&lang))
-            .filter_map(|r| r.pattern_expr.clone().map(|expr| (r.id.clone(), expr)))
-            .collect();
-        PrefilterIndex::compile(&entries)
+        self.ensure_prefilters()
+            .get(&lang)
+            .cloned()
+            .unwrap_or_else(|| PrefilterIndex::compile(&[]))
     }
 
     /// Evaluates compiled structural CST rules on a parsed `tree-sitter::Tree` using the
-    /// monotonic `aho-corasick` prefilter (or full bypass when `disable_prefilter == true` for Gate 4).
+    /// pack-cached monotonic `aho-corasick` prefilter (`ADR-007 §2.1`, `ADR-014 §2.1`).
     pub fn match_cst_rules(
         &self,
         tree: &tree_sitter::Tree,
@@ -150,15 +304,16 @@ impl CompiledRulePack {
         source: &str,
         disable_prefilter: bool,
     ) -> Vec<CstMatch> {
-        let prefilter = self.build_prefilter_for_language(lang);
         let candidates: DetSet<RuleId> = if disable_prefilter {
             self.rules
                 .iter()
                 .filter(|r| r.languages.contains(&lang))
                 .map(|r| r.id.clone())
                 .collect()
-        } else {
+        } else if let Some(prefilter) = self.ensure_prefilters().get(&lang) {
             prefilter.candidate_rules(source.as_bytes())
+        } else {
+            DetSet::new()
         };
 
         let active: Vec<(RuleId, RuleClause)> = self
@@ -169,6 +324,21 @@ impl CompiledRulePack {
             .collect();
 
         match_cst_clauses(tree, source, &active)
+    }
+
+    /// Evaluates declarative IaC `GraphRule`s over `units` (`ADR-014 §2.3`).
+    pub fn evaluate_iac_graph_rules(&self, units: &mut [UnitFacts]) {
+        let specs: Vec<(RuleId, Vec<LanguageId>, String, &GraphRuleSpec)> = self
+            .rules
+            .iter()
+            .filter_map(|r| match &r.mode {
+                RuleMode::Graph(Some(spec)) => {
+                    Some((r.id.clone(), r.languages.clone(), r.message.clone(), spec))
+                }
+                _ => None,
+            })
+            .collect();
+        evaluate_graph_rules(units, &specs);
     }
 
     /// Evaluates user-authored OpenGrep `mode: taint` YAML rules (`pattern-sources`,
@@ -254,7 +424,7 @@ impl CompiledRulePack {
         out
     }
 
-    /// Merges extra custom/OpenGrep rules onto this pack (overriding matching rule IDs).
+    /// Merges extra custom/OpenGrep rules & taint models onto this pack (overriding matching rule IDs).
     pub fn merge_rules(&self, extra: &Self) -> Self {
         let mut by_id: DetMap<RuleId, CompiledRule> = self
             .rules
@@ -265,22 +435,19 @@ impl CompiledRulePack {
             by_id.insert(r.id.clone(), r.clone());
         }
         let rules: Vec<CompiledRule> = by_id.into_values().collect();
-        let mut taint_specs: Vec<TaintRuleSpec> = rules
-            .iter()
-            .filter_map(CompiledRule::to_taint_spec)
-            .collect();
-        taint_specs.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
-        let rules_json = serde_json::to_vec(&rules).expect("CompiledRule serializes");
-        let taint_json = serde_json::to_vec(&taint_specs).expect("TaintRuleSpec serializes");
+        let mut merged_models = self.taint_models.clone();
+        merged_models.merge_from(&extra.taint_models);
 
-        Self {
-            format_version: 1,
-            rules,
-            taint_specs,
-            rpack_digest: ContentDigest::hash("fouine.rpack.v1", &[&rules_json]),
-            taint_model_pack_digest: ContentDigest::hash("fouine.taint-models.v1", &[&taint_json]),
+        let mut src_map: DetMap<String, String> = self.yaml_sources().into_iter().collect();
+        for (k, v) in extra.yaml_sources() {
+            src_map.insert(k, v);
         }
+        let combined_sources: Vec<(String, String)> = src_map.into_iter().collect();
+        let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
+        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
+
+        Self::from_parts(rules, merged_models, yaml_sources_zstd)
     }
 }
 
@@ -319,7 +486,7 @@ pub enum RuleMode {
         required_labels: u64,
         sanitizer_mask: u64,
     },
-    Graph,
+    Graph(Option<GraphRuleSpec>),
 }
 
 impl CompiledRule {
@@ -368,11 +535,20 @@ impl fmt::Display for RuleCompileError {
 
 impl std::error::Error for RuleCompileError {}
 
+fn apply_namespace(raw_id: &str, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) if !ns.is_empty() && !raw_id.contains('/') => format!("{ns}/{raw_id}"),
+        _ => raw_id.to_string(),
+    }
+}
+
 fn compile_fouine_v1_rule(
     file_label: &str,
     val: &serde_json::Value,
+    namespace: Option<&str>,
+    repo_local_only: bool,
 ) -> Result<CompiledRule, RuleCompileError> {
-    let id = val
+    let raw_id = val
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RuleCompileError {
@@ -380,10 +556,11 @@ fn compile_fouine_v1_rule(
             source: file_label.into(),
             message: "missing rule `id`".into(),
         })?;
+    let id = apply_namespace(raw_id, namespace);
     let name = val
         .get("name")
         .and_then(|v| v.as_str())
-        .unwrap_or(id)
+        .unwrap_or(&id)
         .to_string();
     let message = val
         .get("message")
@@ -391,7 +568,7 @@ fn compile_fouine_v1_rule(
         .unwrap_or(&name)
         .to_string();
     let severity = parse_severity(val.get("severity").and_then(|v| v.as_str()));
-    let cwe_ids = extract_and_validate_cwes(file_label, id, val.get("cwe"))?;
+    let cwe_ids = extract_and_validate_cwes(file_label, &id, val.get("cwe"))?;
     let languages = extract_languages(
         val.get("languages"),
         val.get("kind").and_then(|v| v.as_str()),
@@ -403,17 +580,9 @@ fn compile_fouine_v1_rule(
         .unwrap_or("SearchRule");
     let mode = match kind {
         "TaintRule" => {
-            let sources = extract_u32_list(val.get("sources"))
-                .into_iter()
-                .map(SourceModelId)
-                .collect();
-            let sinks = extract_u32_list(val.get("sinks"))
-                .into_iter()
-                .map(SinkModelId)
-                .collect();
-            let sanitizers: u64 = extract_u32_list(val.get("sanitizers"))
-                .into_iter()
-                .fold(0u64, |acc, s| acc | (1u64 << (s & 63)));
+            let sources = extract_source_ids(val.get("sources"));
+            let sinks = extract_sink_ids(val.get("sinks"));
+            let sanitizers = extract_sanitizer_mask(val.get("sanitizers"), repo_local_only);
             RuleMode::Taint {
                 source_models: sources,
                 sink_models: sinks,
@@ -421,7 +590,10 @@ fn compile_fouine_v1_rule(
                 sanitizer_mask: sanitizers,
             }
         }
-        "GraphRule" => RuleMode::Graph,
+        "GraphRule" => {
+            let spec = graph_rule::compile_graph_rule_spec(file_label, &id, val.get("match"))?;
+            RuleMode::Graph(spec)
+        }
         _ => RuleMode::Search,
     };
 
@@ -472,11 +644,14 @@ fn compile_clause_list(
 fn compile_opengrep_rule(
     file_label: &str,
     val: &serde_json::Value,
+    namespace: Option<&str>,
+    repo_local_only: bool,
+    taint_models_out: &mut TaintModelSet,
 ) -> Result<CompiledRule, RuleCompileError> {
     // Reject forbidden OpenGrep/Semgrep operations explicitly (`ADR-007 §3`).
     check_forbidden_keys(file_label, val)?;
 
-    let id = val
+    let raw_id = val
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RuleCompileError {
@@ -484,26 +659,16 @@ fn compile_opengrep_rule(
             source: file_label.into(),
             message: "missing rule `id`".into(),
         })?;
+    let id = apply_namespace(raw_id, namespace);
     let message = val
         .get("message")
         .and_then(|v| v.as_str())
-        .unwrap_or(id)
+        .unwrap_or(&id)
         .to_string();
     let severity = parse_severity(val.get("severity").and_then(|v| v.as_str()));
     let cwe_val = val.get("metadata").and_then(|m| m.get("cwe"));
-    let cwe_ids = extract_and_validate_cwes(file_label, id, cwe_val)?;
+    let cwe_ids = extract_and_validate_cwes(file_label, &id, cwe_val)?;
     let languages = extract_languages(val.get("languages"), None);
-
-    let mode = if val.get("mode").and_then(|v| v.as_str()) == Some("taint") {
-        RuleMode::Taint {
-            source_models: vec![SourceModelId(1)],
-            sink_models: vec![SinkModelId(1)],
-            required_labels: 1,
-            sanitizer_mask: 1,
-        }
-    } else {
-        RuleMode::Search
-    };
 
     let pattern_expr = extract_pattern_expr(val)?;
     let rule_clause = compile_rule_clause(val)?;
@@ -519,12 +684,24 @@ fn compile_opengrep_rule(
         })?;
     }
 
-    let dynamic_taint = if val.get("mode").and_then(|v| v.as_str()) == Some("taint") {
+    let (mode, dynamic_taint) = if val.get("mode").and_then(|v| v.as_str()) == Some("taint") {
         let sources = compile_clause_list(val.get("pattern-sources"))?;
         let propagators = compile_clause_list(val.get("pattern-propagators"))?;
         let sanitizers = compile_clause_list(val.get("pattern-sanitizers"))?;
         let sinks = compile_clause_list(val.get("pattern-sinks"))?;
-        if !sources.is_empty() && !sinks.is_empty() {
+        let before = taint_models_out.clone();
+        let (src_id, sink_id, san_mask) = taint_models::lower_opengrep_taint_to_models(
+            &id,
+            &languages,
+            &sources,
+            &propagators,
+            &sanitizers,
+            &sinks,
+            repo_local_only,
+            taint_models_out,
+        );
+        let lowered_to_flow_ir = *taint_models_out != before;
+        let fallback_dt = if !lowered_to_flow_ir && !sources.is_empty() && !sinks.is_empty() {
             Some(DynamicTaintClauses {
                 sources,
                 propagators,
@@ -533,14 +710,23 @@ fn compile_opengrep_rule(
             })
         } else {
             None
-        }
+        };
+        (
+            RuleMode::Taint {
+                source_models: vec![src_id],
+                sink_models: vec![sink_id],
+                required_labels: 1,
+                sanitizer_mask: san_mask,
+            },
+            fallback_dt,
+        )
     } else {
-        None
+        (RuleMode::Search, None)
     };
 
     Ok(CompiledRule {
-        id: RuleId::new(id),
-        name: id.to_string(),
+        id: RuleId::new(&id),
+        name: id,
         languages,
         cwe_ids,
         severity,
@@ -778,14 +964,34 @@ fn extract_languages(val: Option<&serde_json::Value>, kind: Option<&str>) -> Vec
     langs
 }
 
-fn extract_u32_list(val: Option<&serde_json::Value>) -> Vec<u32> {
+fn extract_source_ids(val: Option<&serde_json::Value>) -> Vec<SourceModelId> {
     val.and_then(|v| v.as_array())
         .map(|seq| {
             seq.iter()
-                .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .filter_map(taint_models::resolve_source_id_val)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn extract_sink_ids(val: Option<&serde_json::Value>) -> Vec<SinkModelId> {
+    val.and_then(|v| v.as_array())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(taint_models::resolve_sink_id_val)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_sanitizer_mask(val: Option<&serde_json::Value>, repo_local_only: bool) -> u64 {
+    val.and_then(|v| v.as_array())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| taint_models::resolve_sanitizer_bit(item, repo_local_only))
+                .fold(0u64, |acc, bit| acc | (1u64 << (bit & 63)))
+        })
+        .unwrap_or(0)
 }
 
 fn parse_severity(s: Option<&str>) -> FindingSeverity {
@@ -793,376 +999,6 @@ fn parse_severity(s: Option<&str>) -> FindingSeverity {
         "ERROR" | "HIGH" | "CRITICAL" => FindingSeverity::Error,
         "INFO" | "LOW" | "NOTE" => FindingSeverity::Note,
         _ => FindingSeverity::Warning,
-    }
-}
-
-/// Shared canonical model IDs used across Tier-1 & Tier-2 code frontends.
-pub mod models {
-    use fouine_core::{SanitizerModelId, SinkModelId, SourceModelId};
-
-    pub const SRC_HTTP_INPUT: SourceModelId = SourceModelId(1);
-    pub const SRC_ENV_OR_CLI: SourceModelId = SourceModelId(2);
-
-    pub const SINK_SQL_EXEC: SinkModelId = SinkModelId(1);
-    pub const SINK_CMD_EXEC: SinkModelId = SinkModelId(2);
-    pub const SINK_PATH_TRAVERSAL: SinkModelId = SinkModelId(3);
-    pub const SINK_XSS_HTML: SinkModelId = SinkModelId(4);
-    pub const SINK_SSRF_HTTP: SinkModelId = SinkModelId(5);
-    pub const SINK_DESERIALIZATION: SinkModelId = SinkModelId(6);
-
-    pub const SAN_SQL_PARAM: SanitizerModelId = SanitizerModelId(0);
-    pub const SAN_CMD_ALLOWLIST: SanitizerModelId = SanitizerModelId(1);
-    pub const SAN_PATH_CLEAN: SanitizerModelId = SanitizerModelId(2);
-    pub const SAN_HTML_ESCAPE: SanitizerModelId = SanitizerModelId(3);
-    pub const SAN_URL_ALLOWLIST: SanitizerModelId = SanitizerModelId(4);
-    pub const SAN_INT_PARSE: SanitizerModelId = SanitizerModelId(5);
-
-    pub const SAN_MASK_SQL: u64 = (1 << 0) | (1 << 5);
-    pub const SAN_MASK_CMD: u64 = (1 << 1) | (1 << 5);
-    pub const SAN_MASK_PATH: u64 = 1 << 2;
-    pub const SAN_MASK_XSS: u64 = (1 << 3) | (1 << 5);
-    pub const SAN_MASK_SSRF: u64 = 1 << 4;
-}
-
-/// Built-in first-party Apache-2.0 rule definitions covering Code SAST (Java/Go/Rust/TS/Python)
-/// and IaC (K8s/Helm/Terraform/Dockerfile) with mandatory CWE mappings.
-fn builtin_rules() -> Vec<CompiledRule> {
-    use models::*;
-    vec![
-        // Java (`FJ*`)
-        taint_rule(
-            "FJ089",
-            "jdbc-sqli-concat",
-            vec![LanguageId::Java],
-            vec![89],
-            FindingSeverity::Error,
-            "Untrusted input flows into SQL query execution without parameterization (CWE-89).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_SQL_EXEC],
-            SAN_MASK_SQL,
-        ),
-        taint_rule(
-            "FJ078",
-            "java-command-injection",
-            vec![LanguageId::Java],
-            vec![78],
-            FindingSeverity::Error,
-            "Untrusted input flows into OS command execution (CWE-78).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_CMD_EXEC],
-            SAN_MASK_CMD,
-        ),
-        taint_rule(
-            "FJ022",
-            "java-path-traversal",
-            vec![LanguageId::Java],
-            vec![22],
-            FindingSeverity::Error,
-            "Untrusted input flows into filesystem path access without canonicalization (CWE-22).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_PATH_TRAVERSAL],
-            SAN_MASK_PATH,
-        ),
-        taint_rule(
-            "FJ502",
-            "java-unsafe-deserialization",
-            vec![LanguageId::Java],
-            vec![502],
-            FindingSeverity::Error,
-            "Untrusted stream flows into ObjectInputStream deserialization (CWE-502).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_DESERIALIZATION],
-            0,
-        ),
-        // Go (`FG*`)
-        taint_rule(
-            "FG089",
-            "go-sql-injection",
-            vec![LanguageId::Go],
-            vec![89],
-            FindingSeverity::Error,
-            "Untrusted input flows into database/sql query string (CWE-89).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_SQL_EXEC],
-            SAN_MASK_SQL,
-        ),
-        taint_rule(
-            "FG078",
-            "go-exec-command-injection",
-            vec![LanguageId::Go],
-            vec![78],
-            FindingSeverity::Error,
-            "Untrusted input flows into os/exec Command invocation (CWE-78).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_CMD_EXEC],
-            SAN_MASK_CMD,
-        ),
-        taint_rule(
-            "FG022",
-            "go-path-traversal",
-            vec![LanguageId::Go],
-            vec![22],
-            FindingSeverity::Error,
-            "Untrusted input flows into os.ReadFile/os.Open path without containment (CWE-22).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_PATH_TRAVERSAL],
-            SAN_MASK_PATH,
-        ),
-        // Rust (`FR*`)
-        taint_rule(
-            "FR089",
-            "rust-raw-sql-injection",
-            vec![LanguageId::Rust],
-            vec![89],
-            FindingSeverity::Error,
-            "Untrusted input flows into raw SQL query execution (CWE-89).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_SQL_EXEC],
-            SAN_MASK_SQL,
-        ),
-        taint_rule(
-            "FR078",
-            "rust-command-injection",
-            vec![LanguageId::Rust],
-            vec![78],
-            FindingSeverity::Error,
-            "Untrusted input flows into std::process::Command / tokio::process::Command (CWE-78).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_CMD_EXEC],
-            SAN_MASK_CMD,
-        ),
-        // JS/TS (`FT*`)
-        taint_rule(
-            "FT089",
-            "ts-sql-injection",
-            vec![LanguageId::TypeScript],
-            vec![89],
-            FindingSeverity::Error,
-            "Untrusted input flows into raw SQL query execution (CWE-89).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_SQL_EXEC],
-            SAN_MASK_SQL,
-        ),
-        taint_rule(
-            "FT078",
-            "ts-child-process-injection",
-            vec![LanguageId::TypeScript],
-            vec![78],
-            FindingSeverity::Error,
-            "Untrusted input flows into child_process exec/execSync (CWE-78).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_CMD_EXEC],
-            SAN_MASK_CMD,
-        ),
-        taint_rule(
-            "FT079",
-            "ts-xss-inner-html",
-            vec![LanguageId::TypeScript],
-            vec![79],
-            FindingSeverity::Error,
-            "Untrusted input flows into HTML/DOM sink without escaping (CWE-79).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_XSS_HTML],
-            SAN_MASK_XSS,
-        ),
-        // Python Tier-2 (`FP*`)
-        taint_rule(
-            "FP089",
-            "python-sql-injection",
-            vec![LanguageId::Python],
-            vec![89],
-            FindingSeverity::Error,
-            "Untrusted input flows into cursor.execute SQL query (CWE-89).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_SQL_EXEC],
-            SAN_MASK_SQL,
-        ),
-        taint_rule(
-            "FP078",
-            "python-os-command-injection",
-            vec![LanguageId::Python],
-            vec![78],
-            FindingSeverity::Error,
-            "Untrusted input flows into os.system / subprocess shell execution (CWE-78).",
-            vec![SRC_HTTP_INPUT, SRC_ENV_OR_CLI],
-            vec![SINK_CMD_EXEC],
-            SAN_MASK_CMD,
-        ),
-        // Kubernetes & Helm (`FK*`)
-        graph_rule(
-            "FK001",
-            "privileged-container",
-            vec![LanguageId::Kubernetes, LanguageId::Helm],
-            vec![250],
-            FindingSeverity::Error,
-            "Container sets securityContext.privileged=true (CWE-250).",
-        ),
-        graph_rule(
-            "FK002",
-            "container-run-as-root",
-            vec![LanguageId::Kubernetes, LanguageId::Helm],
-            vec![250],
-            FindingSeverity::Warning,
-            "Workload container runs as root or sets runAsNonRoot=false (CWE-250).",
-        ),
-        graph_rule(
-            "FK003",
-            "mutable-latest-image-tag",
-            vec![LanguageId::Kubernetes, LanguageId::Helm],
-            vec![829],
-            FindingSeverity::Warning,
-            "Container image uses mutable ':latest' tag instead of immutable digest (CWE-829).",
-        ),
-        graph_rule(
-            "FK012",
-            "pod-bound-to-secret-reader-role",
-            vec![LanguageId::Kubernetes, LanguageId::Helm],
-            vec![250, 269],
-            FindingSeverity::Error,
-            "Workload ServiceAccount is bound to a Role/ClusterRole granting secrets access with automountServiceAccountToken enabled (CWE-250, CWE-269).",
-        ),
-        graph_rule(
-            "FK014",
-            "workload-missing-network-policy",
-            vec![LanguageId::Kubernetes, LanguageId::Helm],
-            vec![284],
-            FindingSeverity::Note,
-            "Deployment unit workload has no matching NetworkPolicy podSelector (CWE-284).",
-        ),
-        // Terraform / HCL2 (`FH*`)
-        graph_rule(
-            "FH001",
-            "terraform-open-security-group",
-            vec![LanguageId::Terraform],
-            vec![284],
-            FindingSeverity::Error,
-            "Security group ingress rule allows unrestricted 0.0.0.0/0 access (CWE-284).",
-        ),
-        graph_rule(
-            "FH002",
-            "terraform-public-s3-bucket",
-            vec![LanguageId::Terraform],
-            vec![732],
-            FindingSeverity::Error,
-            "S3 bucket grants public-read or public-read-write ACL (CWE-732).",
-        ),
-        graph_rule(
-            "FH003",
-            "terraform-wildcard-iam-policy",
-            vec![LanguageId::Terraform],
-            vec![269],
-            FindingSeverity::Error,
-            "IAM policy grants wildcard Action/Resource '*' privileges (CWE-269).",
-        ),
-        // Dockerfile (`FD*`)
-        graph_rule(
-            "FD001",
-            "dockerfile-final-stage-root",
-            vec![LanguageId::Dockerfile],
-            vec![250],
-            FindingSeverity::Warning,
-            "Final Dockerfile runtime stage runs as root without dropping privileges via USER (CWE-250).",
-        ),
-        graph_rule(
-            "FD002",
-            "dockerfile-latest-base-image",
-            vec![LanguageId::Dockerfile],
-            vec![829],
-            FindingSeverity::Warning,
-            "Dockerfile FROM uses mutable ':latest' tag without pinned digest (CWE-829).",
-        ),
-        graph_rule(
-            "FD003",
-            "dockerfile-secret-in-arg-or-env",
-            vec![LanguageId::Dockerfile],
-            vec![798],
-            FindingSeverity::Error,
-            "Sensitive secret/token passed via Dockerfile ARG or ENV persists in image metadata (CWE-798).",
-        ),
-        graph_rule(
-            "FD004",
-            "dockerfile-curl-pipe-shell",
-            vec![LanguageId::Dockerfile],
-            vec![829],
-            FindingSeverity::Error,
-            "Dockerfile downloads and pipes remote script directly into shell without integrity check (CWE-829).",
-        ),
-        // Meta (`FM*`)
-        graph_rule(
-            "FM001",
-            "invalid-suppression",
-            vec![
-                LanguageId::Java,
-                LanguageId::Go,
-                LanguageId::Rust,
-                LanguageId::TypeScript,
-                LanguageId::Python,
-                LanguageId::Kubernetes,
-                LanguageId::Helm,
-                LanguageId::Terraform,
-                LanguageId::Dockerfile,
-            ],
-            vec![710],
-            FindingSeverity::Warning,
-            "Invalid or unjustified inline suppression directive.",
-        ),
-    ]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn taint_rule(
-    id: &str,
-    name: &str,
-    languages: Vec<LanguageId>,
-    cwe_ids: Vec<u32>,
-    severity: FindingSeverity,
-    message: &str,
-    source_models: Vec<SourceModelId>,
-    sink_models: Vec<SinkModelId>,
-    sanitizer_mask: u64,
-) -> CompiledRule {
-    CompiledRule {
-        id: RuleId::new(id),
-        name: name.into(),
-        languages,
-        cwe_ids,
-        severity,
-        message: message.into(),
-        mode: RuleMode::Taint {
-            source_models,
-            sink_models,
-            required_labels: 1,
-            sanitizer_mask,
-        },
-        pattern_expr: None,
-        rule_clause: None,
-        dynamic_taint: None,
-        regex_pattern: None,
-        fix: None,
-    }
-}
-
-fn graph_rule(
-    id: &str,
-    name: &str,
-    languages: Vec<LanguageId>,
-    cwe_ids: Vec<u32>,
-    severity: FindingSeverity,
-    message: &str,
-) -> CompiledRule {
-    CompiledRule {
-        id: RuleId::new(id),
-        name: name.into(),
-        languages,
-        cwe_ids,
-        severity,
-        message: message.into(),
-        mode: RuleMode::Graph,
-        pattern_expr: None,
-        rule_clause: None,
-        dynamic_taint: None,
-        regex_pattern: None,
-        fix: None,
     }
 }
 

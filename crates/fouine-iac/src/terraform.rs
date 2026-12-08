@@ -5,8 +5,8 @@ use fouine_core::{
     extract_suppressions,
 };
 use fouine_ir::{
-    AstFindingCandidate, FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode,
-    SourceSpan, SpanTable, UnitFacts,
+    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode, SourceSpan,
+    SpanTable, UnitFacts,
 };
 
 /// Parses a `.tfvars` file into `var_name -> (value, SourceSpan)`.
@@ -342,12 +342,45 @@ fn evaluate_tf_resources(
         let rtype = &labels[0];
         let rname = &labels[1];
         let mut attrs = DetMap::new();
+        let mut attr_origins = DetMap::new();
 
         for line in body.lines() {
             if let Some((lhs, rhs)) = line.trim().split_once('=') {
-                attrs.insert(lhs.trim().to_string(), rhs.trim().to_string());
+                let k = lhs.trim().to_string();
+                let raw_v = rhs.trim().to_string();
+                if let Some((resolved_v, orig_span)) = resolve_tf_expr(&raw_v, env) {
+                    attrs.insert(k.clone(), resolved_v);
+                    attr_origins.insert(
+                        k,
+                        OriginSpan {
+                            template_span: FileSpan {
+                                path: path.clone(),
+                                span,
+                            },
+                            value_origin: Some(Box::new(orig_span)),
+                            helper_chain: Vec::new(),
+                        },
+                    );
+                } else {
+                    attrs.insert(k, raw_v);
+                }
             }
         }
+
+        // Normalize multi-name CIDR attributes (`cidr_blocks` / `cidr_ipv4`) into `effective_cidr`
+        // while preserving exact caller/tfvars/locals `OriginSpan` provenance.
+        for cidr_key in ["cidr_blocks", "cidr_ipv4"] {
+            if let Some(v) = attrs.get(cidr_key).cloned() {
+                attrs.insert("effective_cidr".into(), v);
+                if let Some(orig) = attr_origins.get(cidr_key).cloned() {
+                    attr_origins.insert("effective_cidr".into(), orig);
+                }
+            }
+        }
+
+        let has_wildcard_iam =
+            body.contains("\"*\"") && (body.contains("Action") || body.contains("actions"));
+        attrs.insert("iam_wildcard_action".into(), has_wildcard_iam.to_string());
 
         unit.resources.push(ResourceNode {
             id: format!("{rtype}.{rname}"),
@@ -355,7 +388,8 @@ fn evaluate_tf_resources(
             name: rname.clone(),
             namespace: None,
             deployment_unit: Some(path.parent().unwrap_or("root").to_string()),
-            attributes: attrs.clone(),
+            attributes: attrs,
+            attribute_origins: attr_origins,
             labels: DetMap::new(),
             edges: Vec::<ResourceEdge>::new(),
             origin: Some(OriginSpan {
@@ -367,99 +401,6 @@ fn evaluate_tf_resources(
                 helper_chain: Vec::new(),
             }),
         });
-
-        // FH001: open security group ingress `0.0.0.0/0` (direct or via `var.*` from caller module!)
-        if matches!(
-            rtype.as_str(),
-            "aws_security_group"
-                | "aws_security_group_rule"
-                | "aws_vpc_security_group_ingress_rule"
-        ) {
-            for (k, raw_v) in &attrs {
-                if k == "cidr_blocks" || k == "cidr_ipv4" {
-                    let resolved = resolve_tf_expr(raw_v, env);
-                    let (effective, val_origin) = match resolved {
-                        Some((v, orig)) => (v, Some(Box::new(orig))),
-                        None => (raw_v.clone(), None),
-                    };
-                    if effective.contains("0.0.0.0/0") {
-                        unit.ast_findings.push(AstFindingCandidate {
-                            rule_id: "FH001".into(),
-                            message: format!(
-                                "Terraform resource `{rtype}.{rname}` allows unrestricted 0.0.0.0/0 ingress (CWE-284)."
-                            ),
-                            callable_qname: format!("{rtype}.{rname}"),
-                            span,
-                            normalized_match: format!("tf:sg:0.0.0.0/0:{rtype}:{rname}"),
-                            origin: Some(OriginSpan {
-                                template_span: FileSpan {
-                                    path: path.clone(),
-                                    span,
-                                },
-                                value_origin: val_origin,
-                                helper_chain: Vec::new(),
-                            }),
-                        });
-                    }
-                }
-            }
-        }
-
-        // FH002: public S3 bucket ACL
-        if matches!(rtype.as_str(), "aws_s3_bucket" | "aws_s3_bucket_acl")
-            && let Some(raw_acl) = attrs.get("acl")
-        {
-            let resolved = resolve_tf_expr(raw_acl, env);
-            let (effective, val_origin) = match resolved {
-                Some((v, orig)) => (v, Some(Box::new(orig))),
-                None => (raw_acl.clone(), None),
-            };
-            if effective.contains("public-read") || effective.contains("public-read-write") {
-                unit.ast_findings.push(AstFindingCandidate {
-                    rule_id: "FH002".into(),
-                    message: format!(
-                        "Terraform S3 resource `{rtype}.{rname}` uses public ACL `{effective}` (CWE-732)."
-                    ),
-                    callable_qname: format!("{rtype}.{rname}"),
-                    span,
-                    normalized_match: format!("tf:s3:public:{rtype}:{rname}"),
-                    origin: Some(OriginSpan {
-                        template_span: FileSpan {
-                            path: path.clone(),
-                            span,
-                        },
-                        value_origin: val_origin,
-                        helper_chain: Vec::new(),
-                    }),
-                });
-            }
-        }
-
-        // FH003: wildcard IAM policy
-        if matches!(
-            rtype.as_str(),
-            "aws_iam_policy" | "aws_iam_role_policy" | "aws_iam_user_policy"
-        ) && body.contains("\"*\"")
-            && (body.contains("Action") || body.contains("actions"))
-        {
-            unit.ast_findings.push(AstFindingCandidate {
-                rule_id: "FH003".into(),
-                message: format!(
-                    "Terraform IAM policy `{rtype}.{rname}` grants wildcard '*' permissions (CWE-269)."
-                ),
-                callable_qname: format!("{rtype}.{rname}"),
-                span,
-                normalized_match: format!("tf:iam:wildcard:{rtype}:{rname}"),
-                origin: Some(OriginSpan {
-                    template_span: FileSpan {
-                        path: path.clone(),
-                        span,
-                    },
-                    value_origin: None,
-                    helper_chain: Vec::new(),
-                }),
-            });
-        }
     }
 }
 

@@ -1,0 +1,65 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: java-core-and-enterprise
+languages: [java]
+
+param_sources:
+  - category: http-input
+    endpoint_annotations:
+      - RestController
+      - Controller
+      - GetMapping
+      - PostMapping
+      - PutMapping
+      - DeleteMapping
+      - RequestMapping
+    param_annotations:
+      - RequestParam
+      - PathVariable
+      - RequestBody
+      - RequestHeader
+    unannotated_types_on_endpoint:
+      - String
+
+sources:
+  - category: http-input
+    method_names:
+      - getParameter
+      - getHeader
+      - getQueryString
+      - getInputStream
+      - getRequestURI
+  - category: env-or-cli
+    method_names: [getenv]
+    receiver_suffixes: [System]
+
+sanitizers:
+  - category: int-parse
+    method_names: [parseInt, parseLong, valueOf]
+    receiver_equals: [Integer, Long, UUID]
+  - category: path-clean
+    method_names: [getName]
+  - category: html-escape
+    method_names: [encodeForHTML, escapeHtml4]
+
+sinks:
+  - category: sql-exec
+    arg_slot: 0
+    method_names:
+      - executeQuery
+      - executeUpdate
+      - execute
+      - createNativeQuery
+      - createQuery
+    xml_mybatis_dollar_interpolation: true
+  - category: cmd-exec
+    arg_slot: 0
+    method_names: [exec]
+    constructor_type_suffixes: [ProcessBuilder]
+  - category: path-traversal
+    arg_slot: 0
+    method_names: [readString, readAllBytes, newInputStream]
+    constructor_type_suffixes: [File, FileInputStream]
+  - category: deserialization
+    sink_on_receiver: true
+    method_names: [readObject]

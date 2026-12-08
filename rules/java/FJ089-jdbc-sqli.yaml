@@ -5,7 +5,7 @@ name: jdbc-sqli-concat
 languages: [java]
 cwe: [CWE-89]
 severity: ERROR
-message: Untrusted input flows into SQL query execution without parameterization.
-sources: [1, 2]
-sinks: [1]
-sanitizers: [0, 5]
+message: Untrusted input flows into SQL query execution without parameterization (CWE-89).
+sources: [http-input, env-or-cli]
+sinks: [sql-exec]
+sanitizers: [sql-param, int-parse]

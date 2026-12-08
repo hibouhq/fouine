@@ -34,33 +34,310 @@ mod detmap_as_entries {
 
 pub const MAX_ACCESS_PATH_DEPTH: usize = 4;
 
-/// Canonical cross-language taint model IDs shared between Layer 1/2 frontends and `fouine-rules`.
-pub mod models {
-    use fouine_core::{SanitizerModelId, SinkModelId, SourceModelId};
+fn default_label_bits() -> u64 {
+    1
+}
 
-    pub const SRC_HTTP_INPUT: SourceModelId = SourceModelId(1);
-    pub const SRC_ENV_OR_CLI: SourceModelId = SourceModelId(2);
+/// Stage 1 parameter taint source descriptor compiled from `.fouine-models.yaml` or `mode: taint`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ParamSourceModel {
+    pub model_id: SourceModelId,
+    #[serde(default = "default_label_bits")]
+    pub label_bits: u64,
+    #[serde(default)]
+    pub endpoint_annotations: Vec<String>,
+    #[serde(default)]
+    pub param_annotations: Vec<String>,
+    #[serde(default)]
+    pub unannotated_types_on_endpoint: Vec<String>,
+    #[serde(default)]
+    pub param_raw_contains: Vec<String>,
+}
 
-    pub const SINK_SQL_EXEC: SinkModelId = SinkModelId(1);
-    pub const SINK_CMD_EXEC: SinkModelId = SinkModelId(2);
-    pub const SINK_PATH_TRAVERSAL: SinkModelId = SinkModelId(3);
-    pub const SINK_XSS_HTML: SinkModelId = SinkModelId(4);
-    pub const SINK_SSRF_HTTP: SinkModelId = SinkModelId(5);
-    pub const SINK_DESERIALIZATION: SinkModelId = SinkModelId(6);
+/// Stage 1 call / member expression taint source descriptor.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExprSourceModel {
+    pub model_id: SourceModelId,
+    #[serde(default = "default_label_bits")]
+    pub label_bits: u64,
+    #[serde(default)]
+    pub call_equals: Vec<String>,
+    #[serde(default)]
+    pub call_prefixes: Vec<String>,
+    #[serde(default)]
+    pub call_suffixes: Vec<String>,
+    #[serde(default)]
+    pub method_names: Vec<String>,
+    #[serde(default)]
+    pub receiver_suffixes: Vec<String>,
+    #[serde(default)]
+    pub receiver_prefixes: Vec<String>,
+    #[serde(default)]
+    pub member_prefixes: Vec<String>,
+}
 
-    pub const SAN_SQL_PARAM: SanitizerModelId = SanitizerModelId(0);
-    pub const SAN_CMD_ALLOWLIST: SanitizerModelId = SanitizerModelId(1);
-    pub const SAN_PATH_CLEAN: SanitizerModelId = SanitizerModelId(2);
-    pub const SAN_HTML_ESCAPE: SanitizerModelId = SanitizerModelId(3);
-    pub const SAN_URL_ALLOWLIST: SanitizerModelId = SanitizerModelId(4);
-    pub const SAN_INT_PARSE: SanitizerModelId = SanitizerModelId(5);
+/// Stage 1 sanitizer descriptor.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SanitizerModel {
+    pub model_id: SanitizerModelId,
+    pub sanitizer_bits: u64,
+    #[serde(default)]
+    pub call_equals: Vec<String>,
+    #[serde(default)]
+    pub call_suffixes: Vec<String>,
+    #[serde(default)]
+    pub call_contains_all: Vec<Vec<String>>,
+    #[serde(default)]
+    pub method_names: Vec<String>,
+    #[serde(default)]
+    pub receiver_equals: Vec<String>,
+}
 
-    pub const SAN_BIT_SQL_PARAM: u64 = 1 << 0;
-    pub const SAN_BIT_CMD_ALLOWLIST: u64 = 1 << 1;
-    pub const SAN_BIT_PATH_CLEAN: u64 = 1 << 2;
-    pub const SAN_BIT_HTML_ESCAPE: u64 = 1 << 3;
-    pub const SAN_BIT_URL_ALLOWLIST: u64 = 1 << 4;
-    pub const SAN_BIT_INT_PARSE: u64 = 1 << 5;
+/// Stage 1 library/SDK taint propagator descriptor (`arg/receiver -> return`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PropagatorModel {
+    pub model_id: PropModelId,
+    #[serde(default)]
+    pub call_equals: Vec<String>,
+    #[serde(default)]
+    pub call_suffixes: Vec<String>,
+    #[serde(default)]
+    pub method_names: Vec<String>,
+    #[serde(default)]
+    pub from_arg: Option<u8>,
+}
+
+/// Stage 1 taint sink descriptor.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SinkModel {
+    pub model_id: SinkModelId,
+    #[serde(default)]
+    pub arg_slot: u8,
+    #[serde(default)]
+    pub scan_all_args: bool,
+    #[serde(default)]
+    pub sink_on_receiver: bool,
+    #[serde(default)]
+    pub call_equals: Vec<String>,
+    #[serde(default)]
+    pub call_suffixes: Vec<String>,
+    #[serde(default)]
+    pub method_names: Vec<String>,
+    #[serde(default)]
+    pub constructor_type_suffixes: Vec<String>,
+    #[serde(default)]
+    pub assign_lhs_suffixes: Vec<String>,
+    #[serde(default)]
+    pub xml_mybatis_dollar_interpolation: bool,
+}
+
+/// Per-language compiled taint models (`ADR-014 §1–§2`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LanguageTaintModels {
+    #[serde(default)]
+    pub param_sources: Vec<ParamSourceModel>,
+    #[serde(default)]
+    pub expr_sources: Vec<ExprSourceModel>,
+    #[serde(default)]
+    pub sanitizers: Vec<SanitizerModel>,
+    #[serde(default)]
+    pub propagators: Vec<PropagatorModel>,
+    #[serde(default)]
+    pub sinks: Vec<SinkModel>,
+}
+
+impl LanguageTaintModels {
+    pub fn merge_from(&mut self, other: &Self) {
+        self.param_sources
+            .extend(other.param_sources.iter().cloned());
+        self.expr_sources.extend(other.expr_sources.iter().cloned());
+        self.sanitizers.extend(other.sanitizers.iter().cloned());
+        self.propagators.extend(other.propagators.iter().cloned());
+        self.sinks.extend(other.sinks.iter().cloned());
+    }
+
+    pub fn match_param_sources(
+        &self,
+        scope_annotations: &[String],
+        param_annotations: &[String],
+        param_type: &str,
+        raw_param: &str,
+    ) -> Vec<(SourceModelId, u64)> {
+        let mut out = Vec::new();
+        for m in &self.param_sources {
+            let endpoint_ok = m.endpoint_annotations.is_empty()
+                || scope_annotations
+                    .iter()
+                    .any(|a| m.endpoint_annotations.iter().any(|ea| ea == a));
+            if !endpoint_ok {
+                continue;
+            }
+            let by_ann = !m.param_annotations.is_empty()
+                && param_annotations
+                    .iter()
+                    .any(|a| m.param_annotations.iter().any(|pa| pa == a));
+            let by_type = !m.unannotated_types_on_endpoint.is_empty()
+                && !m.endpoint_annotations.is_empty()
+                && m.unannotated_types_on_endpoint
+                    .iter()
+                    .any(|t| t == param_type);
+            let by_raw = !m.param_raw_contains.is_empty()
+                && m.param_raw_contains
+                    .iter()
+                    .any(|pat| raw_param.contains(pat));
+            if by_ann || by_type || by_raw {
+                out.push((m.model_id, m.label_bits));
+            }
+        }
+        out
+    }
+
+    pub fn match_call_sources(
+        &self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+    ) -> Vec<(SourceModelId, u64)> {
+        let mut out = Vec::new();
+        for m in &self.expr_sources {
+            let eq_match = m.call_equals.iter().any(|c| c == func_text);
+            let pre_match = m.call_prefixes.iter().any(|p| func_text.starts_with(p));
+            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+            let meth_match = !m.method_names.is_empty()
+                && m.method_names.iter().any(|mn| mn == method_name)
+                && (m.receiver_suffixes.is_empty()
+                    || m.receiver_suffixes
+                        .iter()
+                        .any(|rs| receiver_text.ends_with(rs) || func_text.starts_with(rs)))
+                && (m.receiver_prefixes.is_empty()
+                    || m.receiver_prefixes
+                        .iter()
+                        .any(|rp| receiver_text.starts_with(rp) || func_text.starts_with(rp)));
+            if eq_match || pre_match || suf_match || meth_match {
+                out.push((m.model_id, m.label_bits));
+            }
+        }
+        out
+    }
+
+    pub fn match_member_sources(&self, member_text: &str) -> Vec<(SourceModelId, u64)> {
+        let mut out = Vec::new();
+        for m in &self.expr_sources {
+            if m.member_prefixes.iter().any(|p| member_text.starts_with(p)) {
+                out.push((m.model_id, m.label_bits));
+            }
+        }
+        out
+    }
+
+    pub fn match_call_sanitizers(
+        &self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+    ) -> Vec<(SanitizerModelId, u64)> {
+        let mut out = Vec::new();
+        for m in &self.sanitizers {
+            let eq_match = m.call_equals.iter().any(|c| c == func_text);
+            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+            let all_match = m
+                .call_contains_all
+                .iter()
+                .any(|group| !group.is_empty() && group.iter().all(|tok| func_text.contains(tok)));
+            let meth_match = !m.method_names.is_empty()
+                && m.method_names.iter().any(|mn| mn == method_name)
+                && (m.receiver_equals.is_empty()
+                    || m.receiver_equals.iter().any(|r| r == receiver_text));
+            if eq_match || suf_match || all_match || meth_match {
+                out.push((m.model_id, m.sanitizer_bits));
+            }
+        }
+        out
+    }
+
+    pub fn match_call_propagators(
+        &self,
+        func_text: &str,
+        method_name: &str,
+    ) -> Vec<(PropModelId, Option<u8>)> {
+        let mut out = Vec::new();
+        for m in &self.propagators {
+            let eq_match = m.call_equals.iter().any(|c| c == func_text);
+            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+            let meth_match =
+                !m.method_names.is_empty() && m.method_names.iter().any(|mn| mn == method_name);
+            if eq_match || suf_match || meth_match {
+                out.push((m.model_id, m.from_arg));
+            }
+        }
+        out
+    }
+
+    pub fn match_call_sinks<'a>(
+        &'a self,
+        func_text: &str,
+        method_name: &str,
+    ) -> Vec<&'a SinkModel> {
+        let mut out = Vec::new();
+        for m in &self.sinks {
+            let eq_match = m.call_equals.iter().any(|c| c == func_text);
+            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+            let meth_match =
+                !m.method_names.is_empty() && m.method_names.iter().any(|mn| mn == method_name);
+            if eq_match || suf_match || meth_match {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    pub fn match_constructor_sinks<'a>(&'a self, type_name: &str) -> Vec<&'a SinkModel> {
+        self.sinks
+            .iter()
+            .filter(|m| {
+                m.constructor_type_suffixes
+                    .iter()
+                    .any(|s| type_name.ends_with(s))
+            })
+            .collect()
+    }
+
+    pub fn match_assign_lhs_sinks<'a>(&'a self, lhs_text: &str) -> Vec<&'a SinkModel> {
+        self.sinks
+            .iter()
+            .filter(|m| m.assign_lhs_suffixes.iter().any(|s| lhs_text.ends_with(s)))
+            .collect()
+    }
+
+    pub fn mybatis_interpolation_sinks(&self) -> Vec<SinkModelId> {
+        self.sinks
+            .iter()
+            .filter(|m| m.xml_mybatis_dollar_interpolation)
+            .map(|m| m.model_id)
+            .collect()
+    }
+}
+
+/// Language-indexed collection of compiled taint models carried inside a `CompiledRulePack`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TaintModelSet {
+    #[serde(with = "detmap_as_entries")]
+    pub by_language: DetMap<LanguageId, LanguageTaintModels>,
+}
+
+impl TaintModelSet {
+    pub fn for_language(&self, lang: LanguageId) -> Option<&LanguageTaintModels> {
+        self.by_language.get(&lang)
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        for (lang, models) in &other.by_language {
+            self.by_language
+                .entry(*lang)
+                .or_default()
+                .merge_from(models);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -602,6 +879,8 @@ pub struct ResourceNode {
     pub namespace: Option<String>,
     pub deployment_unit: Option<String>,
     pub attributes: DetMap<String, String>,
+    #[serde(default, with = "detmap_as_entries")]
+    pub attribute_origins: DetMap<String, OriginSpan>,
     pub labels: DetMap<String, String>,
     pub edges: Vec<ResourceEdge>,
     pub origin: Option<OriginSpan>,
@@ -680,6 +959,7 @@ impl UnitFacts {
     pub fn unit_cache_key(
         engine_ir_ver: &str,
         grammar_ver: &str,
+        taint_model_digest: ContentDigest,
         normalized_bytes: &[u8],
     ) -> ContentDigest {
         ContentDigest::hash(
@@ -687,6 +967,7 @@ impl UnitFacts {
             &[
                 engine_ir_ver.as_bytes(),
                 grammar_ver.as_bytes(),
+                taint_model_digest.as_bytes(),
                 normalized_bytes,
             ],
         )
@@ -738,6 +1019,7 @@ pub struct ExtractionInput<'a> {
     pub normalized_source: &'a str,
     pub limits: FuelLimits,
     pub known_rule_ids: Option<&'a DetSet<String>>,
+    pub taint_models: Option<&'a LanguageTaintModels>,
 }
 
 pub trait LanguageFrontend: Send + Sync + 'static {

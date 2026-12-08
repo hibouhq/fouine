@@ -232,7 +232,8 @@ fn parse_native_directive(
             continue;
         }
 
-        if RuleId::is_fouine_prefixed(tok) {
+        let is_known_custom = known_fouine_rules.is_some_and(|k| k.contains(tok));
+        if RuleId::is_fouine_prefixed(tok) || tok.contains('/') || is_known_custom {
             foreign_only = false;
             if let Some(known) = known_fouine_rules
                 && !known.contains(tok)

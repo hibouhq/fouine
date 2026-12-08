@@ -1,0 +1,23 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: FP089
+    name: python-sql-injection
+    languages: [python]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into cursor.execute SQL query (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: FP078
+    name: python-os-command-injection
+    languages: [python]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into os.system / subprocess shell execution (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]

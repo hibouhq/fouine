@@ -614,12 +614,22 @@ fn collect_yaml_rec(
             collect_yaml_rec(&path, out)?;
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
             && matches!(ext, "yaml" | "yml")
-            && let Ok(text) = fs::read_to_string(&path)
-            && (text.contains("apiVersion: fouine.hibou.dev/v1")
-                || text.contains("\nrules:")
-                || text.starts_with("rules:"))
         {
-            out.push((path.display().to_string(), text));
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.ends_with(".k8s.yaml")
+                || fname == "Chart.yaml"
+                || fname.starts_with("values")
+                || fname.starts_with("kustomization.")
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path)
+                && (text.contains("apiVersion: fouine.hibou.dev/v1")
+                    || (!text.contains("apiVersion:")
+                        && (text.contains("\nrules:") || text.starts_with("rules:"))))
+            {
+                out.push((path.display().to_string(), text));
+            }
         }
     }
     Ok(())

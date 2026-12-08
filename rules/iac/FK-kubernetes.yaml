@@ -1,0 +1,67 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: FK002
+    name: container-run-as-root
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "Workload container `{name}` in `{id}` runs as root or sets runAsNonRoot=false (CWE-250)."
+    match:
+      kinds: [K8sContainer]
+      origin_attr: runs_as_root
+      where:
+        - attr: runs_as_root
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FK003
+    name: mutable-latest-image-tag
+    languages: [kubernetes, helm]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "Container `{name}` uses mutable ':latest' image tag without immutable digest (CWE-829)."
+    match:
+      kinds: [K8sContainer]
+      origin_attr: mutable_latest_tag
+      where:
+        - attr: mutable_latest_tag
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: FK012
+    name: pod-bound-to-secret-reader-role
+    languages: [kubernetes, helm]
+    cwe: [CWE-250, CWE-269]
+    severity: ERROR
+    message: "Workload `{kind}/{name}` ServiceAccount is bound to a Role/ClusterRole granting secrets access with automountServiceAccountToken enabled (CWE-250, CWE-269)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: automountServiceAccountToken
+          op: ne
+          value: "false"
+      join:
+        via_edge: uses_service_account
+        binding_kinds: [RoleBinding, ClusterRoleBinding]
+        subject_edge: binds_subject
+        target_edge: role_ref
+        target_kinds: [Role, ClusterRole]
+        target_where:
+          - attr: grants_secrets_read
+            op: eq
+            value: "true"
+  - kind: GraphRule
+    id: FK014
+    name: workload-missing-network-policy
+    languages: [kubernetes, helm]
+    cwe: [CWE-284]
+    severity: NOTE
+    message: "Deployment unit workload `{kind}/{name}` has no matching NetworkPolicy podSelector (CWE-284)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: missing_network_policy
+          op: eq
+          value: "true"

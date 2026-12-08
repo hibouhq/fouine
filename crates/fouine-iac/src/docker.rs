@@ -4,8 +4,7 @@ use fouine_core::{
     ContentDigest, DetMap, DetSet, FileId, RepoPath, SuppressionPolicy, extract_suppressions,
 };
 use fouine_ir::{
-    AstFindingCandidate, FileSpan, ImportScope, LanguageId, OriginSpan, ResourceNode, SourceSpan,
-    SpanTable, UnitFacts,
+    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceNode, SourceSpan, SpanTable, UnitFacts,
 };
 
 #[derive(Clone, Debug)]
@@ -16,11 +15,8 @@ struct DockerStage {
     user: Option<String>,
 }
 
-/// Multi-stage Dockerfile / Containerfile DAG analyzer (`ADR-008 §4`):
-/// - `FD001`: Final runtime stage runs as root (no non-root `USER`)
-/// - `FD002`: Mutable `:latest` base image without `@sha256:` digest
-/// - `FD003`: Sensitive secret/token in `ARG` or `ENV`
-/// - `FD004`: Unverified `curl | sh` / `wget | bash` download-and-execute
+/// Multi-stage Dockerfile / Containerfile DAG extractor (`ADR-008 §4`, `ADR-014`):
+/// Extracts `DockerStage` and `DockerInstruction` `ResourceNode`s with zero hardcoded rule IDs.
 pub fn analyze_dockerfile(
     path: &RepoPath,
     src: &str,
@@ -51,6 +47,7 @@ pub fn analyze_dockerfile(
     let mut stages: Vec<DockerStage> = Vec::new();
     let mut stage_users: DetMap<String, Option<String>> = DetMap::new();
     let mut offset = 0usize;
+    let mut instr_ordinal = 0usize;
 
     for raw_line in src.split_inclusive('\n') {
         let line_len = raw_line.len();
@@ -71,7 +68,6 @@ pub fn analyze_dockerfile(
 
         match instr.as_str() {
             "FROM" => {
-                // Skip optional `--platform=...` flag
                 let mut idx = 0;
                 while idx < rest.len() && rest[idx].starts_with("--") {
                     idx += 1;
@@ -86,32 +82,9 @@ pub fn analyze_dockerfile(
                     format!("stage_{}", stages.len())
                 };
 
-                // Inherit `USER` when `FROM <earlier-stage>` references a previous stage.
                 let inherited_user = stage_users.get(&base_image).cloned().flatten();
-
-                // FD002: mutable `:latest` image tag without `@sha256:`
-                if base_image.ends_with(":latest") && !base_image.contains("@sha256:") {
-                    unit.ast_findings.push(AstFindingCandidate {
-                        rule_id: "FD002".into(),
-                        message: format!(
-                            "Dockerfile FROM uses mutable `:latest` tag `{base_image}` without immutable digest (CWE-829)."
-                        ),
-                        callable_qname: format!("stage:{stage_name}"),
-                        span,
-                        normalized_match: format!("docker:latest:{base_image}"),
-                        origin: Some(OriginSpan {
-                            template_span: FileSpan {
-                                path: path.clone(),
-                                span,
-                            },
-                            value_origin: None,
-                            helper_chain: Vec::new(),
-                        }),
-                    });
-                }
-
                 stages.push(DockerStage {
-                    name: stage_name.clone(),
+                    name: stage_name,
                     base_image,
                     from_span: span,
                     user: inherited_user,
@@ -138,76 +111,113 @@ pub fn analyze_dockerfile(
                     "AWS_SECRET",
                 ]
                 .iter()
-                .any(|kw| upper.contains(kw));
-                if is_secret_name && !line.contains("--mount=type=secret") {
-                    unit.ast_findings.push(AstFindingCandidate {
-                        rule_id: "FD003".into(),
-                        message: format!(
-                            "Dockerfile {instr} exposes secret-like variable in image metadata history (CWE-798)."
-                        ),
-                        callable_qname: stages
-                            .last()
-                            .map(|s| format!("stage:{}", s.name))
-                            .unwrap_or_else(|| "stage:0".into()),
-                        span,
-                        normalized_match: format!("docker:secret:{instr}:{joined}"),
-                        origin: Some(OriginSpan {
-                            template_span: FileSpan {
-                                path: path.clone(),
-                                span,
-                            },
-                            value_origin: None,
-                            helper_chain: Vec::new(),
-                        }),
-                    });
-                }
+                .any(|kw| upper.contains(kw))
+                    && !line.contains("--mount=type=secret");
+
+                let stage_label = stages
+                    .last()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "0".into());
+                let mut attrs = DetMap::new();
+                attrs.insert("instruction".into(), instr.clone());
+                attrs.insert(
+                    "exposes_secret_in_metadata".into(),
+                    is_secret_name.to_string(),
+                );
+                attrs.insert("stage".into(), stage_label.clone());
+                instr_ordinal += 1;
+                unit.resources.push(ResourceNode {
+                    id: format!("stage:{stage_label}:{instr}:{instr_ordinal}"),
+                    kind: "DockerInstruction".into(),
+                    name: format!("{instr}:{joined}"),
+                    namespace: None,
+                    deployment_unit: Some(path.as_str().to_string()),
+                    attributes: attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: Some(OriginSpan {
+                        template_span: FileSpan {
+                            path: path.clone(),
+                            span,
+                        },
+                        value_origin: None,
+                        helper_chain: Vec::new(),
+                    }),
+                });
             }
             "RUN" => {
                 let lower = line.to_ascii_lowercase();
-                if (lower.contains("curl ") || lower.contains("wget "))
+                let pipes_to_shell = (lower.contains("curl ") || lower.contains("wget "))
                     && (lower.contains("| sh")
                         || lower.contains("| bash")
                         || lower.contains("|sh")
-                        || lower.contains("|bash"))
-                {
-                    unit.ast_findings.push(AstFindingCandidate {
-                        rule_id: "FD004".into(),
-                        message: "Dockerfile RUN pipes remote download directly into shell without integrity verification (CWE-829).".into(),
-                        callable_qname: stages
-                            .last()
-                            .map(|s| format!("stage:{}", s.name))
-                            .unwrap_or_else(|| "stage:0".into()),
-                        span,
-                        normalized_match: "docker:curl-pipe-sh".into(),
-                        origin: Some(OriginSpan {
-                            template_span: FileSpan {
-                                path: path.clone(),
-                                span,
-                            },
-                            value_origin: None,
-                            helper_chain: Vec::new(),
-                        }),
-                    });
-                }
+                        || lower.contains("|bash"));
+                let stage_label = stages
+                    .last()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "0".into());
+                let mut attrs = DetMap::new();
+                attrs.insert("instruction".into(), "RUN".into());
+                attrs.insert("pipes_download_to_shell".into(), pipes_to_shell.to_string());
+                attrs.insert("stage".into(), stage_label.clone());
+                instr_ordinal += 1;
+                unit.resources.push(ResourceNode {
+                    id: format!("stage:{stage_label}:RUN:{instr_ordinal}"),
+                    kind: "DockerInstruction".into(),
+                    name: format!("RUN:{instr_ordinal}"),
+                    namespace: None,
+                    deployment_unit: Some(path.as_str().to_string()),
+                    attributes: attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: Some(OriginSpan {
+                        template_span: FileSpan {
+                            path: path.clone(),
+                            span,
+                        },
+                        value_origin: None,
+                        helper_chain: Vec::new(),
+                    }),
+                });
             }
             _ => {}
         }
     }
 
-    // Record stages as ResourceNodes and check FD001 on the final runtime stage!
-    for stage in &stages {
+    let stage_count = stages.len();
+    for (idx, stage) in stages.iter().enumerate() {
+        let is_final = idx + 1 == stage_count;
+        let is_scratch_or_distroless_nonroot =
+            stage.base_image == "scratch" || stage.base_image.contains(":nonroot");
+        let runs_as_root = match stage.user.as_deref() {
+            None => !is_scratch_or_distroless_nonroot,
+            Some(u) => u == "root" || u == "0" || u.starts_with("0:"),
+        };
+        let mutable_latest =
+            stage.base_image.ends_with(":latest") && !stage.base_image.contains("@sha256:");
+
         let mut attrs = DetMap::new();
         attrs.insert("base_image".into(), stage.base_image.clone());
+        attrs.insert("is_final_stage".into(), is_final.to_string());
+        attrs.insert("runs_as_root".into(), runs_as_root.to_string());
+        attrs.insert(
+            "final_runs_as_root".into(),
+            (is_final && runs_as_root).to_string(),
+        );
+        attrs.insert("mutable_latest_tag".into(), mutable_latest.to_string());
         if let Some(ref u) = stage.user {
             attrs.insert("user".into(), u.clone());
         }
         unit.resources.push(ResourceNode {
-            id: format!("docker_stage/{}", stage.name),
+            id: format!("stage:{}", stage.name),
             kind: "DockerStage".into(),
             name: stage.name.clone(),
             namespace: None,
             deployment_unit: Some(path.as_str().to_string()),
             attributes: attrs,
+            attribute_origins: DetMap::new(),
             labels: DetMap::new(),
             edges: Vec::new(),
             origin: Some(OriginSpan {
@@ -219,35 +229,6 @@ pub fn analyze_dockerfile(
                 helper_chain: Vec::new(),
             }),
         });
-    }
-
-    if let Some(final_stage) = stages.last() {
-        let is_scratch_or_distroless_nonroot =
-            final_stage.base_image == "scratch" || final_stage.base_image.contains(":nonroot");
-        let runs_as_root = match final_stage.user.as_deref() {
-            None => !is_scratch_or_distroless_nonroot,
-            Some(u) => u == "root" || u == "0" || u.starts_with("0:"),
-        };
-        if runs_as_root {
-            unit.ast_findings.push(AstFindingCandidate {
-                rule_id: "FD001".into(),
-                message: format!(
-                    "Final runtime stage `{}` (FROM `{}`) runs as root without dropping privileges via USER (CWE-250).",
-                    final_stage.name, final_stage.base_image
-                ),
-                callable_qname: format!("stage:{}", final_stage.name),
-                span: final_stage.from_span,
-                normalized_match: format!("docker:final-root:{}", final_stage.name),
-                origin: Some(OriginSpan {
-                    template_span: FileSpan {
-                        path: path.clone(),
-                        span: final_stage.from_span,
-                    },
-                    value_origin: None,
-                    helper_chain: Vec::new(),
-                }),
-            });
-        }
     }
 
     unit
