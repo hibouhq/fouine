@@ -2,7 +2,7 @@
 
 Each ADR is one architectural decision, its verified context, and the trade-offs we
 accept. Read [ADR-001](001-compositional-sast-and-iac-engine.md) alongside
-[LANDSCAPE.md](../LANDSCAPE.md) and [LIMITS.md](../LIMITS.md) first — `002` through `013`
+[LANDSCAPE.md](../LANDSCAPE.md) and [LIMITS.md](../LIMITS.md) first — `002` through `014`
 form a complete, implementation-ready specification for `hibouhq/fouine`.
 
 ## Foundations & Intermediate Representation
@@ -20,9 +20,10 @@ form a complete, implementation-ready specification for `hibouhq/fouine`.
 |---|---|---|
 | [005](005-work-stealing-scheduler-and-resource-budgets.md) | Work-stealing LPT scheduler, streaming arena/mmap memory model, cgroup v2 auto-tuning, and deterministic resource backpressure | Proposed (2026-12-07) |
 | [006](006-merkle-packfile-cache-and-distributed-workers.md) | Two-tier content-addressed `.fpack` cache, dual remote backends (`hibou://` & Artifactory/OCI; no presigned URLs), and distributed `fouine worker` sharding | Proposed (2026-12-07) |
-| [007](007-aot-rule-compiler-and-opengrep-compatibility.md) | AOT rule compiler — OpenGrep/Semgrep YAML compatibility, monotonic prefiltering, `fouine/v1` rules, and `FlowRule` SDK | Proposed (2026-12-07) |
+| [007](007-aot-rule-compiler-and-opengrep-compatibility.md) | AOT rule compiler — OpenGrep/Semgrep YAML compatibility, monotonic prefiltering, and `fouine/v1` declarative rules | Proposed (2026-12-07; amended by ADR-014) |
 | [008](008-iac-graph-and-helm-provenance.md) | Infrastructure-as-Code graph semantics and span-preserving Helm template engine (`templates/*.yaml` ↔ `values*.yaml`) | Proposed (2026-12-07) |
 | [009](009-incremental-salsa-lsp-and-ide-integration.md) | Incremental `salsa` Language Server (`fouine lsp`), two-speed diagnostic loop, and `hibou lsp` / `hibou-ide` integration | Proposed (2026-12-07) |
+| [014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md) | Zero hardcoded Rust rules, external-author parity, `.fouine.yaml` config, and decoupled SemVer/OCI rulepacks (`fouine rules upgrade` / `pull` / `diff`) | Proposed (2026-12-08) |
 
 ## Ecosystem Contract, Verification, Benchmarking & Roadmap
 

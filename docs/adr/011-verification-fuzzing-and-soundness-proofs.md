@@ -44,8 +44,10 @@ until all seven gates run green on it.
      `disallowed-methods` (`HashMap`, `HashSet`, `RandomState`, `DefaultHasher`,
      `SystemTime::now`, `Instant::now` in L1/L2/`fouine-sarif`).
   2. `fouine-arch-test` parses `cargo metadata` + Rust source ASTs to enforce the
-     [ADR-002](002-workspace-architecture-and-determinism.md) inward crate DAG and
-     verifies that injecting a synthetic forbidden edge causes `fouine-arch-test` to
+     [ADR-002](002-workspace-architecture-and-determinism.md) inward crate DAG, verifies
+     that non-test Rust code under `crates/*` defines **zero hardcoded security rules**
+     (`F[JGRTPKHD][0-9]{3}`, [ADR-014 §2.4](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)),
+     and verifies that injecting a synthetic forbidden edge causes `fouine-arch-test` to
      **fail** (a guard test that cannot fail is decoration).
 
 ---

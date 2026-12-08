@@ -64,11 +64,46 @@ For standalone editors (Neovim, Zed, Helix, Emacs):
 fouine lsp --stdio
 ```
 
-### Compile custom or OpenGrep-compatible rules
+### Repository configuration (`.fouine.yaml`), rulepack upgrades & custom rules
+
+Without configuration, `fouine` runs the baseline rulepack compiled into the binary from [`rules/`](rules/) plus any additive in-repo `.fouine/rules/` and `.fouine/models/`. To pin decoupled rulepack releases, layer custom org packs, or configure repo-level exclusions with mandatory reasons, commit a `.fouine.yaml`:
+
+```yaml
+apiVersion: fouine.hibou.dev/v1
+kind: Config
+
+rules:
+  default: "1.3.0@sha256:4f8b..."    # true (embedded) | false (disable built-ins) | "<semver>@sha256:..."
+  packs:
+    - artifactory.corp.internal/sec-oci/acme-rules:0.4.1@sha256:9c12...
+
+scan:
+  excludePaths: ["vendor/**", "**/testdata/**"]
+
+ignore:
+  - id: FJ327
+    reason: "SHA-1 used only for non-cryptographic legacy cache keys"
+    paths: ["src/legacy-cache/**"]
+    expires: "2027-06-01"
+```
 
 ```sh
-# Compile OpenGrep YAML and native fouine/v1 rules into a verified .rpack bundle
-fouine rules compile ./my-rules -o custom.rpack
+# Upgrade pinned rulepacks in .fouine.yaml (defaults to --major compatible with running engine)
+fouine rules upgrade --dry-run --impact .
+fouine rules upgrade              # or: --minor (new rules only) / --patch (FP fixes only)
+
+# Fetch & verify exact rulepacks pinned in .fouine.yaml into local cache (for CI / offline)
+fouine rules pull
+
+# Diff rule YAML changes AND exact finding delta on your codebase (reusing warm CAS)
+fouine rules diff 1.2.3 1.3.0 -p --impact .
+
+# One-off ephemeral scan against another version without editing .fouine.yaml
+fouine scan --rules-version 1.2.3 .
+
+# Compile & push a custom versioned org rulepack to an OCI registry
+fouine rules compile ./my-rules -o acme.rpack
+fouine rules push artifactory.corp.internal/sec-oci/acme-rules:0.4.1 acme.rpack
 
 # Run annotated rule tests (// ruleid: ... and // ok: ...)
 fouine rules verify ./my-rules
@@ -125,7 +160,7 @@ Offline and air-gapped environments can also point `fouine` at a local `file://`
 
 | Document | Description |
 |---|---|
-| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **13 Architecture Decision Records** (`ADR-001`–`ADR-013`), including verification gates ([ADR-011](docs/adr/011-verification-fuzzing-and-soundness-proofs.md)) and the `M0`–`M5` roadmap ([ADR-013](docs/adr/013-licensing-supply-chain-and-roadmap.md)) |
+| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **14 Architecture Decision Records** (`ADR-001`–`ADR-014`), including external-rule parity & decoupled `.rpack` updates ([ADR-014](docs/adr/014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)), verification gates ([ADR-011](docs/adr/011-verification-fuzzing-and-soundness-proofs.md)), and the `M0`–`M5` roadmap ([ADR-013](docs/adr/013-licensing-supply-chain-and-roadmap.md)) |
 | [`docs/LANDSCAPE.md`](docs/LANDSCAPE.md) | Technical comparison of existing SAST & IaC engines, reused Rust crates, and naming record |
 | [`docs/LIMITS.md`](docs/LIMITS.md) | Static-analysis boundaries, measurable verification budgets (`V1`–`V13`), and explicit non-goals |
 | [`rules/`](rules/README.md) | First-party `fouine-rules` layout, CWE requirements, and rule authoring guide |

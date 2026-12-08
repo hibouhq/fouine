@@ -1,8 +1,8 @@
-# ADR-007: AOT rule compiler — OpenGrep/Semgrep YAML compatibility, `fouine/v1` rules, and `FlowRule` Rust SDK
+# ADR-007: AOT rule compiler — OpenGrep/Semgrep YAML compatibility and `fouine/v1` declarative rules
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
+Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
 and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
 
 ## Context
@@ -26,12 +26,19 @@ times per file and run 50 separate dataflow passes!
 `fouine/v1` YAML files into a single deterministic, versioned binary bundle (`.rpack`),
 identified by `BLAKE3` digest:
 
-- First-party rules (`fouine-rules`) are compiled at `fouine` build time and embedded
-  (with `--no-default-rules` / `--rpack <file>` overrides for air-gapped or custom org
-  packs).
-- Raw `.yaml` directories passed via `--rules <dir>` compile in memory in `< 50 ms`
-  through the exact same compiler pipeline (caching the compiled `.rpack` in local CAS by
-  directory digest).
+- First-party rules and framework taint models live **100% as external YAML files**
+  under [`rules/`](../../rules/README.md) (`0` security rules hardcoded in Rust — see
+  [ADR-014 §1](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)). At
+  `cargo build` time, `build.rs` compiles `rules/**/*.yaml` into a baseline
+  `default.rpack` embedded in the binary for zero-setup offline execution, while
+  `.fouine.yaml` (`rules.default` + `rules.packs`), `fouine rules upgrade`, and
+  `fouine rules pull` manage decoupled SemVer/OCI updates ([ADR-014 §3–§4](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)).
+- Raw `.yaml` directories — both auto-discovered in-repo `<target>/.fouine/{models,rules}/`
+  (additive-only, disableable via `--no-repo-rules`; see
+  [ADR-014 §4.6](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)) and
+  explicit `--rules <dir>` overlays — compile in memory in `< 50 ms` through the exact
+  same compiler pipeline (caching the compiled `.rpack` in local CAS by directory digest
+  and precomputing one `PrefilterIndex` per language at pack load time).
 
 ### 2. Three Compiler Optimizations That Make 2,000+ Rules Run at Linter Speed
 
@@ -92,13 +99,15 @@ identified by `BLAKE3` digest:
 | `pattern-where-python` | ❌ **Refused (`E_RULE_PYTHON_EVAL`)** | Removed in OpenGrep `v2.0.0`; RCE hazard |
 | Proprietary Semgrep Pro-only undocumented keys (`r2c-internal-*`, proprietary deep-semgrep directives) | ❌ **Refused (`E_RULE_UNSUPPORTED_OP`)** | Rejected at `fouine rules compile` with exact line/column; emitted as SARIF `toolConfigurationNotification` in dynamic `--rules` mode so Hibou ADR-034 never treats an unloaded rule as a clean scan |
 
-### 4. Native `fouine/v1` YAML & Typed Rust `FlowRule` SDK
+### 4. Native `fouine/v1` YAML & Zero-Rust-Rule Parity ([ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md))
 
 1. **Native `fouine/v1` YAML (`apiVersion: fouine.hibou.dev/v1`):**
    - **Reusable Taint Model Packs (`.fouine-models.yaml`):** Declare framework or
      company-internal `sources`, `propagators`, `sanitizers`, and `sinks` once per
      library (`spring-web`, `jakarta-persistence`, `axum`, or a repo's internal DAO
-     layer) decoupled from CWE rules.
+     layer) decoupled from CWE rules. Both `.fouine-models.yaml` and OpenGrep
+     `mode: taint` rules lower directly into Stage 1 `FlowIR` anchors so custom user
+     rules enjoy full cross-file Stage 2 summaries and remote CAS caching.
    - **Declarative IaC & Cross-Resource Graph Rules:** Express relational joins cleanly:
      ```yaml
      apiVersion: fouine.hibou.dev/v1
@@ -118,10 +127,12 @@ identified by `BLAKE3` digest:
      (`FJ*` Java, `FG*` Go, `FR*` Rust, `FT*` JS/TS, `FP*` Python, `FK*` K8s/Helm, `FH*`
      Terraform/HCL, `FD*` Dockerfile, `FM*` Meta) paired with a descriptive `name` slug,
      keeping `// #nosec FJ089 -- reason` comments compact and readable ([ADR-010](010-sarif-contract-and-hibou-presence-proofs.md)).
-2. **Typed Rust Rule SDK (`FlowRule` / `GraphRule` traits in `fouine-rules`):**
-   - First-party stateful analyzers (e.g., JWT algorithm-confusion / verification state
-     machines, Spring `SecurityFilterChain` builder ordering, AWS IAM policy wildcard
-     evaluation) implement pure deterministic Rust traits compiled directly into `fouine`.
+2. **No Hardcoded Rust Rules (Amended by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)):**
+   - First-party security rules **never** bypass the YAML compiler via bespoke Rust
+     `FlowRule` / `GraphRule` implementations. When a rule class needs richer semantics
+     (e.g., JSON IAM policy wildcard inspection or builder-chain ordering), `fouine/v1`
+     exposes a general declarative operator so external rule authors always have 100%
+     capability and performance parity with first-party `rules/**`.
 
 ### 5. Mandatory CWE Validation Across Both Code and IaC (`E_RULE_INVALID_CWE`)
 

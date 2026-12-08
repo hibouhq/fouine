@@ -76,10 +76,16 @@ Accepted (2026-12-07).
   `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`) with `Cargo.lock` pinned, `SOURCE_DATE_EPOCH`, `--remap-path-prefix`,
   and `cargo-auditable` dependency metadata embedded.
-- Every release publishes `SHA256SUMS`, keyless Sigstore `cosign` signatures (`.sig` /
+- Every binary release publishes `SHA256SUMS`, keyless Sigstore `cosign` signatures (`.sig` /
   `.cert`), GitHub SLSA Build Level 3 provenance attestations, CycloneDX/SPDX SBOMs, and
-  the signed default `fouine-rules.rpack` — plugging directly into Hibou's
+  the signed default `fouine-default.rpack` — plugging directly into Hibou's
   `scancatalog/catalog.json` and `hibou scanners bundle export` for air-gapped sites.
+- In addition, `hibouhq/fouine` publishes **decoupled SemVer signed rulepack releases**
+  (`rules/vX.Y.Z` + OCI `ghcr.io/hibouhq/fouine-rules:<semver>@sha256:<digest>`,
+  [ADR-014 §4](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)) with
+  embedded canonical YAML sources (`fouine rules diff -p`), so `hibou` and
+  `fouine rules pull` can update, pin, and diff `Apache-2.0` rules and taint models in
+  `< 100 ms` between `MPL-2.0` engine releases while keeping `fouine scan` 100% offline.
 
 ### 3. Verification-First Implementation Roadmap (`M0` → `M5`)
 

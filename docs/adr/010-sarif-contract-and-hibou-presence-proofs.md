@@ -38,7 +38,9 @@ and `internal/presence` contract with **zero quirks**.
    - `tool.driver.name`: `"fouine"` (`producer_names: ["fouine"]` in Hibou's
      `scancatalog/catalog.json`).
    - `tool.driver.semanticVersion`: exact SemVer (`"0.1.0"`), plus
-     `tool.driver.properties.engineBlake3` and `rulepackBlake3`.
+     `tool.driver.properties.engineBlake3`, composite `rulepackBlake3`, and ordered
+     `rulepacks[]` (`{ ref, version, sha256, blake3 }` for each loaded pack — see
+     [ADR-014 §4.2](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)).
    - **Domain-prefixed compact `ruleId` + human `rule.name` slug:**
      Every first-party `fouine` rule pairs a short, grep- and comment-friendly `rule.id`
      with a descriptive kebab-case `rule.name` (matching the `gosec` / `ruff` pattern, and
@@ -47,7 +49,14 @@ and `internal/presence` contract with **zero quirks**.
        (Python, Tier-2);
      - `FK001..` (Kubernetes & Helm), `FH001..` (Terraform / HCL2), `FD001..` (Dockerfile);
      - `FM001..` (Meta diagnostics, e.g., `FM001` `invalid-suppression`).
-     *(Imported external OpenGrep/Semgrep rules retain their declared `id`.)*
+     *(Un-slashed IDs belong exclusively to official `fouine-rules`; custom org packs,
+     repo-local `.fouine/rules/`, and imported OpenGrep packs use `<namespace>/<id>`
+     such as `acme/C001` or `local/check-tenant` so official ID growth can never collide
+     with custom rules — see [ADR-014 §4.2](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md).
+     Both `tool.driver.rules[].id` and `results[].ruleId` emit the exact full string
+     `"acme/C001"` so `hibou/internal/sarif/parser.go` `ruleIDMatches` and
+     `hibou/internal/lsp/directives.go` `safeRuleID` resolve CWEs and `#nosec` quick-fixes
+     with zero stripping.)*
    - **First-class CWE emission ([Hibou ADR-037](https://github.com/hibouhq/hibou/blob/main/docs/adr/037-cwe-weakness-model.md)):**
      Every Code SAST and IaC security rule carries compile-time-validated MITRE CWE
      integers ([ADR-007 §5](007-aot-rule-compiler-and-opengrep-compatibility.md)), emitted
@@ -118,6 +127,17 @@ and `internal/presence` contract with **zero quirks**.
      with the justification rendered on the finding timeline, while keeping Hibou's
      4-eyes **Dispute** workflow ([ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md))
      fully operational.
+4. **Repo-Level `ignore:` in `.fouine.yaml` ([ADR-014 §4.2, §4.5](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)):**
+   - In standalone `fouine`, when a repository defines rule-wide or path-scoped `ignore:`
+     entries in `.fouine.yaml` (`id`, mandatory `reason`, optional `paths` globs, optional
+     `expires: YYYY-MM-DD`), matched findings are **still emitted** in SARIF with
+     `suppressions[]` (`"kind": "external"`, `"justification": "<reason>"`) and excluded
+     path globs are recorded in `hibouCoverage.excludedPaths`.
+   - Under `hibou scan` (`fouine scan --managed`), repo-level `.fouine.yaml` `ignore:` is
+     **disabled by default** (unless `--allow-repo-ignore` is passed by Hibou policy) so
+     findings can only be waived via auditable `#nosec <ID> -- <reason>` in-source
+     directives (with 4-eyes Dispute) or Hibou's database-backed `finding_acceptances` /
+     `exceptions` ([Hibou ADR-035 §5](https://github.com/hibouhq/hibou/blob/main/docs/adr/035-bundled-scanners-and-coverage-policy.md)).
 
 ### 3. Move-Resilient Dual Fingerprints
 
@@ -178,8 +198,15 @@ Every SARIF `result` populates both `fingerprints` and `partialFingerprints`:
         explicit uninspected boundary — surfaced honestly in Hibou's scan coverage UI and
         preventing prior findings *inside* `.terraform/modules/vpc/**` from falsely
         resolving if a CI step forgot `terraform init`.
-     3. **`fouine.config.*` (`effect = run_degraded`):** Global configuration/rule error
-        affecting the run (`Outcome = partial`).
+     3. **`fouine.config.*` (`effect = run_degraded`, `level = "warning" | "error"`):**
+        Global configuration/rule error affecting the run (`Outcome = partial`).
+     4. **`fouine.info.*` (`effect = informational`, `level = "note"`):** Non-degrading
+        informational notices (such as `fouine.info.managed_config_ignored` when `--managed`
+        skips a repo `.fouine.yaml`, or `fouine.info.rule_id_collision` when both base and
+        `local/*` rules evaluated). Because `hibou/internal/sarif/evidence.go`
+        (`notificationMatters`) treats `"warning"`/`"error"` as `RunOutcomePartial`
+        (`scancoverage` gap) and ignores `"note"`, emitting `"note"` ensures informational
+        notices never falsely fail required org coverage checks.
 3. **Deterministic Covered Absence == Immediate Resolution (Updating `hibou/internal/presence`):**
    - Today, Hibou's `presence.Plan` holds an absent finding on unchanged `trace_files` in
      `unconfirmed` for `N = 3` consecutive runs (`DefaultAbsenceThreshold = 3`) because

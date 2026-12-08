@@ -130,8 +130,10 @@ Using `hcl-rs` + `tree-sitter-hcl`:
 For organizations migrating existing OPA/Rego policies (from Trivy, Conftest, or Gatekeeper),
 `fouine-iac` embeds Microsoft's pure-Rust `regorus` (`MIT`) behind an opt-in rule runner
 that feeds the normalized K8s/Terraform/Dockerfile JSON AST (plus `OriginSpan` lookup
-table) into compiled Rego bundles. First-party `fouine-rules` use native `fouine/v1`
-YAML/Rust rules so the default fast path pays zero JSON-serialization overhead.
+table) into compiled Rego bundles. First-party `fouine-rules` use declarative `fouine/v1`
+YAML `GraphRule`s ([ADR-014 §2.3](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md))
+compiled over `ResourceNode`s so the default fast path pays zero JSON-serialization
+overhead while keeping 0 rules hardcoded in Rust.
 
 ## Consequences
 
