@@ -1,5 +1,6 @@
 rules:
   - id: FT095
+    name: ts-dynamic-eval
     languages: [ts]
     severity: ERROR
     message: Dynamic code execution via eval() (CWE-95).

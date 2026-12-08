@@ -1,5 +1,6 @@
 rules:
   - id: FP502
+    name: python-unsafe-yaml-load
     languages: [python]
     severity: ERROR
     message: Unsafe yaml.load without SafeLoader enables arbitrary object deserialization (CWE-502).

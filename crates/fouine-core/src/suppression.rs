@@ -45,6 +45,18 @@ pub struct SuppressionParseOutcome {
     pub invalid_notices: Vec<InvalidSuppressionNotice>,
 }
 
+/// Multi-line string literal delimiter state carried across source lines so
+/// suppression directives inside embedded test fixtures or raw strings never trigger `FM001`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MultiLineString {
+    None,
+    DoubleQuote,
+    RustRaw { hashes: usize },
+    TripleDouble,
+    TripleSingle,
+    Backtick,
+}
+
 /// Extract `#nosec`, `# nosec`, `fouine:disable`, and migration alias directives from normalized UTF-8 source.
 ///
 /// Foreign scanner IDs (`G204`, `B602`, etc.) on shared `#nosec` lines are silently ignored,
@@ -55,10 +67,12 @@ pub fn extract_suppressions(
     policy: SuppressionPolicy,
 ) -> SuppressionParseOutcome {
     let mut outcome = SuppressionParseOutcome::default();
+    let mut ml_state = MultiLineString::None;
 
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let Some((is_inline, comment_body)) = extract_comment(raw_line) else {
+        let Some((is_inline, comment_body)) = extract_comment_with_state(raw_line, &mut ml_state)
+        else {
             continue;
         };
         let target_line = if is_inline { line_no } else { line_no + 1 };
@@ -97,57 +111,152 @@ pub fn extract_suppressions(
     outcome
 }
 
-fn extract_comment(line: &str) -> Option<(bool, &str)> {
-    let trimmed = line.trim_start();
-    if let Some(body) = trimmed.strip_prefix("//") {
-        return Some((false, body.trim()));
+fn match_rust_raw_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    // Matches `r"`, `r#"`, `br#"`, `cr#"` when not preceded by an identifier character.
+    let prefix_start = if pos > 0 && matches!(bytes[pos - 1], b'b' | b'c') {
+        pos - 1
+    } else {
+        pos
+    };
+    if prefix_start > 0 {
+        let prev = bytes[prefix_start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
     }
-    if let Some(body) = trimmed.strip_prefix('#') {
-        return Some((false, body.trim()));
+    if bytes[pos] != b'r' {
+        return None;
     }
-    if let Some(body) = trimmed.strip_prefix("/*") {
-        let body = body.strip_suffix("*/").unwrap_or(body);
-        return Some((false, body.trim()));
+    let mut j = pos + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        let hashes = j - (pos + 1);
+        Some((hashes, j + 1))
+    } else {
+        None
+    }
+}
+
+fn extract_comment_with_state<'a>(
+    line: &'a str,
+    ml_state: &mut MultiLineString,
+) -> Option<(bool, &'a str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut saw_code = false;
+
+    while i < bytes.len() {
+        match *ml_state {
+            MultiLineString::DoubleQuote => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    *ml_state = MultiLineString::None;
+                    saw_code = true;
+                }
+                i += 1;
+            }
+            MultiLineString::RustRaw { hashes } => {
+                if bytes[i] == b'"'
+                    && bytes
+                        .get(i + 1..i + 1 + hashes)
+                        .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+                {
+                    *ml_state = MultiLineString::None;
+                    saw_code = true;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineString::TripleDouble => {
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    *ml_state = MultiLineString::None;
+                    saw_code = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineString::TripleSingle => {
+                if bytes.get(i..i + 3) == Some(b"'''") {
+                    *ml_state = MultiLineString::None;
+                    saw_code = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineString::Backtick => {
+                if bytes[i] == b'`' {
+                    *ml_state = MultiLineString::None;
+                    saw_code = true;
+                }
+                i += 1;
+            }
+            MultiLineString::None => {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                // Real comment starters outside any string literal.
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    return Some((saw_code, line[i + 2..].trim()));
+                }
+                if b == b'#' {
+                    return Some((saw_code, line[i + 1..].trim()));
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    let rest = &line[i + 2..];
+                    let body = rest.split("*/").next().unwrap_or(rest).trim();
+                    return Some((saw_code, body));
+                }
+
+                saw_code = true;
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    *ml_state = MultiLineString::TripleDouble;
+                    i += 3;
+                } else if bytes.get(i..i + 3) == Some(b"'''") {
+                    *ml_state = MultiLineString::TripleSingle;
+                    i += 3;
+                } else if let Some((hashes, next_i)) = match_rust_raw_open(bytes, i) {
+                    *ml_state = MultiLineString::RustRaw { hashes };
+                    i = next_i;
+                } else if b == b'"' {
+                    *ml_state = MultiLineString::DoubleQuote;
+                    i += 1;
+                } else if b == b'`' {
+                    *ml_state = MultiLineString::Backtick;
+                    i += 1;
+                } else if b == b'\'' {
+                    // Advance past a closed single-quoted char/string literal on this line
+                    // without misreading Rust lifetime tokens like `'a` as unclosed strings.
+                    let mut j = i + 1;
+                    let mut closed = None;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'\'' {
+                            closed = Some(j + 1);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = closed.unwrap_or(i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
     }
 
-    // Inline comment detection outside double/single quotes.
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && (in_single || in_double) {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if b == b'"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double {
-            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                return Some((true, line[i + 2..].trim()));
-            }
-            if b == b'#' {
-                return Some((true, line[i + 1..].trim()));
-            }
-        }
-        i += 1;
-    }
     None
 }
 
@@ -383,5 +492,35 @@ bad();
         assert!(out.records.is_empty());
         assert_eq!(out.invalid_notices.len(), 1);
         assert!(out.invalid_notices[0].message.contains("FJ999"));
+    }
+
+    #[test]
+    fn ignores_directives_inside_multiline_strings_and_preserves_rust_lifetimes() {
+        let src = r##"
+let fixture = "
+// #nosec FJ999
+// #nosec
+";
+let raw = r#"
+// #nosec FJ888
+"#;
+let py = """
+# #nosec FP999
+""";
+let backtick = `
+// #nosec FT999
+`;
+fn keep<'a>(x: &'a str) { // #nosec FR089 -- validated constant query
+    run(x);
+}
+"##;
+        let out = extract_suppressions(src, None, SuppressionPolicy::RequireJustification);
+        assert!(
+            out.invalid_notices.is_empty(),
+            "directives inside string literals must not trigger FM001: {:?}",
+            out.invalid_notices
+        );
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("FR089")]);
     }
 }

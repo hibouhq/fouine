@@ -495,6 +495,7 @@ fn eval_callable_cfg(
 
         for stmt in &block.statements {
             apply_stmt(
+                cid,
                 stmt,
                 ir,
                 graph,
@@ -563,6 +564,7 @@ fn apply_sanitizer_bits(env: &mut Env, place: &Place, bits: SanitizerBitSet) {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_stmt(
+    cid: CallableId,
     stmt: &FlowStmt,
     ir: &CallableIr,
     graph: &SymbolGraph,
@@ -704,11 +706,17 @@ fn apply_stmt(
             args,
             anchor,
         } => {
-            let resolution = graph.resolve_static_call(
-                target,
-                u16::try_from(args.len()).unwrap_or(u16::MAX),
-                limits.max_dispatch_targets,
-            );
+            let resolution = graph
+                .callable_language(cid)
+                .map(|lang| {
+                    graph.resolve_static_call(
+                        lang,
+                        target,
+                        u16::try_from(args.len()).unwrap_or(u16::MAX),
+                        limits.max_dispatch_targets,
+                    )
+                })
+                .unwrap_or(DispatchResolution::Unresolved);
             apply_call_resolution(
                 resolution,
                 None,
@@ -734,8 +742,18 @@ fn apply_stmt(
             let type_hint = receiver_type_hint
                 .as_deref()
                 .or_else(|| ir.local_types.get(&receiver.local).map(String::as_str));
-            let resolution =
-                graph.resolve_virtual_call(type_hint, method, *arity, limits.max_dispatch_targets);
+            let resolution = graph
+                .callable_language(cid)
+                .map(|lang| {
+                    graph.resolve_virtual_call(
+                        lang,
+                        type_hint,
+                        method,
+                        *arity,
+                        limits.max_dispatch_targets,
+                    )
+                })
+                .unwrap_or(DispatchResolution::Unresolved);
             apply_call_resolution(
                 resolution,
                 Some(receiver),

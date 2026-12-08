@@ -376,6 +376,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let (workspace_root, sub_targets): (PathBuf, Vec<PathBuf>) =
                 if targets.len() == 1 && targets[0].is_dir() {
                     (targets[0].clone(), Vec::new())
+                } else if targets.len() == 1 && targets[0].is_file() {
+                    let parent = targets[0]
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf();
+                    let fname = targets[0]
+                        .file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| targets[0].clone());
+                    (parent, vec![fname])
                 } else {
                     (PathBuf::from("."), targets)
                 };

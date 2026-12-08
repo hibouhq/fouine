@@ -1,5 +1,6 @@
 rules:
   - id: FJ327
+    name: java-weak-rsa-key
     languages: [java]
     severity: ERROR
     message: Weak RSA key size (< 2048 bits) in KeyPairGenerator.initialize (CWE-327).
@@ -11,6 +12,7 @@ rules:
           comparison: $BITS < 2048
       - focus-metavariable: $BITS
   - id: FJ328
+    name: java-weak-hash-algorithm
     languages: [java]
     severity: ERROR
     message: Weak cryptographic hash algorithm (MD5/SHA-1) in MessageDigest.getInstance (CWE-328).

@@ -103,8 +103,10 @@ pub fn load_workspace_files_filtered(
     exclude_globs: &[String],
 ) -> io::Result<DetMap<RepoPath, String>> {
     let mut out = DetMap::new();
+    let mut ignore_rules = Vec::new();
+    load_ignore_files_in_dir(root, root, &mut ignore_rules);
     if targets.is_empty() {
-        walk_dir(root, root, exclude_globs, &mut out)?;
+        walk_dir(root, root, exclude_globs, &ignore_rules, &mut out)?;
         return Ok(out);
     }
 
@@ -115,18 +117,109 @@ pub fn load_workspace_files_filtered(
             root.join(target)
         };
         if abs.is_dir() {
-            walk_dir(root, &abs, exclude_globs, &mut out)?;
+            walk_dir(root, &abs, exclude_globs, &ignore_rules, &mut out)?;
         } else if abs.is_file() {
-            load_single_file(root, &abs, exclude_globs, &mut out);
+            load_single_file(root, &abs, exclude_globs, &ignore_rules, &mut out);
         }
     }
     Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct IgnoreRule {
+    /// Directory prefix (relative to workspace root, `/` separated, empty at root) where this rule was defined.
+    base_dir: String,
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+fn load_ignore_files_in_dir(root: &Path, dir: &Path, rules: &mut Vec<IgnoreRule>) {
+    let base_dir = dir
+        .strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let base_dir = base_dir.trim_matches('/').to_string();
+
+    for filename in [".gitignore", ".fouineignore"] {
+        let Ok(content) = fs::read_to_string(dir.join(filename)) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = if let Some(r) = trimmed.strip_prefix('!') {
+                (true, r)
+            } else {
+                (false, trimmed)
+            };
+            let (anchored, rest) = if let Some(r) = rest.strip_prefix('/') {
+                (true, r)
+            } else {
+                (false, rest)
+            };
+            let (dir_only, rest) = if let Some(r) = rest.strip_suffix('/') {
+                (true, r)
+            } else {
+                (false, rest)
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let anchored = anchored || rest.contains('/');
+            rules.push(IgnoreRule {
+                base_dir: base_dir.clone(),
+                pattern: rest.to_string(),
+                negated,
+                dir_only,
+                anchored,
+            });
+        }
+    }
+}
+
+fn is_ignored_by_rules(rel_path: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let scoped = if rule.base_dir.is_empty() {
+            rel_path
+        } else if let Some(stripped) = rel_path
+            .strip_prefix(&rule.base_dir)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            stripped
+        } else {
+            continue;
+        };
+
+        let matched = if rule.anchored {
+            glob_matches(&rule.pattern, scoped)
+                || (rule.dir_only && scoped.starts_with(&format!("{}/", rule.pattern)))
+        } else {
+            let basename = scoped.rsplit('/').next().unwrap_or(scoped);
+            glob_matches(&rule.pattern, basename) || glob_matches(&rule.pattern, scoped)
+        };
+
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
 }
 
 fn load_single_file(
     root: &Path,
     path: &Path,
     exclude_globs: &[String],
+    ignore_rules: &[IgnoreRule],
     out: &mut DetMap<RepoPath, String>,
 ) {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -135,7 +228,9 @@ fn load_single_file(
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if exclude_globs.iter().any(|g| glob_matches(g, &rel_str)) {
+    if exclude_globs.iter().any(|g| glob_matches(g, &rel_str))
+        || is_ignored_by_rules(&rel_str, false, ignore_rules)
+    {
         return;
     }
     let Ok(repo_path) = RepoPath::new(rel_str) else {
@@ -155,6 +250,7 @@ fn walk_dir(
     root: &Path,
     dir: &Path,
     exclude_globs: &[String],
+    inherited_ignores: &[IgnoreRule],
     out: &mut DetMap<RepoPath, String>,
 ) -> io::Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
@@ -162,12 +258,28 @@ fn walk_dir(
         .collect();
     entries.sort();
 
+    let mut local_ignores;
+    let active_ignores = if dir != root
+        && (dir.join(".gitignore").is_file() || dir.join(".fouineignore").is_file())
+    {
+        local_ignores = inherited_ignores.to_vec();
+        load_ignore_files_in_dir(root, dir, &mut local_ignores);
+        &local_ignores[..]
+    } else {
+        inherited_ignores
+    };
+
     for path in entries {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if matches!(
             name,
             ".git"
                 | ".fouine"
+                | ".claude"
+                | ".worktrees"
+                | ".direnv"
+                | ".venv"
+                | "__pycache__"
                 | "target"
                 | "node_modules"
                 | ".terraform"
@@ -178,9 +290,22 @@ fn walk_dir(
             continue;
         }
         if path.is_dir() {
-            walk_dir(root, &path, exclude_globs, out)?;
+            let rel_str = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if exclude_globs.iter().any(|g| {
+                glob_matches(g, &rel_str)
+                    || g.strip_suffix("/**")
+                        .is_some_and(|prefix| glob_matches(prefix, &rel_str))
+            }) || is_ignored_by_rules(&rel_str, true, active_ignores)
+            {
+                continue;
+            }
+            walk_dir(root, &path, exclude_globs, active_ignores, out)?;
         } else if path.is_file() {
-            load_single_file(root, &path, exclude_globs, out);
+            load_single_file(root, &path, exclude_globs, active_ignores, out);
         }
     }
     Ok(())
@@ -681,4 +806,107 @@ pub fn engine_digest() -> ContentDigest {
             env!("CARGO_PKG_VERSION").as_bytes(),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polyglot_symbol_graph_never_cross_taints_java_into_go() {
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("src/App.java").unwrap(),
+            r#"
+class App {
+    void handle(javax.servlet.http.HttpServletRequest req) {
+        String p = req.getParameter("f");
+        load(p);
+    }
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("pkg/cfg.go").unwrap(),
+            r#"
+package pkg
+import "os"
+func load(path string) ([]byte, error) {
+    return os.ReadFile(path)
+}
+"#
+            .into(),
+        );
+
+        let pack = CompiledRulePack::embedded_default();
+        let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+        assert!(
+            !out.findings
+                .iter()
+                .any(|f| f.rule_id.as_str().starts_with("FJ") && f.path.as_str().ends_with(".go")),
+            "Java rule must never fire on Go file: {:?}",
+            out.findings
+        );
+    }
+
+    #[test]
+    fn embedded_cst_rules_emit_human_slug_names() {
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("tls.go").unwrap(),
+            "package p\nimport \"crypto/tls\"\nvar c = &tls.Config{InsecureSkipVerify: true}\n"
+                .into(),
+        );
+        files.insert(
+            RepoPath::new("bad.ts").unwrap(),
+            "export function f(x: string) { return eval(x); }\n".into(),
+        );
+        let pack = CompiledRulePack::embedded_default();
+        let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+        let fg295 = out
+            .findings
+            .iter()
+            .find(|f| f.rule_id.as_str() == "FG295")
+            .expect("FG295 finding");
+        assert_eq!(fg295.rule_name, "go-tls-skip-verify");
+        let ft095 = out
+            .findings
+            .iter()
+            .find(|f| f.rule_id.as_str() == "FT095")
+            .expect("FT095 finding");
+        assert_eq!(ft095.rule_name, "ts-dynamic-eval");
+    }
+
+    #[test]
+    fn walk_dir_honors_gitignore_and_skips_claude_worktrees() {
+        let dir = std::env::temp_dir().join(format!("fouine-ignore-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        fs::create_dir_all(dir.join(".claude/worktrees/wt1")).unwrap();
+
+        fs::write(
+            dir.join(".gitignore"),
+            "ignored_dir/\n*.gen.go\n!keep.gen.go\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/ok.go"), "package main\n").unwrap();
+        fs::write(dir.join("src/skip.gen.go"), "package main\n").unwrap();
+        fs::write(dir.join("src/keep.gen.go"), "package main\n").unwrap();
+        fs::write(dir.join("ignored_dir/bad.go"), "package main\n").unwrap();
+        fs::write(dir.join(".claude/worktrees/wt1/dup.go"), "package main\n").unwrap();
+
+        let files = load_workspace_files(&dir).unwrap();
+        let paths: Vec<&str> = files.keys().map(RepoPath::as_str).collect();
+        assert!(paths.contains(&"src/ok.go"), "paths: {paths:?}");
+        assert!(paths.contains(&"src/keep.gen.go"), "paths: {paths:?}");
+        assert!(!paths.contains(&"src/skip.gen.go"), "paths: {paths:?}");
+        assert!(!paths.contains(&"ignored_dir/bad.go"), "paths: {paths:?}");
+        assert!(
+            !paths.contains(&".claude/worktrees/wt1/dup.go"),
+            "paths: {paths:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

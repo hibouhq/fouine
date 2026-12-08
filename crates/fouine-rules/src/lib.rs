@@ -874,9 +874,18 @@ fn compile_opengrep_rule(
         (RuleMode::Search, None)
     };
 
+    let name = val
+        .get("name")
+        .or_else(|| val.get("metadata").and_then(|m| m.get("name")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+
     Ok(CompiledRule {
         id: RuleId::new(&id),
-        name: id,
+        name,
         languages,
         cwe_ids,
         severity,

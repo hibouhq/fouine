@@ -231,6 +231,7 @@ pub fn stitch_findings(
                         callable_path,
                         &ir.qualified_name,
                         *src_anc,
+                        *sink_model,
                         *sink_anc,
                         cond,
                         graph,
@@ -238,6 +239,12 @@ pub fn stitch_findings(
                         &units_by_path,
                         &line_indexes,
                     );
+                if !rule.languages.is_empty()
+                    && let Some(sink_unit) = units_by_path.get(&sink_path)
+                    && !rule.languages.contains(&sink_unit.language)
+                {
+                    continue;
+                }
 
                 let occ_key = (
                     sink_path.clone(),
@@ -451,6 +458,7 @@ fn reconstruct_witness(
     root_path: &RepoPath,
     root_qname: &str,
     src_anc: AnchorOrdinal,
+    sink_model: SinkModelId,
     sink_anc: AnchorOrdinal,
     cond: &fouine_ir::FlowCondition,
     graph: &SymbolGraph,
@@ -535,20 +543,22 @@ fn reconstruct_witness(
         }
         depth += 1;
 
-        if let Some(found_sink) = lookup_anchor(callee_cid, sink_anc) {
-            final_sink = Some(found_sink);
-        }
-
         let mut deeper = (None, None);
         if let Some(csum) = summaries.get(&callee_cid) {
             for ((_, target), edge_cond) in &csum.edges {
-                if matches!(target, SummaryTarget::Sink(_, _, a) if *a == sink_anc)
+                if matches!(target, SummaryTarget::Sink(m, _, a) if *m == sink_model && *a == sink_anc)
                     && edge_cond.via_callee.is_some()
                 {
                     deeper = (edge_cond.via_call, edge_cond.via_callee);
                     break;
                 }
             }
+        }
+        // Only treat `callee_cid` as owning `sink_anc` when it is the leaf sink callable.
+        if deeper.1.is_none()
+            && let Some(found_sink) = lookup_anchor(callee_cid, sink_anc)
+        {
+            final_sink = Some(found_sink);
         }
         cur_cid = callee_cid;
         next_call = deeper.0;
