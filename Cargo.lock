@@ -698,6 +698,7 @@ dependencies = [
 name = "fouine-lsp"
 version = "0.1.0"
 dependencies = [
+ "fouine-cache",
  "fouine-core",
  "fouine-iac",
  "fouine-ir",

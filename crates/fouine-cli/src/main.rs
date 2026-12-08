@@ -150,6 +150,8 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         rpack_cache_dir: Option<PathBuf>,
+        #[arg(long = "exclude")]
+        exclude_paths: Vec<String>,
     },
     /// Compile and verify OpenGrep/native YAML rules and test fixtures.
     Rules {
@@ -250,6 +252,12 @@ enum RulesAction {
         rule_id: String,
         #[arg(long)]
         rpack: Option<PathBuf>,
+    },
+    /// Import Kingfisher YAML rules into a `fouine.hibou.dev/v1` SecretRulePack YAML.
+    ImportKingfisher {
+        input: PathBuf,
+        #[arg(short = 'o', long)]
+        output: PathBuf,
     },
     /// Generate a fresh Ed25519 signing/verifying keypair for signed OCI `.rpack` releases.
     Keygen,
@@ -613,6 +621,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             rpacks,
             config,
             rpack_cache_dir,
+            exclude_paths,
         } => {
             let resolved = resolve_scan_setup(&ResolveOptions {
                 workspace_root: &workspace,
@@ -626,11 +635,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 no_repo_rules: false,
                 no_repo_ignore: false,
                 allow_repo_ignore: false,
-                cli_exclude_paths: &[],
+                cli_exclude_paths: &exclude_paths,
                 cli_exclude_rules: &[],
                 rpack_cache_dir: rpack_cache_dir.as_deref(),
             })?;
-            fouine_lsp::run_stdio_server_with_pack(cache_dir, resolved.pack)?;
+            fouine_lsp::run_stdio_server_with_options(fouine_lsp::LspStartOptions {
+                cache_dir,
+                workspace_root: Some(workspace),
+                pack: resolved.pack,
+                exclude_paths: resolved.exclude_paths,
+                ignores: resolved.ignores,
+            })?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Rules { action } => match action {
@@ -835,6 +850,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             RulesAction::Show { rule_id, rpack } => {
                 cmd_rules_show(&rule_id, rpack.as_deref())?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::ImportKingfisher { input, output } => {
+                rules_cmd::cmd_rules_import_kingfisher(&input, &output)?;
                 Ok(ExitCode::SUCCESS)
             }
             RulesAction::Keygen => {

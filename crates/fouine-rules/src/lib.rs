@@ -17,6 +17,7 @@ pub mod diff;
 pub mod graph_rule;
 pub mod matcher;
 pub mod prefilter;
+pub mod secrets;
 pub mod taint_models;
 pub mod verify;
 
@@ -34,6 +35,10 @@ pub use diff::{
 pub use graph_rule::{AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evaluate_graph_rules};
 pub use matcher::{CmpOp, CstMatch, PatToken, RuleClause, match_cst_clauses, tokenize_pattern};
 pub use prefilter::{LiteralFormula, PatternExpr, PrefilterIndex};
+pub use secrets::{
+    CompiledSecretRule, ImportReport, SecretFinding, SecretMatcher, compile_fouine_secret_rules,
+    compile_fouine_secret_rules_with_options, import_kingfisher_yaml,
+};
 pub use verify::{RuleAnnotation, RuleTestFailure, RuleVerifyReport, parse_annotations};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_rules_manifest.rs"));
@@ -59,6 +64,8 @@ pub struct CompiledRulePack {
     #[serde(default)]
     pub bundle_epoch: u64,
     pub rules: Vec<CompiledRule>,
+    #[serde(default)]
+    pub secret_rules: Vec<CompiledSecretRule>,
     pub taint_specs: Vec<TaintRuleSpec>,
     #[serde(default)]
     pub taint_models: TaintModelSet,
@@ -68,6 +75,8 @@ pub struct CompiledRulePack {
     pub taint_model_pack_digest: ContentDigest,
     #[serde(skip)]
     prefilters: OnceLock<DetMap<LanguageId, PrefilterIndex>>,
+    #[serde(skip)]
+    secret_matcher: OnceLock<SecretMatcher>,
 }
 
 impl PartialEq for CompiledRulePack {
@@ -76,6 +85,7 @@ impl PartialEq for CompiledRulePack {
             && self.min_engine_version == other.min_engine_version
             && self.bundle_version == other.bundle_version
             && self.rules == other.rules
+            && self.secret_rules == other.secret_rules
             && self.taint_specs == other.taint_specs
             && self.taint_models == other.taint_models
             && self.rpack_digest == other.rpack_digest
@@ -97,7 +107,17 @@ impl CompiledRulePack {
         namespace: Option<&str>,
         repo_local_only: bool,
     ) -> Result<Self, RuleCompileError> {
+        Self::compile_yaml_documents_internal(docs, namespace, repo_local_only, true)
+    }
+
+    fn compile_yaml_documents_internal(
+        docs: &[(&str, &str)],
+        namespace: Option<&str>,
+        repo_local_only: bool,
+        validate_secret_regex: bool,
+    ) -> Result<Self, RuleCompileError> {
         let mut rules = Vec::new();
+        let mut secret_rules = Vec::new();
         let mut taint_models = TaintModelSet::default();
         let mut canonical_sources: Vec<(String, String)> = Vec::new();
 
@@ -122,6 +142,12 @@ impl CompiledRulePack {
                         repo_local_only,
                     )?;
                     taint_models.merge_from(&model_set);
+                } else if kind == "SecretRulePack" || kind == "SecretRule" {
+                    secret_rules.extend(secrets::compile_fouine_secret_rules_with_options(
+                        file_label,
+                        &value,
+                        validate_secret_regex,
+                    )?);
                 } else if kind == "RuleSet" {
                     let list = value
                         .get("rules")
@@ -170,15 +196,30 @@ impl CompiledRulePack {
         let sources_json = serde_json::to_vec(&canonical_sources).unwrap_or_default();
         let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
 
-        Ok(Self::from_parts(rules, taint_models, yaml_sources_zstd))
+        Ok(Self::from_parts_with_secrets(
+            rules,
+            secret_rules,
+            taint_models,
+            yaml_sources_zstd,
+        ))
     }
 
     fn from_parts(
+        rules: Vec<CompiledRule>,
+        taint_models: TaintModelSet,
+        yaml_sources_zstd: Vec<u8>,
+    ) -> Self {
+        Self::from_parts_with_secrets(rules, Vec::new(), taint_models, yaml_sources_zstd)
+    }
+
+    fn from_parts_with_secrets(
         mut rules: Vec<CompiledRule>,
+        mut secret_rules: Vec<CompiledSecretRule>,
         taint_models: TaintModelSet,
         yaml_sources_zstd: Vec<u8>,
     ) -> Self {
         rules.sort_by(|a, b| a.id.cmp(&b.id));
+        secret_rules.sort_by(|a, b| a.id.cmp(&b.id));
         let mut taint_specs: Vec<TaintRuleSpec> = rules
             .iter()
             .filter_map(CompiledRule::to_taint_spec)
@@ -187,12 +228,15 @@ impl CompiledRulePack {
 
         let models_json = serde_json::to_vec(&taint_models).expect("TaintModelSet serializes");
         let rules_json = serde_json::to_vec(&rules).expect("CompiledRule serializes");
+        let secret_json = serde_json::to_vec(&secret_rules).expect("CompiledSecretRule serializes");
         let taint_json = serde_json::to_vec(&taint_specs).expect("TaintRuleSpec serializes");
 
         let taint_model_pack_digest =
             ContentDigest::hash("fouine.taint-models.v1", &[&models_json]);
-        let rpack_digest =
-            ContentDigest::hash("fouine.rpack.v1", &[&rules_json, &taint_json, &models_json]);
+        let rpack_digest = ContentDigest::hash(
+            "fouine.rpack.v1",
+            &[&rules_json, &secret_json, &taint_json, &models_json],
+        );
 
         let pack = Self {
             format_version: 1,
@@ -200,14 +244,17 @@ impl CompiledRulePack {
             bundle_version: default_bundle_version(),
             bundle_epoch: 0,
             rules,
+            secret_rules,
             taint_specs,
             taint_models,
             yaml_sources_zstd,
             rpack_digest,
             taint_model_pack_digest,
             prefilters: OnceLock::new(),
+            secret_matcher: OnceLock::new(),
         };
         let _ = pack.ensure_prefilters();
+        let _ = pack.ensure_secret_matcher();
         pack
     }
 
@@ -255,8 +302,15 @@ impl CompiledRulePack {
             .filter(|r| !excluded.contains(r.id.as_str()))
             .cloned()
             .collect();
-        let mut pack = Self::from_parts(
+        let filtered_secrets: Vec<CompiledSecretRule> = self
+            .secret_rules
+            .iter()
+            .filter(|r| !excluded.contains(r.id.as_str()))
+            .cloned()
+            .collect();
+        let mut pack = Self::from_parts_with_secrets(
             filtered,
+            filtered_secrets,
             self.taint_models.clone(),
             self.yaml_sources_zstd.clone(),
         );
@@ -280,7 +334,7 @@ impl CompiledRulePack {
     pub fn embedded_default() -> Self {
         EMBEDDED_DEFAULT_PACK
             .get_or_init(|| {
-                Self::compile_yaml_documents(EMBEDDED_RULE_YAML_DOCS)
+                Self::compile_yaml_documents_internal(EMBEDDED_RULE_YAML_DOCS, None, false, false)
                     .expect("first-party rules/**/*.yaml must compile cleanly")
             })
             .clone()
@@ -304,6 +358,27 @@ impl CompiledRulePack {
         self.rules
             .iter()
             .map(|r| r.id.as_str().to_string())
+            .chain(self.secret_rules.iter().map(|r| r.id.clone()))
+            .collect()
+    }
+
+    pub fn is_secret_rule(&self, rule_id: &str) -> bool {
+        self.secret_rules.iter().any(|r| r.id == rule_id)
+    }
+
+    fn ensure_secret_matcher(&self) -> &SecretMatcher {
+        self.secret_matcher
+            .get_or_init(|| SecretMatcher::compile(&self.secret_rules))
+    }
+
+    pub fn scan_secrets(&self, rel_path: &str, text: &str) -> Vec<SecretFinding> {
+        self.ensure_secret_matcher().scan_text(rel_path, text)
+    }
+
+    pub fn scan_secrets_as_findings(&self, rel_path: &str, text: &str) -> Vec<fouine_taint::Finding> {
+        self.scan_secrets(rel_path, text)
+            .into_iter()
+            .map(SecretFinding::into_taint_finding)
             .collect()
     }
 
@@ -339,6 +414,7 @@ impl CompiledRulePack {
         };
         let pack: Self = serde_json::from_slice(&payload)?;
         let _ = pack.ensure_prefilters();
+        let _ = pack.ensure_secret_matcher();
         Ok(pack)
     }
 
@@ -552,7 +628,17 @@ impl CompiledRulePack {
         let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
         let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
 
-        Self::from_parts(rules, merged_models, yaml_sources_zstd)
+        let mut secrets_by_id: DetMap<String, CompiledSecretRule> = self
+            .secret_rules
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        for r in &extra.secret_rules {
+            secrets_by_id.insert(r.id.clone(), r.clone());
+        }
+        let secret_rules: Vec<CompiledSecretRule> = secrets_by_id.into_values().collect();
+
+        Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd)
     }
 
     /// Strictly additive merge for in-repo `.fouine/{models,rules}/` (`ADR-014 §4.6`):
@@ -595,7 +681,25 @@ impl CompiledRulePack {
         let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
         let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
 
-        let mut merged = Self::from_parts(rules, merged_models, yaml_sources_zstd);
+        let mut secrets_by_id: DetMap<String, CompiledSecretRule> = self
+            .secret_rules
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        for r in &repo_local.secret_rules {
+            if secrets_by_id.contains_key(&r.id) {
+                let mut renamed = r.clone();
+                let new_id = format!("local/{}", r.id);
+                renamed.id = new_id.clone();
+                secrets_by_id.insert(new_id, renamed);
+            } else {
+                secrets_by_id.insert(r.id.clone(), r.clone());
+            }
+        }
+        let secret_rules: Vec<CompiledSecretRule> = secrets_by_id.into_values().collect();
+
+        let mut merged =
+            Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd);
         merged.bundle_version = self.bundle_version.clone();
         (merged, collision_notices)
     }

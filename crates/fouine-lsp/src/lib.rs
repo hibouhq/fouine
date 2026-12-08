@@ -1,29 +1,46 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    fs,
     io::{self, BufRead, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-use fouine_core::{CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath};
+use fouine_cache::LocalCas;
+use fouine_core::{CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, normalize_newlines};
 use fouine_iac::analyze_iac_workspace;
-use fouine_ir::{CallableSummary, ExtractionInput, LanguageFrontend, UnitFacts};
+use fouine_ir::{AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts};
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
 use fouine_lang_python::PythonFrontend;
 use fouine_lang_rust::RustFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
-use fouine_rules::CompiledRulePack;
+use fouine_rules::{CompiledRulePack, IgnoreEntry, RuleMode, apply_repo_ignores};
 use fouine_scheduler::{ResourceBudget, ResourceProfile};
 use fouine_taint::{
     Finding, FindingSeverity, NoopSummaryCache, SymbolGraph, TaintSolveOutput, condense_scc_dag,
-    solve_scc, solve_taint_summaries, stitch_findings,
+    solve_scc, solve_taint_summaries, solve_taint_summaries_with_jobs, stitch_findings,
 };
-use fouine_worker::ScanConfig;
+use fouine_worker::{ScanConfig, is_supported_file, load_workspace_files_filtered};
+
+pub const FOUINE_LSP_PROTOCOL: u32 = 1;
+const FOUINE_REQUESTS: &[&str] = &["fouine/status", "fouine/findings", "fouine/rescan"];
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspDiagnosticData {
+    pub rule_id: String,
+    pub match_based_id: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<bool>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +51,8 @@ pub struct LspDiagnostic {
     pub source: String,
     pub message: String,
     pub related_information: Vec<LspRelatedInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<LspDiagnosticData>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -68,6 +87,28 @@ pub struct LspIncrementalStats {
     pub last_cone_recomputed_callables: usize,
 }
 
+/// Startup configuration passed from `fouine lsp` CLI (`ADR-009`, `ADR-014`).
+#[derive(Clone, Debug)]
+pub struct LspStartOptions {
+    pub cache_dir: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    pub pack: CompiledRulePack,
+    pub exclude_paths: Vec<String>,
+    pub ignores: Vec<IgnoreEntry>,
+}
+
+impl Default for LspStartOptions {
+    fn default() -> Self {
+        Self {
+            cache_dir: None,
+            workspace_root: None,
+            pack: CompiledRulePack::embedded_default(),
+            exclude_paths: Vec::new(),
+            ignores: Vec::new(),
+        }
+    }
+}
+
 /// Demand-driven two-speed incremental LSP engine (`ADR-009`):
 /// - **Tier A (`did_open_or_change`)**: incremental `Tree::edit` CST parse + single-file check
 /// - **Tier B (`did_save`)**: re-extracts only dirty files, checks `CallableIr` & `CallableSummary`
@@ -75,15 +116,23 @@ pub struct LspIncrementalStats {
 /// - Uncommitted buffers NEVER leave the developer's machine and remote CAS is strictly read-only.
 pub struct LspServerState {
     pub root_uri: String,
+    pub disk_root: Option<PathBuf>,
     pub buffers: DetMap<RepoPath, String>,
+    pub open_buffers: DetSet<RepoPath>,
+    pub uri_overrides: DetMap<RepoPath, String>,
     pub trees: DetMap<RepoPath, Tree>,
     pub cached_units: DetMap<RepoPath, (ContentDigest, UnitFacts)>,
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
     pub cached_summaries: DetMap<CallableId, CallableSummary>,
     pub last_diagnostics: DetMap<RepoPath, Vec<LspDiagnostic>>,
+    pub last_findings: Vec<Finding>,
     pub pack: CompiledRulePack,
     pub config: ScanConfig,
     pub stats: LspIncrementalStats,
+    pub client_supports_snippets: bool,
+    pub last_scan_ms: Option<u64>,
+    pub state_label: String,
+    pub status_message: Option<String>,
 }
 
 impl LspServerState {
@@ -92,14 +141,20 @@ impl LspServerState {
             jobs: 2,
             max_memory_bytes: Some(512 * 1024 * 1024),
         });
+        let root_uri = root_uri.into();
+        let disk_root = uri_to_fs_path(&root_uri);
         Self {
-            root_uri: root_uri.into(),
+            root_uri,
+            disk_root,
             buffers: DetMap::new(),
+            open_buffers: DetSet::new(),
+            uri_overrides: DetMap::new(),
             trees: DetMap::new(),
             cached_units: DetMap::new(),
             cached_ir_digests: DetMap::new(),
             cached_summaries: DetMap::new(),
             last_diagnostics: DetMap::new(),
+            last_findings: Vec::new(),
             pack: CompiledRulePack::builtin_default(),
             config: ScanConfig {
                 budget: base.apply_profile(ResourceProfile::IdeBackground),
@@ -107,12 +162,17 @@ impl LspServerState {
                 ..Default::default()
             },
             stats: LspIncrementalStats::default(),
+            client_supports_snippets: false,
+            last_scan_ms: None,
+            state_label: "ready".into(),
+            status_message: None,
         }
     }
 
-    /// Tier-A fast keystroke path (`textDocument/didChange`): incrementally edits `Tree` via
-    /// `Tree::edit`, updates ONLY this file's `UnitFacts`, and emits fast single-file diagnostics
-    /// without touching any other file in the workspace.
+    /// Tier-A fast keystroke path (`textDocument/didChange` / `didOpen`): incrementally edits `Tree`
+    /// via `Tree::edit`, updates ONLY this file's `UnitFacts` (including CST + dynamic taint rules),
+    /// or runs fast IaC evaluation for IaC files, returning UTF-16 diagnostics without blocking on
+    /// unrelated code files.
     pub fn did_open_or_change(&mut self, path: RepoPath, text: String) -> Vec<LspDiagnostic> {
         let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
         if let Some(ts_lang) = ts_language_for(&path) {
@@ -132,49 +192,87 @@ impl LspServerState {
         }
 
         self.buffers.insert(path.clone(), text.clone());
-        let unit = self.refresh_single_unit(&path, &text);
+        let text_for_secrets = text.clone();
 
-        // Tier-A single-file evaluation (zero untouched files scanned!).
-        let units = vec![unit];
-        let mut single_src = DetMap::new();
-        single_src.insert(path.clone(), text);
-        let graph = SymbolGraph::build(&units, self.config.limits.max_dispatch_targets);
-        let solved = solve_taint_summaries(
-            &graph,
-            self.pack.taint_model_pack_digest,
-            self.config.limits,
-            &NoopSummaryCache,
-            None,
-        );
-        let ast_meta = self.pack.ast_rule_meta();
-        let findings = stitch_findings(
-            &units,
-            &single_src,
-            &graph,
-            &solved,
-            &self.pack.taint_specs,
-            &ast_meta,
-        );
+        let mut findings = if frontend_for(&path).is_some() {
+            let unit = self.refresh_single_unit(&path, &text);
+            let units = vec![unit];
+            let mut single_src = DetMap::new();
+            single_src.insert(path.clone(), text);
+            let graph = SymbolGraph::build(&units, self.config.limits.max_dispatch_targets);
+            let solved = solve_taint_summaries(
+                &graph,
+                self.pack.taint_model_pack_digest,
+                self.config.limits,
+                &NoopSummaryCache,
+                None,
+            );
+            let ast_meta = self.pack.ast_rule_meta();
+            stitch_findings(
+                &units,
+                &single_src,
+                &graph,
+                &solved,
+                &self.pack.taint_specs,
+                &ast_meta,
+            )
+        } else if is_iac_path(&path) {
+            let mut iac_files = DetMap::new();
+            for (p, src) in &self.buffers {
+                if is_iac_path(p) {
+                    iac_files.insert(p.clone(), src.clone());
+                }
+            }
+            let known = self.pack.known_rule_ids();
+            let mut iac_units = analyze_iac_workspace(&iac_files, self.config.limits, Some(&known));
+            self.pack.evaluate_iac_graph_rules(&mut iac_units);
+            let graph = SymbolGraph::build(&iac_units, self.config.limits.max_dispatch_targets);
+            let solved = TaintSolveOutput::default();
+            let ast_meta = self.pack.ast_rule_meta();
+            stitch_findings(
+                &iac_units,
+                &iac_files,
+                &graph,
+                &solved,
+                &self.pack.taint_specs,
+                &ast_meta,
+            )
+            .into_iter()
+            .filter(|f| f.path == path)
+            .collect()
+        } else {
+            Vec::new()
+        };
+
+        findings.extend(self.pack.scan_secrets_as_findings(path.as_str(), &text_for_secrets));
+        apply_repo_ignores(&mut findings, &self.config.ignores, None);
+
+        // Update cached findings for this path while keeping workspace-wide findings for other files.
+        self.last_findings.retain(|f| f.path != path);
+        self.last_findings.extend(findings.iter().cloned());
+
         let diags: Vec<LspDiagnostic> = findings
             .iter()
             .filter(|f| f.suppression.is_none())
-            .map(|f| finding_to_lsp_diagnostic(&self.root_uri, f))
+            .map(|f| self.finding_to_diagnostic(f))
             .collect();
         self.last_diagnostics.insert(path, diags.clone());
         diags
     }
 
-    /// Tier-B graph path (`textDocument/didSave`):
+    /// Tier-B graph path (`textDocument/didSave` and workspace sync):
     /// 1. Re-extracts ONLY files whose buffer content changed (100% cache hit on untouched files).
     /// 2. Identifies callables whose `CallableIr` digest changed or whose call target set changed.
     /// 3. Re-solves ONLY the affected SCCs + reverse-caller cone with automatic early cutoff when
     ///    a recomputed summary's digest equals the previous revision!
     pub fn did_save(&mut self, _saved_path: &RepoPath) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
-        // Prune deleted buffers from cached_units.
+        self.evaluate_workspace_graph(false)
+    }
+
+    fn evaluate_workspace_graph(&mut self, hydrate_cas: bool) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         let active_paths: DetSet<RepoPath> = self.buffers.keys().cloned().collect();
         self.cached_units.retain(|p, _| active_paths.contains(p));
 
-        // Refresh only changed code files.
         let mut code_units: Vec<UnitFacts> = Vec::new();
         let buf_snapshot: Vec<(RepoPath, String)> = self
             .buffers
@@ -187,7 +285,6 @@ impl LspServerState {
             }
         }
 
-        // Refresh IaC units.
         let known = self.pack.known_rule_ids();
         let mut units = code_units;
         let mut iac_units = analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
@@ -196,101 +293,118 @@ impl LspServerState {
         units.sort_by(|a, b| a.path.cmp(&b.path));
 
         let graph = SymbolGraph::build(&units, self.config.limits.max_dispatch_targets);
-        let sccs = condense_scc_dag(&graph);
-
-        // Build reverse call graph `callee -> callers` for cone propagation.
-        let mut reverse_edges: DetMap<CallableId, DetSet<CallableId>> = DetMap::new();
-        for (&caller, callees) in &graph.call_edges {
-            for &callee in callees {
-                reverse_edges.entry(callee).or_default().insert(caller);
-            }
-        }
-
-        // Seed dirty set with callables whose IR changed, are newly added, or call a removed/added target.
-        let mut dirty: DetSet<CallableId> = DetSet::new();
         let live_cids: DetSet<CallableId> = graph.callables.keys().copied().collect();
-        let mut removed_cids: Vec<CallableId> = Vec::new();
-        for &old_cid in self.cached_ir_digests.keys() {
-            if !live_cids.contains(&old_cid) {
-                removed_cids.push(old_cid);
-            }
-        }
-        for old_cid in removed_cids {
-            self.cached_ir_digests.remove(&old_cid);
-            self.cached_summaries.remove(&old_cid);
-            // Any remaining callable might have dispatched to a removed subtype; mark graph dirty safely.
-            dirty.extend(live_cids.iter().copied());
-        }
 
-        for (&cid, (_, ir)) in &graph.callables {
-            let ir_digest = ir.semantic_digest();
-            let ir_changed = self.cached_ir_digests.get(&cid) != Some(&ir_digest);
-            let missing_summary = !self.cached_summaries.contains_key(&cid);
-            if ir_changed || missing_summary {
-                dirty.insert(cid);
-                // If this is a newly added callable, any caller dispatching to its method name must re-check!
-                if missing_summary && let Some(callers) = reverse_edges.get(&cid) {
-                    dirty.extend(callers.iter().copied());
-                }
-                self.cached_ir_digests.insert(cid, ir_digest);
-            }
-        }
-
-        // Walk SCCs in bottom-up topological order, solving ONLY dirty SCCs and propagating
-        // into reverse callers ONLY when a summary digest actually changes (early cutoff!).
-        let mut recomputed_callables = 0usize;
-        let mut any_early_cutoff = false;
-        let mut skipped_files = Vec::new();
-
-        for scc in &sccs {
-            let scc_dirty = scc.members.iter().any(|cid| dirty.contains(cid));
-            if !scc_dirty {
-                continue;
-            }
-            recomputed_callables += scc.members.len();
-            let solved_map = solve_scc(
-                scc,
+        let solved = if hydrate_cas
+            && self.cached_summaries.is_empty()
+            && let Some(cache_dir) = &self.config.cache_dir
+        {
+            let cas = LocalCas::new(cache_dir);
+            let out = solve_taint_summaries_with_jobs(
                 &graph,
-                &self.cached_summaries,
+                self.pack.taint_model_pack_digest,
                 self.config.limits,
-                &mut skipped_files,
+                &cas,
+                None,
+                self.config.budget.jobs,
             );
-            for (cid, new_summary) in solved_map {
-                let old_digest = self
-                    .cached_summaries
-                    .get(&cid)
-                    .map(CallableSummary::semantic_digest);
-                let new_digest = new_summary.semantic_digest();
-                if old_digest == Some(new_digest) {
-                    any_early_cutoff = true;
-                } else if let Some(callers) = reverse_edges.get(&cid) {
-                    for &caller in callers {
-                        dirty.insert(caller);
-                    }
-                }
-                self.cached_summaries.insert(cid, new_summary);
+            for (&cid, (_, ir)) in &graph.callables {
+                self.cached_ir_digests.insert(cid, ir.semantic_digest());
             }
-        }
+            for (&cid, summary) in &out.summaries {
+                self.cached_summaries.insert(cid, summary.clone());
+            }
+            out
+        } else {
+            let sccs = condense_scc_dag(&graph);
 
-        if any_early_cutoff || (recomputed_callables == 0 && !graph.callables.is_empty()) {
-            self.stats.early_cutoff_saves += 1;
-        }
-        self.stats.last_cone_recomputed_callables = recomputed_callables;
+            let mut reverse_edges: DetMap<CallableId, DetSet<CallableId>> = DetMap::new();
+            for (&caller, callees) in &graph.call_edges {
+                for &callee in callees {
+                    reverse_edges.entry(callee).or_default().insert(caller);
+                }
+            }
 
-        let solved = TaintSolveOutput {
-            summaries: self
-                .cached_summaries
-                .iter()
-                .filter(|(cid, _)| live_cids.contains(cid))
-                .map(|(cid, s)| (*cid, s.clone()))
-                .collect(),
-            summary_keys: DetMap::new(),
-            stats: Default::default(),
-            skipped_files,
+            let mut dirty: DetSet<CallableId> = DetSet::new();
+            let mut removed_cids: Vec<CallableId> = Vec::new();
+            for &old_cid in self.cached_ir_digests.keys() {
+                if !live_cids.contains(&old_cid) {
+                    removed_cids.push(old_cid);
+                }
+            }
+            for old_cid in removed_cids {
+                self.cached_ir_digests.remove(&old_cid);
+                self.cached_summaries.remove(&old_cid);
+                dirty.extend(live_cids.iter().copied());
+            }
+
+            for (&cid, (_, ir)) in &graph.callables {
+                let ir_digest = ir.semantic_digest();
+                let ir_changed = self.cached_ir_digests.get(&cid) != Some(&ir_digest);
+                let missing_summary = !self.cached_summaries.contains_key(&cid);
+                if ir_changed || missing_summary {
+                    dirty.insert(cid);
+                    if missing_summary && let Some(callers) = reverse_edges.get(&cid) {
+                        dirty.extend(callers.iter().copied());
+                    }
+                    self.cached_ir_digests.insert(cid, ir_digest);
+                }
+            }
+
+            let mut recomputed_callables = 0usize;
+            let mut any_early_cutoff = false;
+            let mut skipped_files = Vec::new();
+
+            for scc in &sccs {
+                let scc_dirty = scc.members.iter().any(|cid| dirty.contains(cid));
+                if !scc_dirty {
+                    continue;
+                }
+                recomputed_callables += scc.members.len();
+                let solved_map = solve_scc(
+                    scc,
+                    &graph,
+                    &self.cached_summaries,
+                    self.config.limits,
+                    &mut skipped_files,
+                );
+                for (cid, new_summary) in solved_map {
+                    let old_digest = self
+                        .cached_summaries
+                        .get(&cid)
+                        .map(CallableSummary::semantic_digest);
+                    let new_digest = new_summary.semantic_digest();
+                    if old_digest == Some(new_digest) {
+                        any_early_cutoff = true;
+                    } else if let Some(callers) = reverse_edges.get(&cid) {
+                        for &caller in callers {
+                            dirty.insert(caller);
+                        }
+                    }
+                    self.cached_summaries.insert(cid, new_summary);
+                }
+            }
+
+            if any_early_cutoff || (recomputed_callables == 0 && !graph.callables.is_empty()) {
+                self.stats.early_cutoff_saves += 1;
+            }
+            self.stats.last_cone_recomputed_callables = recomputed_callables;
+
+            TaintSolveOutput {
+                summaries: self
+                    .cached_summaries
+                    .iter()
+                    .filter(|(cid, _)| live_cids.contains(cid))
+                    .map(|(cid, s)| (*cid, s.clone()))
+                    .collect(),
+                summary_keys: DetMap::new(),
+                stats: Default::default(),
+                skipped_files,
+            }
         };
 
         let ast_meta = self.pack.ast_rule_meta();
-        let findings = stitch_findings(
+        let mut findings = stitch_findings(
             &units,
             &self.buffers,
             &graph,
@@ -298,6 +412,11 @@ impl LspServerState {
             &self.pack.taint_specs,
             &ast_meta,
         );
+        for (p, src) in &self.buffers {
+            findings.extend(self.pack.scan_secrets_as_findings(p.as_str(), src));
+        }
+        apply_repo_ignores(&mut findings, &self.config.ignores, None);
+        self.last_findings = findings.clone();
 
         let mut by_file: DetMap<RepoPath, Vec<LspDiagnostic>> = DetMap::new();
         for p in self.buffers.keys() {
@@ -310,17 +429,125 @@ impl LspServerState {
             by_file
                 .entry(f.path.clone())
                 .or_default()
-                .push(finding_to_lsp_diagnostic(&self.root_uri, f));
+                .push(self.finding_to_diagnostic(f));
         }
         self.last_diagnostics = by_file.clone();
         by_file
     }
 
+    /// Indexes supported workspace files from `disk_root` without overwriting unsaved open buffers.
+    pub fn index_workspace_from_disk(&mut self) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
+        let Some(root) = self.disk_root.clone() else {
+            return DetMap::new();
+        };
+        let started = wall_clock_now();
+        let loaded = match load_workspace_files_filtered(&root, &[], &self.config.exclude_paths) {
+            Ok(files) => files,
+            Err(err) => {
+                self.state_label = "error".into();
+                self.status_message = Some(format!("Failed to index workspace: {err}"));
+                return DetMap::new();
+            }
+        };
+
+        let loaded_keys: DetSet<RepoPath> = loaded.keys().cloned().collect();
+        self.buffers
+            .retain(|p, _| self.open_buffers.contains(p) || loaded_keys.contains(p));
+        for (p, src) in loaded {
+            if !self.open_buffers.contains(&p) {
+                self.buffers.insert(p, src);
+            }
+        }
+
+        let prev_files: DetSet<RepoPath> = self.last_diagnostics.keys().cloned().collect();
+        let mut diags = self.evaluate_workspace_graph(true);
+        for old_p in prev_files {
+            diags.entry(old_p).or_default();
+        }
+        self.last_scan_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        self.state_label = "ready".into();
+        self.status_message = None;
+        diags
+    }
+
+    /// Handles `textDocument/didClose`: stops tracking the buffer as open and reverts to disk state
+    /// (or clears diagnostics if the file was deleted/excluded).
+    pub fn did_close(&mut self, path: &RepoPath) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
+        self.open_buffers.remove(path);
+        self.trees.remove(path);
+
+        if let Some(root) = &self.disk_root {
+            let abs = root.join(path.as_str());
+            if is_supported_file(path)
+                && let Ok(raw) = fs::read(&abs)
+                && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
+            {
+                self.buffers.insert(path.clone(), text);
+                return self.did_save(path);
+            }
+        }
+
+        self.buffers.remove(path);
+        self.cached_units.remove(path);
+        let mut res = self.did_save(path);
+        res.entry(path.clone()).or_default();
+        res
+    }
+
+    /// Handles `workspace/didChangeWatchedFiles` events for non-open files on disk.
+    pub fn handle_watched_files(&mut self, changes: &[(String, u64)]) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
+        let Some(root) = self.disk_root.clone() else {
+            return DetMap::new();
+        };
+        let mut touched_any = false;
+        let mut removed: Vec<RepoPath> = Vec::new();
+        let mut anchor: Option<RepoPath> = None;
+
+        for (uri, change_type) in changes {
+            let Some(rp) = uri_to_repo_path(&self.root_uri, uri) else {
+                continue;
+            };
+            if self.open_buffers.contains(&rp) {
+                continue;
+            }
+            if *change_type == 3 {
+                // Deleted
+                if self.buffers.remove(&rp).is_some() {
+                    self.cached_units.remove(&rp);
+                    self.trees.remove(&rp);
+                    removed.push(rp.clone());
+                    anchor.get_or_insert(rp);
+                    touched_any = true;
+                }
+            } else if is_supported_file(&rp) {
+                let abs = root.join(rp.as_str());
+                if let Ok(raw) = fs::read(&abs)
+                    && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
+                {
+                    self.buffers.insert(rp.clone(), text);
+                    anchor.get_or_insert(rp);
+                    touched_any = true;
+                }
+            }
+        }
+
+        if !touched_any {
+            return DetMap::new();
+        }
+        let anchor = anchor.unwrap_or_else(|| RepoPath::new("_").expect("valid path"));
+        let mut out = self.did_save(&anchor);
+        for rp in removed {
+            out.entry(rp).or_default();
+        }
+        out
+    }
+
     fn refresh_single_unit(&mut self, path: &RepoPath, text: &str) -> UnitFacts {
         let digest = ContentDigest::hash(
-            "fouine.lsp-buf.v1",
+            "fouine.lsp-buf.v2",
             &[
                 text.as_bytes(),
+                self.pack.rpack_digest.as_bytes(),
                 self.pack.taint_model_pack_digest.as_bytes(),
             ],
         );
@@ -333,13 +560,14 @@ impl LspServerState {
         if let Some(frontend) = frontend_for(path) {
             let known = self.pack.known_rule_ids();
             let lang_models = self.pack.taint_models.for_language(frontend.language_id());
-            let facts = frontend.extract_unit_facts(&ExtractionInput {
+            let mut facts = frontend.extract_unit_facts(&ExtractionInput {
                 path,
                 normalized_source: text,
                 limits: FuelLimits::default(),
                 known_rule_ids: Some(&known),
                 taint_models: lang_models,
             });
+            self.append_cst_and_dynamic_taint_findings(path, text, &mut facts);
             self.cached_units
                 .insert(path.clone(), (digest, facts.clone()));
             return facts;
@@ -347,7 +575,7 @@ impl LspServerState {
         UnitFacts {
             file_id: fouine_core::FileId::from_path(path),
             path: path.clone(),
-            language: fouine_ir::LanguageId::Unknown,
+            language: LanguageId::Unknown,
             content_digest: digest,
             declarations: Vec::new(),
             imports: fouine_ir::ImportScope::default(),
@@ -362,33 +590,537 @@ impl LspServerState {
         }
     }
 
-    /// Generates an LSP 3.18 snippet quick-fix for `#nosec <ID> -- ${1:reason}` (`ADR-009 §4`).
+    fn append_cst_and_dynamic_taint_findings(
+        &self,
+        path: &RepoPath,
+        text: &str,
+        facts: &mut UnitFacts,
+    ) {
+        if facts.skipped.is_some() {
+            return;
+        }
+        let has_cst_or_taint = self
+            .pack
+            .rules
+            .iter()
+            .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
+        if !has_cst_or_taint {
+            return;
+        }
+        let Some(ts_lang) = ts_language_for(path) else {
+            return;
+        };
+        if !self
+            .pack
+            .needs_cst_parse(facts.language, text, self.config.debug_disable_prefilter)
+        {
+            return;
+        }
+
+        let parsed_tree;
+        let tree_ref = if let Some(existing) = self.trees.get(path) {
+            existing
+        } else {
+            let mut parser = Parser::new();
+            if parser.set_language(&ts_lang).is_err() {
+                return;
+            }
+            let Some(t) = parser.parse(text, None) else {
+                return;
+            };
+            parsed_tree = t;
+            &parsed_tree
+        };
+
+        let mut all_matches = self.pack.match_cst_rules(
+            tree_ref,
+            facts.language,
+            text,
+            self.config.debug_disable_prefilter,
+        );
+        all_matches.extend(
+            self.pack
+                .match_dynamic_taint_rules(tree_ref, facts.language, text),
+        );
+        if all_matches.is_empty() {
+            return;
+        }
+
+        let messages: DetMap<&str, &str> = self
+            .pack
+            .rules
+            .iter()
+            .map(|r| (r.id.as_str(), r.message.as_str()))
+            .collect();
+        for m in all_matches {
+            let msg = messages
+                .get(m.rule_id.as_str())
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
+            facts.ast_findings.push(AstFindingCandidate {
+                rule_id: m.rule_id.as_str().to_string(),
+                message: msg,
+                callable_qname: format!("<cst:{}>", facts.path),
+                span: m.span,
+                normalized_match: m.normalized_match,
+                origin: None,
+            });
+        }
+        facts.ast_findings.sort();
+        facts.ast_findings.dedup();
+    }
+
+    fn uri_for(&self, path: &RepoPath) -> String {
+        if let Some(uri) = self.uri_overrides.get(path) {
+            return uri.clone();
+        }
+        format!("{}/{}", self.root_uri.trim_end_matches('/'), path.as_str())
+    }
+
+    fn rule_category(&self, f: &Finding) -> &'static str {
+        if self.pack.is_secret_rule(f.rule_id.as_str()) {
+            return "secret";
+        }
+        if is_iac_path(&f.path) {
+            return "iac";
+        }
+        if let Some(rule) = self.pack.rules.iter().find(|r| r.id == f.rule_id)
+            && (matches!(rule.mode, RuleMode::Graph(_))
+                || rule.languages.iter().any(|l| {
+                    matches!(
+                        l,
+                        LanguageId::Helm
+                            | LanguageId::Kubernetes
+                            | LanguageId::Terraform
+                            | LanguageId::Dockerfile
+                    )
+                }))
+        {
+            return "iac";
+        }
+        "sast"
+    }
+
+    fn finding_to_diagnostic(&self, f: &Finding) -> LspDiagnostic {
+        let mut diag = finding_to_lsp_diagnostic_with_buffers(&self.root_uri, &self.buffers, &self.uri_overrides, f);
+        diag.data = Some(LspDiagnosticData {
+            rule_id: f.rule_id.as_str().to_string(),
+            match_based_id: f.match_based_id.clone(),
+            category: self.rule_category(f).to_string(),
+            cwe: f.cwe_ids.first().copied(),
+            suppressed: Some(f.suppression.is_some()),
+        });
+        diag
+    }
+
+    /// Generates an LSP 3.18 snippet quick-fix (or plain edit on 3.17 clients) for `#nosec <ID> -- reason`.
     pub fn suppression_code_action(
         &self,
         path: &RepoPath,
         rule_id: &str,
         line_0_based: u32,
     ) -> Value {
-        let comment_prefix = match path.extension() {
-            Some("yaml" | "yml" | "tpl" | "tf" | "tfvars" | "py") => "# nosec",
-            _ => "// #nosec",
+        let comment_prefix = if uses_hash_comment(path) {
+            "# nosec"
+        } else {
+            "// #nosec"
         };
-        let snippet = format!("{comment_prefix} {rule_id} -- ${{1:reason}}\n");
-        json!({
-            "title": format!("Suppress {rule_id} with justification (#nosec)"),
-            "kind": "quickfix",
-            "edit": {
-                "changes": {
-                    format!("{}/{}", self.root_uri.trim_end_matches('/'), path.as_str()): [{
-                        "range": {
-                            "start": { "line": line_0_based, "character": 0 },
-                            "end": { "line": line_0_based, "character": 0 }
-                        },
-                        "newText": snippet
+        let indent = self
+            .buffers
+            .get(path)
+            .and_then(|src| line_at_0based(src, line_0_based))
+            .map(leading_whitespace)
+            .unwrap_or("");
+        let uri = self.uri_for(path);
+        let pos = json!({ "line": line_0_based, "character": 0 });
+
+        if self.pack.is_secret_rule(rule_id) {
+            let prefix = if uses_hash_comment(path) {
+                "# fouine:ignore"
+            } else {
+                "// fouine:ignore"
+            };
+            if self.client_supports_snippets {
+                let snippet = format!("{indent}{prefix} {rule_id} -- ${{1:reason}}\n");
+                return json!({
+                    "title": format!("Suppress {rule_id} with justification (fouine:ignore)"),
+                    "kind": "quickfix",
+                    "edit": {
+                        "documentChanges": [{
+                            "textDocument": { "uri": uri, "version": null },
+                            "edits": [{
+                                "range": { "start": pos, "end": pos },
+                                "snippet": { "kind": "snippet", "value": snippet }
+                            }]
+                        }]
+                    }
+                });
+            }
+            let plain = format!("{indent}{prefix} {rule_id} -- justification\n");
+            return json!({
+                "title": format!("Suppress {rule_id} with justification (fouine:ignore)"),
+                "kind": "quickfix",
+                "edit": {
+                    "changes": {
+                        uri: [{
+                            "range": { "start": pos, "end": pos },
+                            "newText": plain
+                        }]
+                    }
+                }
+            });
+        }
+
+        if self.client_supports_snippets {
+            let snippet = format!("{indent}{comment_prefix} {rule_id} -- ${{1:reason}}\n");
+            json!({
+                "title": format!("Suppress {rule_id} with justification (#nosec)"),
+                "kind": "quickfix",
+                "edit": {
+                    "documentChanges": [{
+                        "textDocument": { "uri": uri, "version": null },
+                        "edits": [{
+                            "range": { "start": pos, "end": pos },
+                            "snippet": { "kind": "snippet", "value": snippet }
+                        }]
                     }]
                 }
+            })
+        } else {
+            let plain = format!("{indent}{comment_prefix} {rule_id} -- justification\n");
+            json!({
+                "title": format!("Suppress {rule_id} with justification (#nosec)"),
+                "kind": "quickfix",
+                "edit": {
+                    "changes": {
+                        uri: [{
+                            "range": { "start": pos, "end": pos },
+                            "newText": plain
+                        }]
+                    }
+                }
+            })
+        }
+    }
+
+    /// Returns Markdown hover content for all active findings covering `(line_0based, utf16_col)`.
+    pub fn hover_at(&self, path: &RepoPath, line_0based: u32, utf16_col: u32) -> Value {
+        let byte_col_1based = self
+            .buffers
+            .get(path)
+            .and_then(|src| line_at_0based(src, line_0based))
+            .map(|line| utf16_to_byte_col_1based(line, utf16_col))
+            .unwrap_or(utf16_col + 1);
+        let line_1based = line_0based + 1;
+
+        let matching: Vec<&Finding> = self
+            .last_findings
+            .iter()
+            .filter(|f| {
+                f.path == *path
+                    && f.suppression.is_none()
+                    && span_covers(f.region, line_1based, byte_col_1based)
+            })
+            .collect();
+        if matching.is_empty() {
+            return Value::Null;
+        }
+
+        let mut sections = Vec::new();
+        for f in matching {
+            let sev = match f.severity {
+                FindingSeverity::Error => "High",
+                FindingSeverity::Warning => "Medium",
+                FindingSeverity::Note => "Low",
+            };
+            let mut block = format!(
+                "**`{}` ({})** — *{}*\n\n{}",
+                f.rule_id, f.rule_name, sev, f.message
+            );
+            if !f.cwe_ids.is_empty() {
+                let cwes: Vec<String> = f.cwe_ids.iter().map(|c| format!("CWE-{c}")).collect();
+                block.push_str(&format!("\n\n**Weaknesses:** {}", cwes.join(", ")));
+            }
+            if !f.code_flow.is_empty() {
+                block.push_str("\n\n**Data / Provenance Flow:**\n");
+                for (i, hop) in f.code_flow.iter().enumerate() {
+                    block.push_str(&format!(
+                        "{}. `{}:{}` — {}\n",
+                        i + 1,
+                        hop.path.as_str(),
+                        hop.region.start_line,
+                        hop.message
+                    ));
+                }
+            }
+            sections.push(block);
+        }
+
+        json!({
+            "contents": {
+                "kind": "markdown",
+                "value": sections.join("\n\n---\n\n")
             }
         })
+    }
+
+    pub fn local_status_json(&self) -> Value {
+        let mut counts: DetMap<&str, usize> = DetMap::new();
+        for f in &self.last_findings {
+            if f.suppression.is_some() {
+                continue;
+            }
+            let key = match f.severity {
+                FindingSeverity::Error => "high",
+                FindingSeverity::Warning => "medium",
+                FindingSeverity::Note => "low",
+            };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        let root_str = self
+            .disk_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.root_uri.clone());
+        let mut out = json!({
+            "root": root_str,
+            "state": self.state_label,
+            "engineVersion": env!("CARGO_PKG_VERSION"),
+            "ruleCount": self.pack.rules.len() + self.pack.secret_rules.len(),
+            "indexedFiles": self.buffers.len(),
+            "counts": counts,
+        });
+        if let Some(ms) = self.last_scan_ms {
+            out["lastScanMs"] = json!(ms);
+        }
+        if let Some(msg) = &self.status_message {
+            out["message"] = json!(msg);
+        }
+        out
+    }
+
+    pub fn panel_findings_json(&self, uri_filter: Option<&str>, query: Option<&str>) -> Value {
+        let path_filter = uri_filter.and_then(|u| uri_to_repo_path(&self.root_uri, u));
+        let parsed_query = match query.map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => match parse_local_query(q) {
+                Ok(clauses) => Some(clauses),
+                Err(err) => return json!({ "findings": [], "error": err }),
+            },
+            None => None,
+        };
+
+        let mut rows = Vec::new();
+        for f in &self.last_findings {
+            if let Some(ref pf) = path_filter
+                && &f.path != pf
+            {
+                continue;
+            }
+            let category = self.rule_category(f);
+            let sev_str = match f.severity {
+                FindingSeverity::Error => "high",
+                FindingSeverity::Warning => "medium",
+                FindingSeverity::Note => "low",
+            };
+            if let Some(ref clauses) = parsed_query
+                && !matches_local_query(clauses, f, category, sev_str)
+            {
+                continue;
+            }
+
+            let cwes: Vec<Value> = f
+                .cwe_ids
+                .iter()
+                .map(|c| json!({ "id": c, "name": format!("CWE-{c}") }))
+                .collect();
+            let flow: Vec<Value> = f
+                .code_flow
+                .iter()
+                .map(|hop| {
+                    let hop_uri = self.uri_for(&hop.path);
+                    let hop_col = self
+                        .buffers
+                        .get(&hop.path)
+                        .and_then(|s| line_at_0based(s, hop.region.start_line.saturating_sub(1)))
+                        .map(|line| byte_col_to_utf16(line, hop.region.start_column))
+                        .unwrap_or_else(|| hop.region.start_column.saturating_sub(1));
+                    json!({
+                        "uri": hop_uri,
+                        "path": hop.path.as_str(),
+                        "line": hop.region.start_line.saturating_sub(1),
+                        "column": hop_col,
+                        "message": hop.message,
+                    })
+                })
+                .collect();
+            let range = span_to_lsp_range(&self.buffers, &f.path, f.region);
+            let status_str = if f.suppression.is_some() {
+                "suppressed"
+            } else {
+                "detected"
+            };
+            rows.push(json!({
+                "fingerprint": f.match_based_id,
+                "matchBasedId": f.match_based_id,
+                "title": f.message,
+                "severity": sev_str,
+                "status": status_str,
+                "accepted": false,
+                "type": category,
+                "category": category,
+                "origin": "local",
+                "provenance": "local",
+                "rule": f.rule_id.as_str(),
+                "ruleId": f.rule_id.as_str(),
+                "scanner": "fouine",
+                "path": f.path.as_str(),
+                "uri": self.uri_for(&f.path),
+                "range": range,
+                "cwes": cwes,
+                "codeFlow": flow,
+                "webUrl": ""
+            }));
+        }
+        json!({ "findings": rows })
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn wall_clock_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+fn uses_hash_comment(path: &RepoPath) -> bool {
+    let fname = path.file_name();
+    if fname == "Dockerfile"
+        || fname.starts_with("Dockerfile.")
+        || fname.ends_with(".Dockerfile")
+        || fname == "Containerfile"
+        || fname.starts_with("Containerfile.")
+        || fname == "Makefile"
+        || fname == "Jenkinsfile"
+        || fname == ".env"
+        || fname.starts_with(".env.")
+    {
+        return true;
+    }
+    matches!(
+        path.extension(),
+        Some(
+            "yaml"
+                | "yml"
+                | "tpl"
+                | "tf"
+                | "tfvars"
+                | "hcl"
+                | "py"
+                | "sh"
+                | "bash"
+                | "rb"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "properties"
+                | "dockerfile"
+        )
+    )
+}
+
+fn is_iac_path(path: &RepoPath) -> bool {
+    let fname = path.file_name();
+    if fname == "Dockerfile"
+        || fname.starts_with("Dockerfile.")
+        || fname.ends_with(".Dockerfile")
+        || fname == "Containerfile"
+        || fname.starts_with("Containerfile.")
+        || fname == "Chart.yaml"
+    {
+        return true;
+    }
+    matches!(
+        path.extension(),
+        Some("yaml" | "yml" | "tpl" | "tf" | "tfvars" | "dockerfile")
+    )
+}
+
+fn line_at_0based(src: &str, line_0: u32) -> Option<&str> {
+    src.lines().nth(line_0 as usize)
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+        end += 1;
+    }
+    &line[..end]
+}
+
+fn byte_col_to_utf16(line_text: &str, byte_col_1based: u32) -> u32 {
+    let mut target = usize::try_from(byte_col_1based.saturating_sub(1))
+        .unwrap_or(0)
+        .min(line_text.len());
+    while target > 0 && !line_text.is_char_boundary(target) {
+        target -= 1;
+    }
+    line_text[..target]
+        .chars()
+        .map(|ch| u32::try_from(ch.len_utf16()).unwrap_or(1))
+        .sum()
+}
+
+fn utf16_to_byte_col_1based(line_text: &str, utf16_col: u32) -> u32 {
+    let mut utf16_acc = 0u32;
+    let mut byte_acc = 0usize;
+    for ch in line_text.chars() {
+        if utf16_acc >= utf16_col {
+            break;
+        }
+        utf16_acc += u32::try_from(ch.len_utf16()).unwrap_or(1);
+        byte_acc += ch.len_utf8();
+    }
+    u32::try_from(byte_acc + 1).unwrap_or(u32::MAX)
+}
+
+fn span_covers(r: fouine_core::SpanRegion, line_1: u32, byte_col_1: u32) -> bool {
+    if line_1 < r.start_line || line_1 > r.end_line {
+        return false;
+    }
+    if line_1 == r.start_line && byte_col_1 < r.start_column {
+        return false;
+    }
+    if line_1 == r.end_line && r.end_column > r.start_column && byte_col_1 > r.end_column {
+        return false;
+    }
+    true
+}
+
+fn span_to_lsp_range(
+    buffers: &DetMap<RepoPath, String>,
+    path: &RepoPath,
+    region: fouine_core::SpanRegion,
+) -> LspRange {
+    let start_line_0 = region.start_line.saturating_sub(1);
+    let end_line_0 = region.end_line.saturating_sub(1);
+    let src = buffers.get(path).map(String::as_str);
+    let start_char = src
+        .and_then(|s| line_at_0based(s, start_line_0))
+        .map(|l| byte_col_to_utf16(l, region.start_column))
+        .unwrap_or_else(|| region.start_column.saturating_sub(1));
+    let end_char = src
+        .and_then(|s| line_at_0based(s, end_line_0))
+        .map(|l| byte_col_to_utf16(l, region.end_column))
+        .unwrap_or_else(|| region.end_column.saturating_sub(1));
+    LspRange {
+        start: LspPosition {
+            line: start_line_0,
+            character: start_char,
+        },
+        end: LspPosition {
+            line: end_line_0,
+            character: end_char,
+        },
     }
 }
 
@@ -417,6 +1149,17 @@ fn frontend_for(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
 }
 
 pub fn finding_to_lsp_diagnostic(root_uri: &str, f: &Finding) -> LspDiagnostic {
+    let empty_bufs = DetMap::new();
+    let empty_uris = DetMap::new();
+    finding_to_lsp_diagnostic_with_buffers(root_uri, &empty_bufs, &empty_uris, f)
+}
+
+fn finding_to_lsp_diagnostic_with_buffers(
+    root_uri: &str,
+    buffers: &DetMap<RepoPath, String>,
+    uri_overrides: &DetMap<RepoPath, String>,
+    f: &Finding,
+) -> LspDiagnostic {
     let severity = match f.severity {
         FindingSeverity::Error => 1,
         FindingSeverity::Warning => 2,
@@ -430,41 +1173,156 @@ pub fn finding_to_lsp_diagnostic(root_uri: &str, f: &Finding) -> LspDiagnostic {
     let related_information = f
         .code_flow
         .iter()
-        .map(|step| LspRelatedInfo {
-            location: LspLocation {
-                uri: format!("{}/{}", root_uri.trim_end_matches('/'), step.path.as_str()),
-                range: LspRange {
-                    start: LspPosition {
-                        line: step.region.start_line.saturating_sub(1),
-                        character: step.region.start_column.saturating_sub(1),
-                    },
-                    end: LspPosition {
-                        line: step.region.end_line.saturating_sub(1),
-                        character: step.region.end_column.saturating_sub(1),
-                    },
+        .map(|step| {
+            let uri = uri_overrides
+                .get(&step.path)
+                .cloned()
+                .unwrap_or_else(|| format!("{}/{}", root_uri.trim_end_matches('/'), step.path.as_str()));
+            LspRelatedInfo {
+                location: LspLocation {
+                    uri,
+                    range: span_to_lsp_range(buffers, &step.path, step.region),
                 },
-            },
-            message: step.message.clone(),
+                message: step.message.clone(),
+            }
         })
         .collect();
 
     LspDiagnostic {
-        range: LspRange {
-            start: LspPosition {
-                line: f.region.start_line.saturating_sub(1),
-                character: f.region.start_column.saturating_sub(1),
-            },
-            end: LspPosition {
-                line: f.region.end_line.saturating_sub(1),
-                character: f.region.end_column.saturating_sub(1),
-            },
-        },
+        range: span_to_lsp_range(buffers, &f.path, f.region),
         severity,
         code: f.rule_id.as_str().to_string(),
         source: "fouine".into(),
         message: format!("{cwe_tag}{} ({}): {}", f.rule_id, f.rule_name, f.message),
         related_information,
+        data: None,
     }
+}
+
+#[derive(Clone, Debug)]
+struct LocalQueryTerm {
+    negated: bool,
+    field: Option<String>,
+    value: String,
+}
+
+fn parse_local_query(query: &str) -> Result<Vec<Vec<LocalQueryTerm>>, String> {
+    let mut or_groups: Vec<Vec<LocalQueryTerm>> = vec![Vec::new()];
+    let tokens = tokenize_query(query)?;
+    for tok in tokens {
+        if tok.eq_ignore_ascii_case("AND") {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("OR") {
+            if or_groups.last().is_some_and(Vec::is_empty) {
+                return Err("unexpected OR in query".into());
+            }
+            or_groups.push(Vec::new());
+            continue;
+        }
+        let (negated, body) = if let Some(rest) = tok.strip_prefix('-') {
+            (true, rest)
+        } else {
+            (false, tok.as_str())
+        };
+        if body.is_empty() {
+            return Err("empty negated term".into());
+        }
+        let (field, val) = if let Some((k, v)) = body.split_once(':') {
+            let key = k.to_ascii_lowercase();
+            match key.as_str() {
+                "severity" | "type" | "category" | "file" | "path" | "rule" | "cwe" | "status" => {
+                    if v.is_empty() {
+                        return Err(format!("missing value after `{key}:`"));
+                    }
+                    (Some(key), v.to_ascii_lowercase())
+                }
+                _ => return Err(format!("unsupported filter field `{key}`")),
+            }
+        } else {
+            (None, body.to_ascii_lowercase())
+        };
+        or_groups
+            .last_mut()
+            .expect("non-empty or_groups")
+            .push(LocalQueryTerm {
+                negated,
+                field,
+                value: val,
+            });
+    }
+    if or_groups.last().is_some_and(Vec::is_empty) {
+        return Err("trailing OR in query".into());
+    }
+    Ok(or_groups)
+}
+
+fn tokenize_query(query: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in query.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in filter query".into());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn matches_local_query(
+    or_groups: &[Vec<LocalQueryTerm>],
+    f: &Finding,
+    category: &str,
+    sev_str: &str,
+) -> bool {
+    or_groups.iter().any(|group| {
+        group.iter().all(|term| {
+            let matched = match term.field.as_deref() {
+                Some("severity") => sev_str == term.value,
+                Some("type" | "category") => {
+                    category == term.value || (term.value == "code" && category == "sast")
+                }
+                Some("file" | "path") => f.path.as_str().to_ascii_lowercase().contains(&term.value),
+                Some("rule") => {
+                    f.rule_id.as_str().to_ascii_lowercase().contains(&term.value)
+                        || f.rule_name.to_ascii_lowercase().contains(&term.value)
+                }
+                Some("cwe") => {
+                    let needle = term.value.trim_start_matches("cwe-");
+                    f.cwe_ids.iter().any(|c| c.to_string() == needle)
+                }
+                Some("status") => {
+                    let st = if f.suppression.is_some() {
+                        "suppressed"
+                    } else {
+                        "detected"
+                    };
+                    st == term.value
+                }
+                _ => {
+                    f.message.to_ascii_lowercase().contains(&term.value)
+                        || f.rule_id.as_str().to_ascii_lowercase().contains(&term.value)
+                        || f.rule_name.to_ascii_lowercase().contains(&term.value)
+                        || f.path.as_str().to_ascii_lowercase().contains(&term.value)
+                }
+            };
+            if term.negated { !matched } else { matched }
+        })
+    })
 }
 
 /// Standards-compliant LSP 3.17/3.18 JSON-RPC stdio server (`fouine lsp --stdio`).
@@ -477,36 +1335,80 @@ pub fn run_stdio_server_with_pack(
     cache_dir: Option<PathBuf>,
     pack: CompiledRulePack,
 ) -> io::Result<()> {
+    run_stdio_server_with_options(LspStartOptions {
+        cache_dir,
+        pack,
+        ..Default::default()
+    })
+}
+
+/// Starts the stdio LSP server with full resolved options (`pack`, `exclude_paths`, `ignores`, `workspace_root`).
+pub fn run_stdio_server_with_options(opts: LspStartOptions) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
-    let mut state = LspServerState::new("file://", cache_dir);
-    state.pack = pack;
+    run_stdio_loop(&mut reader, &mut writer, opts)
+}
 
-    while let Some(msg) = read_lsp_message(&mut reader)? {
+fn run_stdio_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    opts: LspStartOptions,
+) -> io::Result<()> {
+    let mut state = LspServerState::new("file://", opts.cache_dir);
+    state.pack = opts.pack;
+    state.config.exclude_paths = opts.exclude_paths;
+    state.config.ignores = opts.ignores;
+    let fallback_workspace = opts.workspace_root;
+    let mut shutdown_requested = false;
+
+    while let Some(msg) = read_lsp_message(reader)? {
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();
 
         match method {
             "initialize" => {
-                if let Some(root) = msg
-                    .get("params")
-                    .and_then(|p| p.get("rootUri"))
+                let params = msg.get("params");
+                let root = params
+                    .and_then(|p| p.get("workspaceFolders"))
+                    .and_then(|wf| wf.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|f| f.get("uri"))
                     .and_then(|u| u.as_str())
-                {
-                    state.root_uri = root.to_string();
+                    .or_else(|| params.and_then(|p| p.get("rootUri")).and_then(|u| u.as_str()));
+
+                if let Some(root_uri) = root {
+                    state.root_uri = root_uri.to_string();
+                    state.disk_root = uri_to_fs_path(root_uri);
+                } else if let Some(ref ws) = fallback_workspace {
+                    let abs = fs::canonicalize(ws).unwrap_or_else(|_| ws.clone());
+                    state.root_uri = fs_path_to_uri(&abs);
+                    state.disk_root = Some(abs);
                 }
+
+                state.client_supports_snippets = client_supports_snippet_edits(params);
+
                 if let Some(req_id) = id {
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": {
                                 "capabilities": {
-                                    "textDocumentSync": 1,
-                                    "codeActionProvider": true
+                                    "positionEncoding": "utf-16",
+                                    "textDocumentSync": { "openClose": true, "change": 1 },
+                                    "hoverProvider": true,
+                                    "codeActionProvider": { "codeActionKinds": ["quickfix"] },
+                                    "experimental": {
+                                        "fouine": {
+                                            "protocol": FOUINE_LSP_PROTOCOL,
+                                            "requests": FOUINE_REQUESTS,
+                                            "engineVersion": env!("CARGO_PKG_VERSION"),
+                                            "ruleCount": state.pack.rules.len()
+                                        }
+                                    }
                                 },
                                 "serverInfo": {
                                     "name": "fouine",
@@ -517,6 +1419,18 @@ pub fn run_stdio_server_with_pack(
                     )?;
                 }
             }
+            "initialized" => {
+                if state.disk_root.is_some() {
+                    state.state_label = "starting".into();
+                    publish_status(writer, &state.local_status_json())?;
+                    let all = state.index_workspace_from_disk();
+                    for (p, diags) in all {
+                        let uri = state.uri_for(&p);
+                        publish_diagnostics(writer, &uri, &diags)?;
+                    }
+                    publish_status(writer, &state.local_status_json())?;
+                }
+            }
             "textDocument/didOpen" => {
                 if let Some(td) = msg.get("params").and_then(|p| p.get("textDocument"))
                     && let (Some(uri), Some(text)) = (
@@ -525,8 +1439,11 @@ pub fn run_stdio_server_with_pack(
                     )
                     && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
                 {
+                    state.open_buffers.insert(rp.clone());
+                    state.uri_overrides.insert(rp.clone(), uri.to_string());
                     let diags = state.did_open_or_change(rp, text.to_string());
-                    publish_diagnostics(&mut writer, uri, &diags)?;
+                    publish_diagnostics(writer, uri, &diags)?;
+                    publish_status(writer, &state.local_status_json())?;
                 }
             }
             "textDocument/didChange" => {
@@ -543,8 +1460,10 @@ pub fn run_stdio_server_with_pack(
                         .and_then(|t| t.as_str())
                     && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
                 {
+                    state.open_buffers.insert(rp.clone());
+                    state.uri_overrides.insert(rp.clone(), uri.to_string());
                     let diags = state.did_open_or_change(rp, text.to_string());
-                    publish_diagnostics(&mut writer, uri, &diags)?;
+                    publish_diagnostics(writer, uri, &diags)?;
                 }
             }
             "textDocument/didSave" => {
@@ -557,10 +1476,72 @@ pub fn run_stdio_server_with_pack(
                 {
                     let all = state.did_save(&rp);
                     for (p, diags) in all {
-                        let file_uri =
-                            format!("{}/{}", state.root_uri.trim_end_matches('/'), p.as_str());
-                        publish_diagnostics(&mut writer, &file_uri, &diags)?;
+                        let file_uri = state.uri_for(&p);
+                        publish_diagnostics(writer, &file_uri, &diags)?;
                     }
+                    publish_status(writer, &state.local_status_json())?;
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = msg
+                    .get("params")
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|t| t.get("uri"))
+                    .and_then(|u| u.as_str())
+                    && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
+                {
+                    let all = state.did_close(&rp);
+                    for (p, diags) in all {
+                        let file_uri = state.uri_for(&p);
+                        publish_diagnostics(writer, &file_uri, &diags)?;
+                    }
+                    publish_status(writer, &state.local_status_json())?;
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                if let Some(arr) = msg
+                    .get("params")
+                    .and_then(|p| p.get("changes"))
+                    .and_then(|c| c.as_array())
+                {
+                    let changes: Vec<(String, u64)> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let uri = item.get("uri").and_then(|u| u.as_str())?;
+                            let typ = item.get("type").and_then(|t| t.as_u64()).unwrap_or(2);
+                            Some((uri.to_string(), typ))
+                        })
+                        .collect();
+                    let all = state.handle_watched_files(&changes);
+                    if !all.is_empty() {
+                        for (p, diags) in all {
+                            let file_uri = state.uri_for(&p);
+                            publish_diagnostics(writer, &file_uri, &diags)?;
+                        }
+                        publish_status(writer, &state.local_status_json())?;
+                    }
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let result = msg
+                        .get("params")
+                        .and_then(|params| {
+                            let uri = params
+                                .get("textDocument")
+                                .and_then(|t| t.get("uri"))
+                                .and_then(|u| u.as_str())?;
+                            let pos = params.get("position")?;
+                            let line = pos.get("line")?.as_u64()? as u32;
+                            let character = pos.get("character")?.as_u64()? as u32;
+                            let rp = uri_to_repo_path(&state.root_uri, uri)?;
+                            Some(state.hover_at(&rp, line, character))
+                        })
+                        .unwrap_or(Value::Null);
+                    write_lsp_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                    )?;
                 }
             }
             "textDocument/codeAction" => {
@@ -578,6 +1559,12 @@ pub fn run_stdio_server_with_pack(
                             .and_then(|d| d.as_array())
                     {
                         for d in diags {
+                            let src = d.get("source").and_then(|s| s.as_str());
+                            if let Some(src) = src
+                                && src != "fouine"
+                            {
+                                continue;
+                            }
                             if let Some(code) = d.get("code").and_then(|c| c.as_str()) {
                                 let line = d
                                     .get("range")
@@ -590,24 +1577,101 @@ pub fn run_stdio_server_with_pack(
                         }
                     }
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": actions }),
                     )?;
                 }
             }
-            "shutdown" => {
+            "fouine/status" => {
                 if let Some(req_id) = id {
                     write_lsp_message(
-                        &mut writer,
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": state.local_status_json() }),
+                    )?;
+                }
+            }
+            "fouine/findings" => {
+                if let Some(req_id) = id {
+                    let params = msg.get("params");
+                    let uri = params.and_then(|p| p.get("uri")).and_then(|u| u.as_str());
+                    let query = params.and_then(|p| p.get("query")).and_then(|q| q.as_str());
+                    write_lsp_message(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": state.panel_findings_json(uri, query)
+                        }),
+                    )?;
+                }
+            }
+            "fouine/rescan" => {
+                if let Some(req_id) = id {
+                    let all = state.index_workspace_from_disk();
+                    for (p, diags) in all {
+                        let file_uri = state.uri_for(&p);
+                        publish_diagnostics(writer, &file_uri, &diags)?;
+                    }
+                    let status = state.local_status_json();
+                    publish_status(writer, &status)?;
+                    write_lsp_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": status }),
+                    )?;
+                }
+            }
+            "shutdown" => {
+                shutdown_requested = true;
+                if let Some(req_id) = id {
+                    write_lsp_message(
+                        writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": null }),
                     )?;
                 }
             }
-            "exit" => break,
-            _ => {}
+            "exit" => {
+                let _ = shutdown_requested;
+                break;
+            }
+            _ => {
+                if let Some(req_id) = id
+                    && !method.starts_with("$/")
+                {
+                    write_lsp_message(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("Method not found: {method}")
+                            }
+                        }),
+                    )?;
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn client_supports_snippet_edits(params: Option<&Value>) -> bool {
+    let Some(ws_edit) = params
+        .and_then(|p| p.get("capabilities"))
+        .and_then(|c| c.get("workspace"))
+        .and_then(|w| w.get("workspaceEdit"))
+    else {
+        return false;
+    };
+    let doc_changes = ws_edit
+        .get("documentChanges")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let snippet_support = ws_edit
+        .get("snippetEditSupport")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    doc_changes && snippet_support
 }
 
 /// Hard 16 MiB cap on incoming JSON-RPC messages and 8 KiB per header line to prevent OOM DoS.
@@ -687,6 +1751,32 @@ fn percent_decode_uri_path(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn uri_to_fs_path(uri: &str) -> Option<PathBuf> {
+    let decoded = percent_decode_uri_path(uri)?;
+    let rest = decoded.strip_prefix("file://")?;
+    if rest.is_empty() || rest == "/" {
+        return None;
+    }
+    // Handle Windows drive URI (`file:///C:/...` -> `C:/...`).
+    let path_str = if rest.starts_with('/')
+        && rest.as_bytes().get(2).is_some_and(|b| *b == b':')
+    {
+        &rest[1..]
+    } else {
+        rest
+    };
+    Some(PathBuf::from(path_str))
+}
+
+fn fs_path_to_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
 fn uri_to_repo_path(root_uri: &str, uri: &str) -> Option<RepoPath> {
     let decoded_root = percent_decode_uri_path(root_uri.trim_end_matches('/'))?;
     let decoded_uri = percent_decode_uri_path(uri)?;
@@ -712,6 +1802,17 @@ fn publish_diagnostics(
                 "uri": uri,
                 "diagnostics": diags
             }
+        }),
+    )
+}
+
+fn publish_status(writer: &mut impl Write, status: &Value) -> io::Result<()> {
+    write_lsp_message(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "fouine/statusChanged",
+            "params": status
         }),
     )
 }
@@ -786,21 +1887,35 @@ mod tests {
 
     use super::*;
 
+    fn frame_messages(msgs: &[Value]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for m in msgs {
+            write_lsp_message(&mut out, m).unwrap();
+        }
+        out
+    }
+
+    fn parse_framed_messages(raw: &[u8]) -> Vec<Value> {
+        let mut cursor = Cursor::new(raw);
+        let mut out = Vec::new();
+        while let Some(msg) = read_lsp_message(&mut cursor).unwrap() {
+            out.push(msg);
+        }
+        out
+    }
+
     #[test]
     fn lsp_message_reader_enforces_size_cap_case_insensitivity_and_rejects_trailing_garbage() {
-        // 1. Oversized Content-Length must fail before allocating!
         let oversized = b"Content-Length: 99999999999\r\n\r\n{}";
         let err = read_lsp_message(&mut Cursor::new(oversized)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // 2. Lowercase `content-length:` header is accepted per HTTP/LSP spec.
         let valid_lower = b"content-length: 19\r\n\r\n{\"jsonrpc\":\"2.0\"}\r\n";
         let parsed = read_lsp_message(&mut Cursor::new(valid_lower))
             .unwrap()
             .unwrap();
         assert_eq!(parsed["jsonrpc"], "2.0");
 
-        // 3. Trailing garbage inside declared Content-Length body (`{"a":1}garbage`) is rejected!
         let smuggled = b"Content-Length: 14\r\n\r\n{\"a\":1}garbage";
         let err = read_lsp_message(&mut Cursor::new(smuggled)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -822,5 +1937,153 @@ mod tests {
         assert_eq!(edit.old_end_position.row, 1);
         assert_eq!(edit.new_end_position.row, 1);
         assert!(edit.new_end_byte > edit.old_end_byte);
+    }
+
+    #[test]
+    fn utf16_column_conversion_handles_multibyte_chars() {
+        // "🦀" is 4 UTF-8 bytes and 2 UTF-16 code units.
+        let line = "let x = \"🦀\"; eval(y);";
+        // Byte index of `eval` is 15 (1-based col 16).
+        let eval_byte_idx = line.find("eval").unwrap();
+        let utf16 = byte_col_to_utf16(line, (eval_byte_idx + 1) as u32);
+        // `let x = "` (9) + `🦀` (2 UTF-16) + `"; ` (3) = 14 UTF-16 code units (vs 16 UTF-8 bytes).
+        assert_eq!(utf16, 14);
+        assert_eq!(utf16_to_byte_col_1based(line, 14), (eval_byte_idx + 1) as u32);
+    }
+
+    #[test]
+    fn cst_rules_and_iac_rules_fire_on_did_open_or_change() {
+        let mut lsp = LspServerState::new("file:///repo", None);
+        // Python CST rule FP502 (yaml.load)
+        let py = RepoPath::new("app.py").unwrap();
+        let diags = lsp.did_open_or_change(py, "import yaml\ndata = yaml.load(raw)\n".into());
+        assert!(
+            diags.iter().any(|d| d.code == "FP502"),
+            "expected FP502 CST rule on did_open_or_change, got {diags:?}"
+        );
+        assert_eq!(
+            diags.iter().find(|d| d.code == "FP502").unwrap().data.as_ref().unwrap().category,
+            "sast"
+        );
+
+        // Dockerfile IaC rule fires immediately on did_open_or_change
+        let df = RepoPath::new("Dockerfile").unwrap();
+        let df_diags = lsp.did_open_or_change(df, "FROM ubuntu:latest\nRUN id\n".into());
+        assert!(
+            !df_diags.is_empty(),
+            "expected Dockerfile IaC diagnostic on did_open_or_change"
+        );
+        assert_eq!(df_diags[0].data.as_ref().unwrap().category, "iac");
+    }
+
+    #[test]
+    fn code_action_handles_dockerfile_indentation_and_snippet_capabilities() {
+        let mut lsp = LspServerState::new("file:///repo", None);
+        let df = RepoPath::new("Dockerfile").unwrap();
+        lsp.buffers.insert(df.clone(), "  FROM ubuntu:latest\n".into());
+
+        // 3.17 fallback (no snippetEditSupport): plain text without ${1:reason}
+        lsp.client_supports_snippets = false;
+        let plain = lsp.suppression_code_action(&df, "FD001", 0);
+        let text = plain["edit"]["changes"]["file:///repo/Dockerfile"][0]["newText"]
+            .as_str()
+            .unwrap();
+        assert_eq!(text, "  # nosec FD001 -- justification\n");
+
+        // 3.18 snippet edit
+        lsp.client_supports_snippets = true;
+        let snip = lsp.suppression_code_action(&df, "FD001", 0);
+        let edit = &snip["edit"]["documentChanges"][0]["edits"][0];
+        assert_eq!(edit["snippet"]["kind"], "snippet");
+        assert_eq!(edit["snippet"]["value"], "  # nosec FD001 -- ${1:reason}\n");
+    }
+
+    #[test]
+    fn stdio_loop_handles_initialize_hover_didclose_fouine_endpoints_and_method_not_found() {
+        let tmp = std::env::temp_dir().join("fouine-lsp-test-ws");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("app.py"),
+            "import yaml\ndef load_it(raw):\n    return yaml.load(raw)\n",
+        )
+        .unwrap();
+
+        let root_uri = fs_path_to_uri(&tmp);
+        let file_uri = format!("{root_uri}/app.py");
+
+        let input = frame_messages(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "workspaceFolders": [{ "uri": root_uri, "name": "ws" }],
+                    "capabilities": {
+                        "workspace": { "workspaceEdit": { "documentChanges": true, "snippetEditSupport": true } }
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "fouine/status" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "fouine/findings",
+                "params": { "query": "severity:medium OR rule:FP502" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": file_uri },
+                    "position": { "line": 2, "character": 12 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "unknown/method"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didClose",
+                "params": { "textDocument": { "uri": file_uri } }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "fouine/rescan" }),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown" }),
+            json!({ "jsonrpc": "2.0", "method": "exit" }),
+        ]);
+
+        let mut output = Vec::new();
+        run_stdio_loop(&mut Cursor::new(input), &mut output, LspStartOptions::default()).unwrap();
+        let msgs = parse_framed_messages(&output);
+
+        let init = msgs.iter().find(|m| m["id"] == 1).unwrap();
+        assert_eq!(init["result"]["capabilities"]["experimental"]["fouine"]["protocol"], 1);
+        assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+
+        let st = msgs.iter().find(|m| m["id"] == 2).unwrap();
+        assert_eq!(st["result"]["state"], "ready");
+        assert!(st["result"]["ruleCount"].as_u64().unwrap() >= 100);
+
+        let findings = msgs.iter().find(|m| m["id"] == 3).unwrap();
+        let arr = findings["result"]["findings"].as_array().unwrap();
+        assert!(!arr.is_empty());
+        assert_eq!(arr[0]["origin"], "local");
+        assert_eq!(arr[0]["rule"], "FP502");
+
+        let hover = msgs.iter().find(|m| m["id"] == 4).unwrap();
+        let md = hover["result"]["contents"]["value"].as_str().unwrap();
+        assert!(md.contains("FP502"));
+
+        let unknown = msgs.iter().find(|m| m["id"] == 5).unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+
+        let rescan = msgs.iter().find(|m| m["id"] == 6).unwrap();
+        assert_eq!(rescan["result"]["state"], "ready");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

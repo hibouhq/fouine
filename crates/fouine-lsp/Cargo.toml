@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+fouine-cache.workspace = true
 fouine-core.workspace = true
 fouine-iac.workspace = true
 fouine-ir.workspace = true

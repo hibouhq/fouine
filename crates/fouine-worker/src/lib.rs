@@ -272,7 +272,11 @@ fn collect_single_file_path(
         return;
     };
     if is_supported_file(&repo_path) {
-        out.push((repo_path, path.to_path_buf()));
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() <= 2 * 1024 * 1024
+        {
+            out.push((repo_path, path.to_path_buf()));
+        }
     }
 }
 
@@ -349,6 +353,10 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
         || fname == "Containerfile"
         || fname.starts_with("Containerfile.")
         || fname == "Chart.yaml"
+        || fname == "Makefile"
+        || fname == "Jenkinsfile"
+        || fname == ".env"
+        || fname.starts_with(".env.")
     {
         return true;
     }
@@ -371,6 +379,19 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
                 | "tpl"
                 | "tf"
                 | "tfvars"
+                | "json"
+                | "toml"
+                | "properties"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "sh"
+                | "bash"
+                | "ps1"
+                | "rb"
+                | "php"
+                | "cs"
+                | "sql"
         )
     )
 }
@@ -523,6 +544,9 @@ pub fn scan_workspace_in_memory(
         &pack.taint_specs,
         &ast_meta,
     );
+    for (p, src) in normalized_files {
+        findings.extend(pack.scan_secrets_as_findings(p.as_str(), src));
+    }
     apply_repo_ignores(
         &mut findings,
         &config.ignores,
