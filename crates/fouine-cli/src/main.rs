@@ -527,7 +527,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             eprintln!(
                 "fouine: scanned {} units ({} code: {} recomputed, {} cached; {} iac) | summaries: {} cached, {} recomputed, {} early-cutoff | {} active findings ({} suppressed) | {} ({})",
-                out.units.len(),
+                out.total_units,
                 code_units,
                 out.recomputed_units,
                 out.cached_units,

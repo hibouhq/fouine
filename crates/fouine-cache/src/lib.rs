@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use fouine_core::{CallableId, ContentDigest, DetMap, RepoPath};
-use fouine_ir::{CallableSummary, UnitFacts};
+use fouine_ir::{AstFindingCandidate, CallableSummary, UnitFacts};
 use fouine_taint::SummaryCache;
 
 pub mod oci;
@@ -551,13 +551,24 @@ pub(crate) fn encode_ref_segment(ref_or_sha: &str) -> Result<String, CacheError>
     Ok(encoded)
 }
 
-/// Content-addressed local packfile store + typed UnitFacts/Summary cache (`ADR-006`).
+/// Cached file-stat fingerprint (`3.1`): avoids reading unchanged files from disk on warm scans.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StatEntry {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+    pub content_hash: [u8; 32],
+}
+
+/// Content-addressed local packfile store + typed UnitFacts/Summary/CST/IaC/Snapshot cache (`ADR-006`).
 #[derive(Debug)]
 pub struct LocalCas {
     root: PathBuf,
     summary_mem: Mutex<DetMap<ContentDigest, CallableSummary>>,
     unit_mem: Mutex<DetMap<ContentDigest, UnitFacts>>,
+    cst_mem: Mutex<DetMap<ContentDigest, Vec<AstFindingCandidate>>>,
     hydrated: std::sync::atomic::AtomicBool,
+    cst_hydrated: std::sync::atomic::AtomicBool,
 }
 
 impl LocalCas {
@@ -566,7 +577,9 @@ impl LocalCas {
             root: root.into(),
             summary_mem: Mutex::new(DetMap::new()),
             unit_mem: Mutex::new(DetMap::new()),
+            cst_mem: Mutex::new(DetMap::new()),
             hydrated: std::sync::atomic::AtomicBool::new(false),
+            cst_hydrated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -799,6 +812,163 @@ impl LocalCas {
             format!("{}\n{}\n", pack_hash.to_hex(), obj_digest.to_hex()),
         )?;
         Ok(Some(pack_hash))
+    }
+
+    fn write_zst_blob_atomic(&self, path: &Path, raw: &[u8]) -> Result<(), CacheError> {
+        let compressed = zstd::bulk::compress(raw, 3)
+            .map_err(|e| CacheError::Http(format!("zstd compress error: {e}")))?;
+        let hash = blake3::hash(&compressed);
+        let mut framed = Vec::with_capacity(compressed.len() + 32);
+        framed.extend_from_slice(&compressed);
+        framed.extend_from_slice(hash.as_bytes());
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(err) = fs::write(&tmp, &framed) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CacheError::Io(err));
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CacheError::Io(err));
+        }
+        Ok(())
+    }
+
+    fn read_zst_blob_verified(&self, path: &Path) -> Option<Vec<u8>> {
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() < 32 {
+            return None;
+        }
+        let (body, footer) = bytes.split_at(bytes.len() - 32);
+        if blake3::hash(body).as_bytes() != footer {
+            return None;
+        }
+        zstd::stream::decode_all(body).ok()
+    }
+
+    /// Loads the local file-stat fingerprint cache (`3.1`).
+    pub fn load_stat_cache(&self) -> DetMap<String, StatEntry> {
+        let path = self.root.join("stat_index.zst");
+        self.read_zst_blob_verified(&path)
+            .and_then(|raw| rmp_serde::from_slice::<Vec<(String, StatEntry)>>(&raw).ok())
+            .map(|pairs| pairs.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Atomically persists the file-stat fingerprint cache (`3.1`).
+    pub fn save_stat_cache(&self, map: &DetMap<String, StatEntry>) -> Result<(), CacheError> {
+        let pairs: Vec<(&String, &StatEntry)> = map.iter().collect();
+        let raw = rmp_serde::to_vec(&pairs)
+            .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+        self.write_zst_blob_atomic(&self.root.join("stat_index.zst"), &raw)
+    }
+
+    /// Looks up a compact Merkle-keyed full workspace scan snapshot (`3.2`).
+    pub fn get_workspace_snapshot(&self, key: ContentDigest) -> Option<Vec<u8>> {
+        let hex = key.to_hex();
+        let path = self
+            .root
+            .join("snapshots")
+            .join(&hex[..2])
+            .join(format!("{hex}.zst"));
+        self.read_zst_blob_verified(&path)
+    }
+
+    /// Stores a compact Merkle-keyed full workspace scan snapshot (`3.2`).
+    pub fn put_workspace_snapshot(
+        &self,
+        key: ContentDigest,
+        payload: &[u8],
+    ) -> Result<(), CacheError> {
+        let hex = key.to_hex();
+        let path = self
+            .root
+            .join("snapshots")
+            .join(&hex[..2])
+            .join(format!("{hex}.zst"));
+        self.write_zst_blob_atomic(&path, payload)
+    }
+
+    /// Looks up cached evaluated IaC `UnitFacts` keyed by `(engine, rpack, sorted iac inputs)` (`3.3`).
+    pub fn get_iac_units(&self, key: ContentDigest) -> Option<Vec<UnitFacts>> {
+        let hex = key.to_hex();
+        let path = self
+            .root
+            .join("iac")
+            .join(&hex[..2])
+            .join(format!("{hex}.zst"));
+        let raw = self.read_zst_blob_verified(&path)?;
+        rmp_serde::from_slice(&raw).ok()
+    }
+
+    /// Persists evaluated IaC `UnitFacts` keyed by `(engine, rpack, sorted iac inputs)` (`3.3`).
+    pub fn put_iac_units(&self, key: ContentDigest, units: &[UnitFacts]) -> Result<(), CacheError> {
+        let raw = rmp_serde::to_vec(units)
+            .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+        let hex = key.to_hex();
+        let path = self
+            .root
+            .join("iac")
+            .join(&hex[..2])
+            .join(format!("{hex}.zst"));
+        self.write_zst_blob_atomic(&path, &raw)
+    }
+
+    fn ensure_cst_hydrated(&self) {
+        if self.cst_hydrated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let path = self.root.join("cst/latest.zst");
+        if let Some(raw) = self.read_zst_blob_verified(&path)
+            && let Ok(pairs) =
+                rmp_serde::from_slice::<Vec<(ContentDigest, Vec<AstFindingCandidate>)>>(&raw)
+        {
+            let mut guard = self.cst_mem.lock().expect("cst_mem lock");
+            for (k, v) in pairs {
+                guard.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    /// Looks up cached per-unit CST findings (`3.2`).
+    pub fn get_cst_findings(&self, key: ContentDigest) -> Option<Vec<AstFindingCandidate>> {
+        self.ensure_cst_hydrated();
+        self.cst_mem
+            .lock()
+            .expect("cst_mem lock")
+            .get(&key)
+            .cloned()
+    }
+
+    /// Records per-unit CST findings in memory (`3.2`).
+    pub fn put_cst_findings(&self, key: ContentDigest, findings: Vec<AstFindingCandidate>) {
+        self.ensure_cst_hydrated();
+        self.cst_mem
+            .lock()
+            .expect("cst_mem lock")
+            .insert(key, findings);
+    }
+
+    /// Atomically flushes the per-unit CST finding cache (`3.2`).
+    pub fn flush_cst_pack(&self) -> Result<(), CacheError> {
+        self.ensure_cst_hydrated();
+        let guard = self.cst_mem.lock().expect("cst_mem lock");
+        if guard.is_empty() {
+            return Ok(());
+        }
+        let pairs: Vec<(ContentDigest, &Vec<AstFindingCandidate>)> =
+            guard.iter().map(|(k, v)| (*k, v)).collect();
+        let raw = rmp_serde::to_vec(&pairs)
+            .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+        drop(guard);
+        self.write_zst_blob_atomic(&self.root.join("cst/latest.zst"), &raw)
     }
 
     pub fn save_manifest(

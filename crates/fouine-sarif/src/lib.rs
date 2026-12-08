@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use fouine_core::{ContentDigest, DetMap, DetSet, RepoPath, SkipReason};
 use fouine_taint::{Finding, FindingSeverity};
@@ -256,7 +256,7 @@ pub struct Message {
 }
 
 /// Structured notification input for `SarifLog::from_scan`.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum ScanNotification {
     FileSkipped {
         path: RepoPath,

@@ -4,12 +4,13 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::UNIX_EPOCH,
 };
 
-use fouine_cache::{CacheManifest, LocalCas};
+use fouine_cache::{CacheManifest, LocalCas, StatEntry};
 use fouine_core::{ContentDigest, DetMap, FuelLimits, RepoPath, normalize_newlines};
 use fouine_iac::analyze_iac_workspace;
-use fouine_ir::{ExtractionInput, LanguageFrontend, UnitFacts};
+use fouine_ir::{AstFindingCandidate, ExtractionInput, LanguageFrontend, UnitFacts};
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
 use fouine_lang_python::PythonFrontend;
@@ -24,6 +25,7 @@ use fouine_taint::{
     Finding, NoopSummaryCache, SummaryCache, SummarySolveStats, SymbolGraph,
     solve_taint_summaries_with_jobs, stitch_findings,
 };
+use serde::{Deserialize, Serialize};
 
 pub const ENGINE_IR_VERSION: &str = "fouine.ir.v1";
 
@@ -74,9 +76,20 @@ pub struct ScanOutput {
     pub notifications: Vec<ScanNotification>,
     pub units: Vec<UnitFacts>,
     pub stats: SummarySolveStats,
+    pub total_units: usize,
     pub recomputed_units: usize,
     pub cached_units: usize,
     pub iac_units: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedWorkspaceScan {
+    findings: Vec<Finding>,
+    notifications: Vec<ScanNotification>,
+    total_units: usize,
+    code_units: usize,
+    iac_units: usize,
+    total_sccs: usize,
 }
 
 /// Deterministic shard assignment (`ADR-006 §3.1`): balances byte volume across `shard_total`
@@ -95,18 +108,18 @@ pub fn load_workspace_files(root: &Path) -> io::Result<DetMap<RepoPath, String>>
     load_workspace_files_filtered(root, &[], &[])
 }
 
-/// Loads eligible files under `root` restricted to optional `targets` and excluding `exclude_globs`
-/// (`ADR-014 §4.5` multi-target `-- <targets...>` + repeatable `--exclude=<glob>`).
-pub fn load_workspace_files_filtered(
+/// Collects eligible `(RepoPath, PathBuf)` entries under `root` respecting `.gitignore` / `.fouineignore`
+/// and `exclude_globs`, without reading file contents (`3.1` `StatCache` fast path).
+fn collect_workspace_file_paths(
     root: &Path,
     targets: &[PathBuf],
     exclude_globs: &[String],
-) -> io::Result<DetMap<RepoPath, String>> {
-    let mut out = DetMap::new();
+) -> io::Result<Vec<(RepoPath, PathBuf)>> {
+    let mut out = Vec::new();
     let mut ignore_rules = Vec::new();
     load_ignore_files_in_dir(root, root, &mut ignore_rules);
     if targets.is_empty() {
-        walk_dir(root, root, exclude_globs, &ignore_rules, &mut out)?;
+        walk_dir_paths(root, root, exclude_globs, &ignore_rules, &mut out)?;
         return Ok(out);
     }
 
@@ -117,12 +130,34 @@ pub fn load_workspace_files_filtered(
             root.join(target)
         };
         if abs.is_dir() {
-            walk_dir(root, &abs, exclude_globs, &ignore_rules, &mut out)?;
+            walk_dir_paths(root, &abs, exclude_globs, &ignore_rules, &mut out)?;
         } else if abs.is_file() {
-            load_single_file(root, &abs, exclude_globs, &ignore_rules, &mut out);
+            collect_single_file_path(root, &abs, exclude_globs, &ignore_rules, &mut out);
         }
     }
     Ok(out)
+}
+
+/// Loads eligible files under `root` restricted to optional `targets` and excluding `exclude_globs`
+/// (`ADR-014 §4.5` multi-target `-- <targets...>` + repeatable `--exclude=<glob>`).
+pub fn load_workspace_files_filtered(
+    root: &Path,
+    targets: &[PathBuf],
+    exclude_globs: &[String],
+) -> io::Result<DetMap<RepoPath, String>> {
+    use rayon::prelude::*;
+
+    let paths = collect_workspace_file_paths(root, targets, exclude_globs)?;
+    let loaded: Vec<(RepoPath, String)> = paths
+        .into_par_iter()
+        .filter_map(|(repo_path, abs_path)| {
+            let raw = fs::read(&abs_path).ok()?;
+            let normalized = normalize_newlines(&raw);
+            let text = String::from_utf8(normalized).ok()?;
+            Some((repo_path, text))
+        })
+        .collect();
+    Ok(loaded.into_iter().collect())
 }
 
 #[derive(Clone, Debug)]
@@ -215,12 +250,12 @@ fn is_ignored_by_rules(rel_path: &str, is_dir: bool, rules: &[IgnoreRule]) -> bo
     ignored
 }
 
-fn load_single_file(
+fn collect_single_file_path(
     root: &Path,
     path: &Path,
     exclude_globs: &[String],
     ignore_rules: &[IgnoreRule],
-    out: &mut DetMap<RepoPath, String>,
+    out: &mut Vec<(RepoPath, PathBuf)>,
 ) {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name == ".fouine.yaml" {
@@ -236,22 +271,17 @@ fn load_single_file(
     let Ok(repo_path) = RepoPath::new(rel_str) else {
         return;
     };
-    if is_supported_file(&repo_path)
-        && let Ok(raw) = fs::read(path)
-    {
-        let normalized = normalize_newlines(&raw);
-        if let Ok(text) = String::from_utf8(normalized) {
-            out.insert(repo_path, text);
-        }
+    if is_supported_file(&repo_path) {
+        out.push((repo_path, path.to_path_buf()));
     }
 }
 
-fn walk_dir(
+fn walk_dir_paths(
     root: &Path,
     dir: &Path,
     exclude_globs: &[String],
     inherited_ignores: &[IgnoreRule],
-    out: &mut DetMap<RepoPath, String>,
+    out: &mut Vec<(RepoPath, PathBuf)>,
 ) -> io::Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -303,9 +333,9 @@ fn walk_dir(
             {
                 continue;
             }
-            walk_dir(root, &path, exclude_globs, active_ignores, out)?;
+            walk_dir_paths(root, &path, exclude_globs, active_ignores, out)?;
         } else if path.is_file() {
-            load_single_file(root, &path, exclude_globs, active_ignores, out);
+            collect_single_file_path(root, &path, exclude_globs, active_ignores, out);
         }
     }
     Ok(())
@@ -409,9 +439,14 @@ pub fn scan_workspace_in_memory(
         extract_code_units(normalized_files, pack, config, local_cas.as_ref());
 
     let known_ids = pack.known_rule_ids();
-    let mut iac_units = analyze_iac_workspace(normalized_files, config.limits, Some(&known_ids));
+    let mut iac_units = extract_or_load_iac_units(
+        normalized_files,
+        pack,
+        config,
+        &known_ids,
+        local_cas.as_ref(),
+    );
     let iac_units_count = iac_units.len();
-    pack.evaluate_iac_graph_rules(&mut iac_units);
     units.append(&mut iac_units);
     apply_cst_rules_to_units(
         &mut units,
@@ -419,6 +454,7 @@ pub fn scan_workspace_in_memory(
         pack,
         config.debug_disable_prefilter,
         config.budget.jobs.max(1),
+        local_cas.as_ref(),
     );
     units.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -548,26 +584,27 @@ pub fn scan_workspace_in_memory(
         execution_successful: true,
     });
 
+    let total_units = units.len();
     ScanOutput {
         sarif,
         findings,
         notifications,
         units,
         stats: solved.stats,
+        total_units,
         recomputed_units,
         cached_units,
         iac_units: iac_units_count,
     }
 }
 
-/// Scans a directory on disk using `load_workspace_files_filtered` + `scan_workspace_in_memory`.
+/// Scans a directory on disk using `StatCache` + `WorkspaceSnapshot` fast path when caching is enabled.
 pub fn scan_directory(
     root: &Path,
     pack: &CompiledRulePack,
     config: &ScanConfig,
 ) -> io::Result<ScanOutput> {
-    let files = load_workspace_files_filtered(root, &[], &config.exclude_paths)?;
-    Ok(scan_workspace_in_memory(&files, pack, config))
+    scan_disk_with_fast_path(root, &[], pack, config)
 }
 
 /// Scans one or more target paths relative to `root` (`fouine scan -- <targets...>`).
@@ -577,8 +614,246 @@ pub fn scan_targets(
     pack: &CompiledRulePack,
     config: &ScanConfig,
 ) -> io::Result<ScanOutput> {
-    let files = load_workspace_files_filtered(root, targets, &config.exclude_paths)?;
-    Ok(scan_workspace_in_memory(&files, pack, config))
+    scan_disk_with_fast_path(root, targets, pack, config)
+}
+
+fn scan_disk_with_fast_path(
+    root: &Path,
+    targets: &[PathBuf],
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+) -> io::Result<ScanOutput> {
+    use rayon::prelude::*;
+
+    let Some(cache_dir) = config.cache_dir.as_ref() else {
+        let files = load_workspace_files_filtered(root, targets, &config.exclude_paths)?;
+        return Ok(scan_workspace_in_memory(&files, pack, config));
+    };
+
+    let cas = LocalCas::new(cache_dir);
+    let entries = collect_workspace_file_paths(root, targets, &config.exclude_paths)?;
+    let mut stat_cache = cas.load_stat_cache();
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    // Parallel stat pass: unchanged files reuse their cached BLAKE3 hash without opening the file!
+    struct FileCheck {
+        repo_path: RepoPath,
+        abs_path: PathBuf,
+        stat_key: String,
+        content_hash: [u8; 32],
+        new_stat: Option<StatEntry>,
+        loaded_text: Option<String>,
+    }
+
+    let checked: Vec<FileCheck> = entries
+        .into_par_iter()
+        .filter_map(|(repo_path, abs_path)| {
+            let meta = fs::metadata(&abs_path).ok()?;
+            let len = meta.len();
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            let stat_key = format!("{}::{}", canonical_root.display(), repo_path.as_str());
+
+            if let Some(prev) = stat_cache.get(&stat_key)
+                && prev.mtime_secs == mtime_secs
+                && prev.mtime_nanos == mtime_nanos
+                && prev.len == len
+            {
+                return Some(FileCheck {
+                    repo_path,
+                    abs_path,
+                    stat_key,
+                    content_hash: prev.content_hash,
+                    new_stat: None,
+                    loaded_text: None,
+                });
+            }
+
+            let raw = fs::read(&abs_path).ok()?;
+            let normalized = normalize_newlines(&raw);
+            let text = String::from_utf8(normalized).ok()?;
+            let content_hash =
+                *ContentDigest::hash("fouine.file.v1", &[text.as_bytes()]).as_bytes();
+            let new_stat = Some(StatEntry {
+                mtime_secs,
+                mtime_nanos,
+                len,
+                content_hash,
+            });
+            Some(FileCheck {
+                repo_path,
+                abs_path,
+                stat_key,
+                content_hash,
+                new_stat,
+                loaded_text: Some(text),
+            })
+        })
+        .collect();
+
+    let mut stat_dirty = false;
+    let mut tree_entries: Vec<(RepoPath, [u8; 32])> = Vec::with_capacity(checked.len());
+    for item in &checked {
+        tree_entries.push((item.repo_path.clone(), item.content_hash));
+        if let Some(ref st) = item.new_stat {
+            stat_cache.insert(item.stat_key.clone(), st.clone());
+            stat_dirty = true;
+        }
+    }
+    tree_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let snapshot_key = compute_workspace_snapshot_key(&tree_entries, pack, config);
+    if let Some(raw) = cas.get_workspace_snapshot(snapshot_key)
+        && let Ok(snap) = serde_json::from_slice::<CachedWorkspaceScan>(&raw)
+    {
+        if stat_dirty {
+            let _ = cas.save_stat_cache(&stat_cache);
+        }
+        let coverage = HibouCoverage {
+            mode: "incremental-equivalent".into(),
+            effective_scope: "full".into(),
+            base_commit_sha: config.base_commit_sha.clone(),
+            base_manifest_digest: None,
+            rulepack_digest: format!("blake3:{}", pack.rpack_digest.to_hex()),
+            total_units: snap.total_units,
+            recomputed_units: 0,
+            recomputed_sccs: 0,
+            early_cutoff_hits: snap.total_sccs,
+            excluded_paths: config.exclude_paths.clone(),
+        };
+        let sarif = SarifLog::from_scan(&SarifBuildInput {
+            engine_version: &config.engine_version,
+            engine_digest: engine_digest(),
+            rulepack_digest: pack.rpack_digest,
+            rulepacks: &config.rulepacks,
+            findings: &snap.findings,
+            notifications: &snap.notifications,
+            coverage,
+            execution_successful: true,
+        });
+        return Ok(ScanOutput {
+            sarif,
+            findings: snap.findings,
+            notifications: snap.notifications,
+            units: Vec::new(),
+            stats: SummarySolveStats {
+                total_sccs: snap.total_sccs,
+                recomputed_sccs: 0,
+                cache_hits: snap.total_sccs,
+                early_cutoff_hits: snap.total_sccs,
+            },
+            total_units: snap.total_units,
+            recomputed_units: 0,
+            cached_units: snap.code_units,
+            iac_units: snap.iac_units,
+        });
+    }
+
+    // Snapshot miss: read any remaining stat-hit files in parallel and run incremental Stage 1+2.
+    let loaded_files: Vec<(RepoPath, String)> = checked
+        .into_par_iter()
+        .filter_map(|item| {
+            if let Some(text) = item.loaded_text {
+                return Some((item.repo_path, text));
+            }
+            let raw = fs::read(&item.abs_path).ok()?;
+            let normalized = normalize_newlines(&raw);
+            let text = String::from_utf8(normalized).ok()?;
+            Some((item.repo_path, text))
+        })
+        .collect();
+    let files: DetMap<RepoPath, String> = loaded_files.into_iter().collect();
+
+    let out = scan_workspace_in_memory(&files, pack, config);
+    let snap = CachedWorkspaceScan {
+        findings: out.findings.clone(),
+        notifications: out.notifications.clone(),
+        total_units: out.total_units,
+        code_units: out.recomputed_units + out.cached_units,
+        iac_units: out.iac_units,
+        total_sccs: out.stats.total_sccs,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        let _ = cas.put_workspace_snapshot(snapshot_key, &bytes);
+    }
+    if stat_dirty {
+        let _ = cas.save_stat_cache(&stat_cache);
+    }
+    Ok(out)
+}
+
+fn compute_workspace_snapshot_key(
+    sorted_files: &[(RepoPath, [u8; 32])],
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+) -> ContentDigest {
+    let mut buf = Vec::with_capacity(sorted_files.len() * 64 + 512);
+    buf.extend_from_slice(engine_digest().as_bytes());
+    buf.extend_from_slice(pack.rpack_digest.as_bytes());
+    buf.push(u8::from(config.debug_disable_prefilter));
+    if let Ok(cfg_bytes) = serde_json::to_vec(&(
+        &config.engine_version,
+        &config.base_commit_sha,
+        &config.exclude_paths,
+        &config.ignores,
+        &config.reference_date,
+        &config.rulepacks,
+        &config.extra_notifications,
+    )) {
+        buf.extend_from_slice(&cfg_bytes);
+    }
+    if let Some(ref scip_path) = config.scip_index
+        && let Ok(scip_bytes) = fs::read(scip_path)
+    {
+        buf.extend_from_slice(ContentDigest::hash("fouine.scip.v1", &[&scip_bytes]).as_bytes());
+    }
+    for (path, hash) in sorted_files {
+        buf.extend_from_slice(path.as_str().as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(hash);
+    }
+    ContentDigest::hash("fouine.workspace.snapshot.v1", &[&buf])
+}
+
+fn extract_or_load_iac_units(
+    files: &DetMap<RepoPath, String>,
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+    known_ids: &fouine_core::DetSet<String>,
+    cas: Option<&LocalCas>,
+) -> Vec<UnitFacts> {
+    let iac_key = cas.map(|_| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(engine_digest().as_bytes());
+        buf.extend_from_slice(pack.rpack_digest.as_bytes());
+        for (path, src) in files {
+            if frontend_for_path(path).is_none() {
+                buf.extend_from_slice(path.as_str().as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(
+                    ContentDigest::hash("fouine.file.v1", &[src.as_bytes()]).as_bytes(),
+                );
+            }
+        }
+        ContentDigest::hash("fouine.iac.workspace.v1", &[&buf])
+    });
+
+    if let (Some(cas), Some(key)) = (cas, iac_key)
+        && let Some(hit) = cas.get_iac_units(key)
+    {
+        return hit;
+    }
+
+    let mut iac_units = analyze_iac_workspace(files, config.limits, Some(known_ids));
+    pack.evaluate_iac_graph_rules(&mut iac_units);
+    if let (Some(cas), Some(key)) = (cas, iac_key) {
+        let _ = cas.put_iac_units(key, &iac_units);
+    }
+    iac_units
 }
 
 fn extract_code_units(
@@ -700,8 +975,10 @@ fn apply_cst_rules_to_units(
     pack: &CompiledRulePack,
     disable_prefilter: bool,
     jobs: usize,
+    cas: Option<&LocalCas>,
 ) {
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let has_cst_or_taint = pack
         .rules
@@ -716,6 +993,8 @@ fn apply_cst_rules_to_units(
         .iter()
         .map(|r| (r.id.as_str().to_string(), r.message.clone()))
         .collect();
+    let eng = engine_digest();
+    let cst_dirty = AtomicBool::new(false);
 
     let run_one = |unit: &mut UnitFacts| {
         if unit.skipped.is_some() {
@@ -727,37 +1006,63 @@ fn apply_cst_rules_to_units(
         let Some(src) = files.get(&unit.path) else {
             return;
         };
-        if !pack.needs_cst_parse(lang, src, disable_prefilter) {
+        let cst_key = cas.map(|_| {
+            ContentDigest::hash(
+                "fouine.cst.unit.v1",
+                &[
+                    eng.as_bytes(),
+                    pack.rpack_digest.as_bytes(),
+                    &[u8::from(disable_prefilter)],
+                    unit.path.as_str().as_bytes(),
+                    ContentDigest::hash("fouine.file.v1", &[src.as_bytes()]).as_bytes(),
+                ],
+            )
+        });
+        if let (Some(cas), Some(key)) = (cas, cst_key)
+            && let Some(cached_cands) = cas.get_cst_findings(key)
+        {
+            if !cached_cands.is_empty() {
+                unit.ast_findings.extend(cached_cands);
+                unit.ast_findings.sort();
+                unit.ast_findings.dedup();
+            }
             return;
         }
-        let mut parser = tree_sitter::Parser::new();
-        if parser.set_language(&ts_lang).is_err() {
-            return;
+
+        let mut cands: Vec<AstFindingCandidate> = Vec::new();
+        if pack.needs_cst_parse(lang, src, disable_prefilter) {
+            let mut parser = tree_sitter::Parser::new();
+            if parser.set_language(&ts_lang).is_ok()
+                && let Some(tree) = parser.parse(src, None)
+            {
+                let mut all_matches = pack.match_cst_rules(&tree, lang, src, disable_prefilter);
+                all_matches.extend(pack.match_dynamic_taint_rules(&tree, lang, src));
+                for m in all_matches {
+                    let msg = messages
+                        .get(m.rule_id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
+                    cands.push(AstFindingCandidate {
+                        rule_id: m.rule_id.as_str().to_string(),
+                        message: msg,
+                        callable_qname: format!("<cst:{}>", unit.path),
+                        span: m.span,
+                        normalized_match: m.normalized_match,
+                        origin: None,
+                    });
+                }
+            }
         }
-        let Some(tree) = parser.parse(src, None) else {
-            return;
-        };
-        let mut all_matches = pack.match_cst_rules(&tree, lang, src, disable_prefilter);
-        all_matches.extend(pack.match_dynamic_taint_rules(&tree, lang, src));
-        if all_matches.is_empty() {
-            return;
+
+        if let (Some(cas), Some(key)) = (cas, cst_key) {
+            cas.put_cst_findings(key, cands.clone());
+            cst_dirty.store(true, Ordering::Relaxed);
         }
-        for m in all_matches {
-            let msg = messages
-                .get(m.rule_id.as_str())
-                .cloned()
-                .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
-            unit.ast_findings.push(fouine_ir::AstFindingCandidate {
-                rule_id: m.rule_id.as_str().to_string(),
-                message: msg,
-                callable_qname: format!("<cst:{}>", unit.path),
-                span: m.span,
-                normalized_match: m.normalized_match,
-                origin: None,
-            });
+        if !cands.is_empty() {
+            unit.ast_findings.extend(cands);
+            unit.ast_findings.sort();
+            unit.ast_findings.dedup();
         }
-        unit.ast_findings.sort();
-        unit.ast_findings.dedup();
     };
 
     if jobs <= 1 || units.len() < 16 {
@@ -768,6 +1073,12 @@ fn apply_cst_rules_to_units(
         });
     } else {
         units.par_iter_mut().for_each(run_one);
+    }
+
+    if let Some(cas) = cas
+        && cst_dirty.load(Ordering::Relaxed)
+    {
+        let _ = cas.flush_cst_pack();
     }
 }
 
@@ -907,6 +1218,69 @@ func load(path string) ([]byte, error) {
             !paths.contains(&".claude/worktrees/wt1/dup.go"),
             "paths: {paths:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_cache_workspace_snapshot_and_incremental_invalidation_preserve_exact_findings() {
+        let dir =
+            std::env::temp_dir().join(format!("fouine-phase3-snap-test-{}", std::process::id()));
+        let cas_dir = dir.join(".cas");
+        let repo_dir = dir.join("repo");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        fs::write(
+            repo_dir.join("tls.go"),
+            "package p\nimport \"crypto/tls\"\nvar c = &tls.Config{InsecureSkipVerify: true}\n",
+        )
+        .unwrap();
+        fs::write(repo_dir.join("Dockerfile"), "FROM alpine:latest\n").unwrap();
+
+        let pack = CompiledRulePack::embedded_default();
+        let cfg = ScanConfig {
+            cache_dir: Some(cas_dir.clone()),
+            ..ScanConfig::default()
+        };
+
+        // 1. Cold scan populates UnitPack, IaC cache, CST cache, StatCache, and WorkspaceSnapshot.
+        let cold = scan_directory(&repo_dir, &pack, &cfg).unwrap();
+        assert_eq!(cold.recomputed_units, 1);
+        assert_eq!(cold.cached_units, 0);
+        assert_eq!(cold.iac_units, 1);
+        assert!(cold.findings.iter().any(|f| f.rule_id.as_str() == "FG295"));
+        assert!(cold.findings.iter().any(|f| f.rule_id.as_str() == "FD002"));
+
+        // 2. Warm scan with 0 edits hits StatCache + WorkspaceSnapshot with bit-identical findings.
+        let warm = scan_directory(&repo_dir, &pack, &cfg).unwrap();
+        assert_eq!(warm.recomputed_units, 0);
+        assert_eq!(warm.cached_units, 1);
+        assert_eq!(warm.iac_units, 1);
+        assert_eq!(warm.total_units, cold.total_units);
+        assert_eq!(warm.findings, cold.findings);
+        assert_eq!(warm.sarif.runs[0].results, cold.sarif.runs[0].results);
+
+        // 3. Editing tls.go invalidates the snapshot cleanly while keeping IaC findings intact.
+        fs::write(
+            repo_dir.join("tls.go"),
+            "package p\nimport \"crypto/tls\"\nvar c = &tls.Config{InsecureSkipVerify: false}\n",
+        )
+        .unwrap();
+        let after_fix = scan_directory(&repo_dir, &pack, &cfg).unwrap();
+        assert_eq!(after_fix.recomputed_units, 1);
+        assert!(
+            !after_fix
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "FG295")
+        );
+        assert!(
+            after_fix
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "FD002")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
