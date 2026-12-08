@@ -267,6 +267,7 @@ pub enum CacheError {
     ReadOnlyRemote,
     ForbiddenPresignedUrl,
     UnsupportedRemoteScheme(String),
+    InvalidRemoteEndpoint(String),
     InvalidManifestSignature,
     Http(String),
 }
@@ -288,6 +289,9 @@ impl fmt::Display for CacheError {
             ),
             Self::UnsupportedRemoteScheme(scheme) => {
                 write!(formatter, "unsupported remote cache scheme: {scheme}")
+            }
+            Self::InvalidRemoteEndpoint(reason) => {
+                write!(formatter, "invalid remote cache endpoint: {reason}")
             }
             Self::InvalidManifestSignature => {
                 formatter.write_str("cache manifest Ed25519 signature verification failed")
@@ -365,8 +369,9 @@ pub enum RemoteEndpoint {
 
 impl RemoteEndpoint {
     pub fn parse(uri: &str) -> Result<Self, CacheError> {
+        let trimmed = uri.trim();
         // Reject presigned S3 / Azure SAS / GCS query credentials (`ADR-006`).
-        let lower = uri.to_ascii_lowercase();
+        let lower = trimmed.to_ascii_lowercase();
         if lower.contains("x-amz-signature=")
             || lower.contains("x-amz-credential=")
             || lower.contains("x-goog-signature=")
@@ -375,26 +380,49 @@ impl RemoteEndpoint {
             return Err(CacheError::ForbiddenPresignedUrl);
         }
 
-        if let Some(rest) = uri.strip_prefix("hibou://") {
-            Ok(Self::HibouProxy {
-                base_url: format!("https://{}", rest.trim_end_matches('/')),
-            })
-        } else if uri.starts_with("https://") || uri.starts_with("http://") {
-            Ok(Self::ArtifactoryOrOci {
-                base_url: uri.trim_end_matches('/').to_string(),
-            })
-        } else if let Some(path) = uri.strip_prefix("file://") {
-            Ok(Self::LocalMirror {
-                root: PathBuf::from(path),
-            })
+        if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+            let scheme = scheme_raw.to_ascii_lowercase();
+            match scheme.as_str() {
+                "hibou" => {
+                    let canonical = canonicalize_http_base("https", rest)?;
+                    Ok(Self::HibouProxy {
+                        base_url: canonical,
+                    })
+                }
+                "https" | "http" => {
+                    let canonical = canonicalize_http_base(&scheme, rest)?;
+                    Ok(Self::ArtifactoryOrOci {
+                        base_url: canonical,
+                    })
+                }
+                "file" => {
+                    if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+                        return Err(CacheError::InvalidRemoteEndpoint(
+                            "file:// mirror URI must have a non-empty local path without query or fragment"
+                                .into(),
+                        ));
+                    }
+                    Ok(Self::LocalMirror {
+                        root: PathBuf::from(rest),
+                    })
+                }
+                _ => Err(CacheError::UnsupportedRemoteScheme(trimmed.to_string())),
+            }
         } else {
-            Err(CacheError::UnsupportedRemoteScheme(uri.to_string()))
+            Err(CacheError::UnsupportedRemoteScheme(trimmed.to_string()))
         }
     }
 
-    pub fn pack_url(&self, org: &str, repo: &str, digest: ContentDigest) -> String {
+    pub fn pack_url(
+        &self,
+        org: &str,
+        repo: &str,
+        digest: ContentDigest,
+    ) -> Result<String, CacheError> {
+        validate_slug_segment("org", org)?;
+        validate_slug_segment("repo", repo)?;
         let hex = digest.to_hex();
-        match self {
+        Ok(match self {
             Self::HibouProxy { base_url } => {
                 format!("{base_url}/api/v1/orgs/github/{org}/repos/{repo}/fouine-cache/packs/{hex}")
             }
@@ -410,8 +438,112 @@ impl RemoteEndpoint {
                 .join(format!("{hex}.fpack"))
                 .display()
                 .to_string(),
+        })
+    }
+}
+
+fn canonicalize_http_base(scheme: &str, after_scheme: &str) -> Result<String, CacheError> {
+    if after_scheme.contains('?') || after_scheme.contains('#') {
+        return Err(CacheError::InvalidRemoteEndpoint(
+            "base URL must not include query parameters or fragments".into(),
+        ));
+    }
+    let (authority, raw_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.contains('@') {
+        return Err(CacheError::InvalidRemoteEndpoint(
+            "remote URL must not embed userinfo credentials; use FOUINE_CACHE_READ_TOKEN / FOUINE_CACHE_WRITE_TOKEN"
+                .into(),
+        ));
+    }
+    if authority.is_empty() {
+        return Err(CacheError::InvalidRemoteEndpoint(
+            "remote URL host must not be empty".into(),
+        ));
+    }
+
+    // Lowercase host and strip default ports (:443 for https, :80 for http) for canonical form.
+    let canonical_authority = if authority.starts_with('[') {
+        // IPv6 literal `[::1]:8080`
+        let lower_auth = authority.to_ascii_lowercase();
+        if scheme == "https" && lower_auth.ends_with("]:443") {
+            lower_auth.trim_end_matches(":443").to_string()
+        } else if scheme == "http" && lower_auth.ends_with("]:80") {
+            lower_auth.trim_end_matches(":80").to_string()
+        } else {
+            lower_auth
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty()
+            || port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return Err(CacheError::InvalidRemoteEndpoint(format!(
+                "invalid host:port authority `{authority}`"
+            )));
+        }
+        let lower_host = host.to_ascii_lowercase();
+        if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+            lower_host
+        } else {
+            format!("{lower_host}:{port}")
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    };
+
+    let clean_path = raw_path.trim_end_matches('/');
+    if clean_path
+        .split('/')
+        .any(|seg| seg == ".." || seg == "." || seg.contains('\\'))
+    {
+        return Err(CacheError::InvalidRemoteEndpoint(
+            "remote URL base path must not contain `.` or `..` segments".into(),
+        ));
+    }
+
+    Ok(format!("{scheme}://{canonical_authority}{clean_path}"))
+}
+
+pub(crate) fn validate_slug_segment(label: &str, value: &str) -> Result<(), CacheError> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CacheError::InvalidRemoteEndpoint(format!(
+            "invalid `{label}` identifier `{value}`: must match [A-Za-z0-9._-]+ and not be `.` or `..`"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_ref_segment(ref_or_sha: &str) -> Result<String, CacheError> {
+    if ref_or_sha.is_empty()
+        || ref_or_sha == "."
+        || ref_or_sha == ".."
+        || ref_or_sha.contains("..")
+        || ref_or_sha.contains('\\')
+        || ref_or_sha.contains('\0')
+    {
+        return Err(CacheError::InvalidRemoteEndpoint(format!(
+            "invalid git ref or commit SHA `{ref_or_sha}`"
+        )));
+    }
+    let mut encoded = String::with_capacity(ref_or_sha.len());
+    for b in ref_or_sha.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
         }
     }
+    Ok(encoded)
 }
 
 /// Content-addressed local packfile store + typed UnitFacts/Summary cache (`ADR-006`).
@@ -609,19 +741,21 @@ impl LocalCas {
         name: &str,
         manifest: &CacheManifest,
     ) -> Result<ContentDigest, CacheError> {
+        let safe_name = encode_ref_segment(name)?;
         let dir = self.root.join("manifests");
         fs::create_dir_all(&dir)?;
         let bytes = serde_json::to_vec_pretty(manifest)?;
-        let path = dir.join(format!("{name}.manifest.json"));
+        let path = dir.join(format!("{safe_name}.manifest.json"));
         fs::write(path, &bytes)?;
         Ok(manifest.manifest_digest())
     }
 
     pub fn load_manifest(&self, name: &str) -> Result<CacheManifest, CacheError> {
+        let safe_name = encode_ref_segment(name)?;
         let path = self
             .root
             .join("manifests")
-            .join(format!("{name}.manifest.json"));
+            .join(format!("{safe_name}.manifest.json"));
         let bytes = fs::read(path)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -866,18 +1000,50 @@ mod tests {
             Err(CacheError::ForbiddenPresignedUrl)
         ));
 
-        let hibou = RemoteEndpoint::parse("hibou://hibou.example.com").unwrap();
+        let hibou = RemoteEndpoint::parse("hibou://Hibou.Example.COM:443/").unwrap();
+        assert_eq!(
+            hibou,
+            RemoteEndpoint::HibouProxy {
+                base_url: "https://hibou.example.com".into()
+            }
+        );
         assert!(
             hibou
                 .pack_url("hibouhq", "hibou", ContentDigest::zero())
+                .unwrap()
                 .contains("/fouine-cache/packs/")
         );
 
-        let art =
-            RemoteEndpoint::parse("https://artifactory.corp.internal/artifactory/sec").unwrap();
+        let art = RemoteEndpoint::parse("HTTPS://Artifactory.Corp.Internal:443/artifactory/sec/")
+            .unwrap();
+        assert_eq!(
+            art,
+            RemoteEndpoint::ArtifactoryOrOci {
+                base_url: "https://artifactory.corp.internal/artifactory/sec".into()
+            }
+        );
         assert!(
             art.pack_url("hibouhq", "hibou", ContentDigest::zero())
+                .unwrap()
                 .contains("/fouine-cas/v1/hibouhq/hibou/packs/b3/00/")
+        );
+
+        // Embedded userinfo credentials, empty host, query/fragment, and path traversal must fail!
+        assert!(matches!(
+            RemoteEndpoint::parse("https://user:secret@artifactory.corp.internal/sec"),
+            Err(CacheError::InvalidRemoteEndpoint(_))
+        ));
+        assert!(matches!(
+            RemoteEndpoint::parse("https://"),
+            Err(CacheError::InvalidRemoteEndpoint(_))
+        ));
+        assert!(matches!(
+            RemoteEndpoint::parse("https://artifactory.corp.internal/sec?foo=bar"),
+            Err(CacheError::InvalidRemoteEndpoint(_))
+        ));
+        assert!(
+            art.pack_url("../admin", "hibou", ContentDigest::zero())
+                .is_err()
         );
     }
 

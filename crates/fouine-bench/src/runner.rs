@@ -23,8 +23,29 @@ pub struct BenchRunMetrics {
     pub findings_count: usize,
 }
 
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_runner_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid benchmark runner name `{name}`: must match [A-Za-z0-9._-]+ and not traverse paths"
+        ));
+    }
+    Ok(())
+}
+
 /// Runs each configured scanner command against `target` (substituting `{target}`, `{out}`,
-/// `{scratch}`), recording cold and optional warm wall-clock milliseconds and SARIF finding counts.
+/// `{scratch}` with POSIX shell-escaped paths), recording cold and optional warm wall-clock
+/// milliseconds and SARIF finding counts.
 #[allow(clippy::disallowed_methods)]
 pub fn execute_bench_run(
     target: &Path,
@@ -36,15 +57,16 @@ pub fn execute_bench_run(
     let mut metrics = Vec::with_capacity(runners.len());
 
     for runner in runners {
+        validate_runner_name(&runner.name)?;
         let sarif_out = out_dir.join(format!("{}.sarif", runner.name));
         let scratch = out_dir.join(format!("scratch-{}", runner.name));
         let _ = std::fs::create_dir_all(&scratch);
 
         let cmd_str = runner
             .command_template
-            .replace("{target}", &target.display().to_string())
-            .replace("{out}", &sarif_out.display().to_string())
-            .replace("{scratch}", &scratch.display().to_string());
+            .replace("{target}", &shell_quote_path(target))
+            .replace("{out}", &shell_quote_path(&sarif_out))
+            .replace("{scratch}", &shell_quote_path(&scratch));
 
         let t0 = Instant::now();
         let status = Command::new("sh")

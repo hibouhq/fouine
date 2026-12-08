@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::PathBuf,
 };
 
@@ -114,19 +114,12 @@ impl LspServerState {
     /// `Tree::edit`, updates ONLY this file's `UnitFacts`, and emits fast single-file diagnostics
     /// without touching any other file in the workspace.
     pub fn did_open_or_change(&mut self, path: RepoPath, text: String) -> Vec<LspDiagnostic> {
-        let old_len = self.buffers.get(&path).map(String::len).unwrap_or(0);
+        let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
         if let Some(ts_lang) = ts_language_for(&path) {
             let mut parser = Parser::new();
             if parser.set_language(&ts_lang).is_ok() {
                 let new_tree = if let Some(mut old_tree) = self.trees.remove(&path) {
-                    old_tree.edit(&InputEdit {
-                        start_byte: 0,
-                        old_end_byte: old_len,
-                        new_end_byte: text.len(),
-                        start_position: Point::new(0, 0),
-                        old_end_position: Point::new(0, old_len),
-                        new_end_position: Point::new(0, text.len()),
-                    });
+                    old_tree.edit(&compute_input_edit(old_text, &text));
                     self.stats.incremental_tree_edits += 1;
                     parser.parse(&text, Some(&old_tree))
                 } else {
@@ -599,10 +592,89 @@ pub fn run_stdio_server(cache_dir: Option<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// Hard 16 MiB cap on incoming JSON-RPC messages and 8 KiB per header line to prevent OOM DoS.
+const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LSP_HEADER_LINES: usize = 32;
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+
+fn point_at_byte(text: &str, byte_offset: usize) -> Point {
+    let slice = &text[..byte_offset];
+    let mut row = 0usize;
+    let mut last_nl = 0usize;
+    for (idx, b) in slice.bytes().enumerate() {
+        if b == b'\n' {
+            row += 1;
+            last_nl = idx + 1;
+        }
+    }
+    Point::new(row, byte_offset - last_nl)
+}
+
+/// Computes a minimal UTF-8-aligned `InputEdit` diff between `old_text` and `new_text`
+/// with exact `(row, col)` `Point` coordinates so `tree-sitter` reuses unchanged prefix/suffix subtrees.
+fn compute_input_edit(old_text: &str, new_text: &str) -> InputEdit {
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_text.is_char_boundary(prefix) || !new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_text.is_char_boundary(old_bytes.len() - suffix)
+            || !new_text.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = old_bytes.len() - suffix;
+    let new_end = new_bytes.len() - suffix;
+
+    InputEdit {
+        start_byte: prefix,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position: point_at_byte(old_text, prefix),
+        old_end_position: point_at_byte(old_text, old_end),
+        new_end_position: point_at_byte(new_text, new_end),
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn uri_to_repo_path(root_uri: &str, uri: &str) -> Option<RepoPath> {
-    let stripped = uri
-        .strip_prefix(root_uri.trim_end_matches('/'))
-        .unwrap_or(uri)
+    let decoded_root = percent_decode_uri_path(root_uri.trim_end_matches('/'))?;
+    let decoded_uri = percent_decode_uri_path(uri)?;
+    let stripped = decoded_uri
+        .strip_prefix(&decoded_root)
+        .unwrap_or(&decoded_uri)
         .trim_start_matches("file://")
         .trim_start_matches('/');
     RepoPath::new(stripped).ok()
@@ -628,19 +700,48 @@ fn publish_diagnostics(
 
 fn read_lsp_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
     let mut content_len: Option<usize> = None;
-    let mut header = String::new();
+    let mut lines_read = 0usize;
     loop {
-        header.clear();
-        let n = reader.read_line(&mut header)?;
+        if lines_read >= MAX_LSP_HEADER_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header block exceeded maximum line count",
+            ));
+        }
+        let mut header_bytes = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_LSP_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut header_bytes)?;
         if n == 0 {
             return Ok(None);
         }
+        if header_bytes.len() > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header line exceeded 8 KiB",
+            ));
+        }
+        lines_read += 1;
+        let header = String::from_utf8(header_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(val) = trimmed.strip_prefix("Content-Length:") {
-            content_len = val.trim().parse::<usize>().ok();
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("Content-Length")
+        {
+            let parsed = val.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length integer")
+            })?;
+            if parsed > MAX_LSP_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Content-Length {parsed} exceeds {MAX_LSP_MESSAGE_BYTES} byte limit"),
+                ));
+            }
+            content_len = Some(parsed);
         }
     }
     let Some(len) = content_len else {
@@ -659,4 +760,49 @@ fn write_lsp_message(writer: &mut impl Write, payload: &Value) -> io::Result<()>
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn lsp_message_reader_enforces_size_cap_case_insensitivity_and_rejects_trailing_garbage() {
+        // 1. Oversized Content-Length must fail before allocating!
+        let oversized = b"Content-Length: 99999999999\r\n\r\n{}";
+        let err = read_lsp_message(&mut Cursor::new(oversized)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Lowercase `content-length:` header is accepted per HTTP/LSP spec.
+        let valid_lower = b"content-length: 19\r\n\r\n{\"jsonrpc\":\"2.0\"}\r\n";
+        let parsed = read_lsp_message(&mut Cursor::new(valid_lower))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+
+        // 3. Trailing garbage inside declared Content-Length body (`{"a":1}garbage`) is rejected!
+        let smuggled = b"Content-Length: 14\r\n\r\n{\"a\":1}garbage";
+        let err = read_lsp_message(&mut Cursor::new(smuggled)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn uri_percent_decoding_and_multiline_utf8_input_edit() {
+        let p = uri_to_repo_path(
+            "file:///Users/dev/my%20repo",
+            "file:///Users/dev/my%20repo/src/caf%C3%A9.ts",
+        )
+        .unwrap();
+        assert_eq!(p.as_str(), "src/café.ts");
+
+        let old_src = "line0\nconst café = 1;\nline2\n";
+        let new_src = "line0\nconst café = 42;\nline2\n";
+        let edit = compute_input_edit(old_src, new_src);
+        assert_eq!(edit.start_position.row, 1);
+        assert_eq!(edit.old_end_position.row, 1);
+        assert_eq!(edit.new_end_position.row, 1);
+        assert!(edit.new_end_byte > edit.old_end_byte);
+    }
 }

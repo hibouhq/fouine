@@ -1575,3 +1575,124 @@ fn reverse_cone_lsp_dynamic_opengrep_taint_rust_cfg_tf_locals_and_subchart_bound
         "Missing Helm subchart must emit fouine.boundary.subchart_missing"
     );
 }
+
+#[test]
+fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_bench_quoting() {
+    // 1. Non-ASCII UTF-8 rule patterns (escaped multibyte quotes + Unicode identifiers/symbols)
+    //    AND typed metavariables `(HttpServletRequest $REQ)` when `HttpServletRequest` is NOT in caller file!
+    let utf8_and_typed_yaml = r#"rules:
+  - id: FJ950
+    languages: [java]
+    severity: ERROR
+    message: Non-ASCII UTF-8 pattern match
+    metadata:
+      cwe: CWE-89
+    pattern: logCafé("\é", $X)
+  - id: FJ951
+    languages: [java]
+    severity: ERROR
+    message: Typed metavar must match even when type name is absent from file
+    metadata:
+      cwe: CWE-79
+    pattern: renderRaw((HttpServletRequest $REQ))
+"#;
+    let custom =
+        CompiledRulePack::compile_yaml_documents(&[("utf8.yaml", utf8_and_typed_yaml)]).unwrap();
+    let pack = CompiledRulePack::builtin_default().merge_rules(&custom);
+
+    let mut ws = DetMap::new();
+    // Notice `HttpServletRequest` does NOT appear anywhere in `Caller.java`!
+    ws.insert(
+        RepoPath::new("src/Caller.java").unwrap(),
+        r#"public class Caller {
+    void handle() {
+        logCafé("\é", userVal);
+        renderRaw(fetchCurrentReq());
+    }
+}
+"#
+        .into(),
+    );
+
+    let out_on = scan_workspace_in_memory(
+        &ws,
+        &pack,
+        &ScanConfig {
+            debug_disable_prefilter: false,
+            ..Default::default()
+        },
+    );
+    let out_off = scan_workspace_in_memory(
+        &ws,
+        &pack,
+        &ScanConfig {
+            debug_disable_prefilter: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        out_on.findings, out_off.findings,
+        "Typed metavariable prefilter must preserve 100% parity when type name is absent from file"
+    );
+    let rule_ids: Vec<&str> = out_on.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert_eq!(rule_ids, vec!["FJ950", "FJ951"]);
+
+    // 2. Unclosed HCL `.tf` block ending in multibyte UTF-8 + escaped `\"` before `}` inside string
+    let mut tf_ws = DetMap::new();
+    tf_ws.insert(
+        RepoPath::new("infra/tricky.tf").unwrap(),
+        "resource \"aws_iam_policy\" \"p\" {\n  description = \"escaped \\\"}fake_close\\\" ok\"\n  policy = jsonencode({ Statement = [{ Effect = \"Allow\", Action = \"*\", Resource = \"*\" }] })\n}\nresource \"aws_s3_bucket\" \"unclosed\" {\n  tag = \"café"
+            .into(),
+    );
+    let tf_out = scan_workspace_in_memory(
+        &tf_ws,
+        &CompiledRulePack::builtin_default(),
+        &ScanConfig::default(),
+    );
+    assert!(
+        tf_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "FH003"),
+        "Escaped quotes in HCL must not desynchronize block depth before wildcard IAM policy"
+    );
+
+    // 3. Helm escaped quotes containing `|` inside pipeline stages must not split mid-string!
+    let tpl_with_escaped_pipe =
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ printf \"a\\\"|b\" | quote }}\n";
+    let rendered = render_helm_chart(
+        &HelmChartInput {
+            chart_name: "escaped".into(),
+            values_path: RepoPath::new("values.yaml").unwrap(),
+            values_source: "x: 1\n",
+            helpers: Vec::new(),
+            templates: vec![(
+                RepoPath::new("templates/cm.yaml").unwrap(),
+                tpl_with_escaped_pipe,
+            )],
+        },
+        FuelLimits::default(),
+    );
+    assert!(rendered[0].1.as_ref().unwrap().rendered.contains("|b"));
+
+    // 4. Benchmark runner rejects traversal names and safely quotes paths with spaces & quotes!
+    let bench_tmp = workspace_root().join("target/gate7-bench space'dir");
+    fs::create_dir_all(&bench_tmp).unwrap();
+    let bad_runner = fouine_bench::runner::RunnerSpec {
+        name: "../escape".into(),
+        command_template: "true".into(),
+    };
+    assert!(
+        fouine_bench::runner::execute_bench_run(&bench_tmp, &[bad_runner], false, &bench_tmp)
+            .is_err()
+    );
+    let ok_runner = fouine_bench::runner::RunnerSpec {
+        name: "echo-check".into(),
+        command_template: "test -d {target} && printf '{\"runs\":[]}' > {out}".into(),
+    };
+    let metrics =
+        fouine_bench::runner::execute_bench_run(&bench_tmp, &[ok_runner], false, &bench_tmp)
+            .unwrap();
+    let _ = fs::remove_dir_all(workspace_root().join("target/gate7-bench space'dir"));
+    assert_eq!(metrics[0].exit_code, 0);
+}

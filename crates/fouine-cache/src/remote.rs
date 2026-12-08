@@ -100,7 +100,7 @@ impl RemoteCasClient {
         repo: &str,
         digest: ContentDigest,
     ) -> Result<Vec<u8>, CacheError> {
-        let url = self.endpoint.pack_url(org, repo, digest);
+        let url = self.endpoint.pack_url(org, repo, digest)?;
         let mut req = self.http.get(&url);
         if let Some(ref tok) = self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -134,7 +134,7 @@ impl RemoteCasClient {
         }
         Fpack::decode(pack)?;
         let digest = pack_digest(pack);
-        let url = self.endpoint.pack_url(org, repo, digest);
+        let url = self.endpoint.pack_url(org, repo, digest)?;
         let mut req = self
             .http
             .put(&url)
@@ -156,7 +156,7 @@ impl RemoteCasClient {
         ref_or_sha: &str,
         verifying_key: Option<&VerifyingKey>,
     ) -> Result<CacheManifest, CacheError> {
-        let url = self.manifest_url(org, repo, ref_or_sha);
+        let url = self.manifest_url(org, repo, ref_or_sha)?;
         let mut req = self.http.get(&url);
         if let Some(ref tok) = self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -183,7 +183,7 @@ impl RemoteCasClient {
         if self.access == RemoteAccess::ReadOnly {
             return Err(CacheError::ReadOnlyRemote);
         }
-        let url = self.manifest_url(org, repo, sha);
+        let url = self.manifest_url(org, repo, sha)?;
         let mut req = self.http.put(&url);
         if let Some(ref tok) = self.bearer_token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -202,6 +202,8 @@ impl RemoteCasClient {
         repo: &str,
         digests: &[ContentDigest],
     ) -> Result<Vec<ContentDigest>, CacheError> {
+        crate::validate_slug_segment("org", org)?;
+        crate::validate_slug_segment("repo", repo)?;
         if digests.is_empty() {
             return Ok(Vec::new());
         }
@@ -228,7 +230,7 @@ impl RemoteCasClient {
             RemoteEndpoint::ArtifactoryOrOci { .. } => {
                 let mut missing = Vec::new();
                 for &d in digests {
-                    let url = self.endpoint.pack_url(org, repo, d);
+                    let url = self.endpoint.pack_url(org, repo, d)?;
                     let mut req = self.http.head(&url);
                     if let Some(ref tok) = self.bearer_token {
                         req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -330,24 +332,27 @@ impl RemoteCasClient {
         Ok(downloaded)
     }
 
-    fn manifest_url(&self, org: &str, repo: &str, ref_or_sha: &str) -> String {
-        match &self.endpoint {
+    fn manifest_url(&self, org: &str, repo: &str, ref_or_sha: &str) -> Result<String, CacheError> {
+        crate::validate_slug_segment("org", org)?;
+        crate::validate_slug_segment("repo", repo)?;
+        let encoded_ref = crate::encode_ref_segment(ref_or_sha)?;
+        Ok(match &self.endpoint {
             RemoteEndpoint::HibouProxy { base_url } => {
                 format!(
-                    "{base_url}/api/v1/orgs/github/{org}/repos/{repo}/fouine-cache/manifests/{ref_or_sha}"
+                    "{base_url}/api/v1/orgs/github/{org}/repos/{repo}/fouine-cache/manifests/{encoded_ref}"
                 )
             }
             RemoteEndpoint::ArtifactoryOrOci { base_url } => {
                 format!(
-                    "{base_url}/fouine-cas/v1/{org}/{repo}/manifests/commits/{ref_or_sha}.manifest.dsse.json"
+                    "{base_url}/fouine-cas/v1/{org}/{repo}/manifests/commits/{encoded_ref}.manifest.dsse.json"
                 )
             }
             RemoteEndpoint::LocalMirror { root } => root
                 .join("manifests")
-                .join(format!("{ref_or_sha}.manifest.json"))
+                .join(format!("{encoded_ref}.manifest.json"))
                 .display()
                 .to_string(),
-        }
+        })
     }
 }
 

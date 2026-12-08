@@ -225,7 +225,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 jobs: 2,
                 max_memory_bytes: None,
             });
-            let prof = ResourceProfile::parse(&profile).unwrap_or(ResourceProfile::Balanced);
+            let prof = ResourceProfile::parse(&profile).ok_or_else(|| {
+                format!("unknown --profile `{profile}`; expected `ci-max`, `balanced`, or `ide-bg`")
+            })?;
             let mut budget = detected.apply_profile(prof);
             if let Some(j) = jobs {
                 budget.jobs = j.max(1);
@@ -241,7 +243,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let token = std::env::var("FOUINE_CACHE_READ_TOKEN").ok();
                 let client = RemoteCasClient::new(endpoint, RemoteAccess::ReadOnly, token)?;
                 let cas = LocalCas::new(local_dir);
-                let _ = client.hydrate_cas(&cas, &remote_org, &remote_repo, &remote_ref, None);
+                if let Err(err) =
+                    client.hydrate_cas(&cas, &remote_org, &remote_repo, &remote_ref, None)
+                {
+                    eprintln!(
+                        "fouine: remote cache hydrate skipped ({err}); falling back to cold/local scan"
+                    );
+                }
             }
 
             let config = ScanConfig {
@@ -264,7 +272,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let token = std::env::var("FOUINE_CACHE_WRITE_TOKEN").ok();
                 let client = RemoteCasClient::new(endpoint, RemoteAccess::ReadWrite, token)?;
                 let cas = LocalCas::new(local_dir);
-                let _ = client.push_cas(&cas, &remote_org, &remote_repo, &remote_ref, None);
+                client.push_cas(&cas, &remote_org, &remote_repo, &remote_ref, None)?;
             }
             if let Some(sarif_path) = sarif_output {
                 let bytes = out.sarif.to_pretty_bytes()?;
@@ -326,6 +334,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             shard_total,
             cache_dir,
         } => {
+            if shard_total == 0 || shard_index >= shard_total {
+                return Err(format!(
+                    "invalid shard range `{shard_index}/{shard_total}`: require shard_total >= 1 and shard_index < shard_total"
+                )
+                .into());
+            }
             let files = load_workspace_files(&target)?;
             let pack = CompiledRulePack::builtin_default();
             let cas = LocalCas::new(&cache_dir);

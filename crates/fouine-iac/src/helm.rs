@@ -1307,14 +1307,27 @@ fn split_pipeline_stages(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
-    let mut in_quote = false;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
     let bytes = expr.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
         match b {
-            b'"' => in_quote = !in_quote,
-            b'(' if !in_quote => depth += 1,
-            b')' if !in_quote => depth = depth.saturating_sub(1),
-            b'|' if !in_quote && depth == 0 => {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 => {
                 out.push(&expr[start..i]);
                 start = i + 1;
             }
@@ -1330,11 +1343,22 @@ fn tokenize_command(cmd: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for ch in cmd.chars() {
-        if let Some(q) = in_quote {
+        if escaped {
+            escaped = false;
             cur.push(ch);
-            if ch == q {
-                in_quote = None;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                escaped = true;
+                cur.push(ch);
+            } else {
+                cur.push(ch);
+                if ch == q {
+                    in_quote = None;
+                }
             }
             continue;
         }
