@@ -588,6 +588,7 @@ dependencies = [
  "fouine-core",
  "fouine-ir",
  "fouine-taint",
+ "rayon",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -776,6 +777,7 @@ dependencies = [
  "fouine-sarif",
  "fouine-scheduler",
  "fouine-taint",
+ "rayon",
  "serde_json",
  "tree-sitter",
 ]

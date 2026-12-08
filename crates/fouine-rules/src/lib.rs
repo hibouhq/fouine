@@ -375,6 +375,31 @@ impl CompiledRulePack {
             .unwrap_or_else(|| PrefilterIndex::compile(&[]))
     }
 
+    /// Fast Aho-Corasick prefilter check so callers skip `tree-sitter` parsing completely
+    /// when no CST or dynamic-taint rules can match `source` (`ADR-008 §3`).
+    pub fn needs_cst_parse(&self, lang: LanguageId, source: &str, disable_prefilter: bool) -> bool {
+        let has_dynamic_taint = self
+            .rules
+            .iter()
+            .any(|r| r.dynamic_taint.is_some() && r.languages.contains(&lang));
+        if has_dynamic_taint {
+            return true;
+        }
+        let has_cst_rule = self
+            .rules
+            .iter()
+            .any(|r| r.rule_clause.is_some() && r.languages.contains(&lang));
+        if !has_cst_rule {
+            return false;
+        }
+        if disable_prefilter {
+            return true;
+        }
+        self.ensure_prefilters()
+            .get(&lang)
+            .is_some_and(|pf| !pf.candidate_rules(source.as_bytes()).is_empty())
+    }
+
     /// Evaluates compiled structural CST rules on a parsed `tree-sitter::Tree` using the
     /// pack-cached monotonic `aho-corasick` prefilter (`ADR-007 §2.1`, `ADR-014 §2.1`).
     pub fn match_cst_rules(

@@ -53,7 +53,7 @@ struct ScanArgs {
     max_memory: Option<String>,
     #[arg(long, default_value = "balanced")]
     profile: String,
-    #[arg(long)]
+    #[arg(long, env = "FOUINE_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
     #[arg(long)]
     rpack_cache_dir: Option<PathBuf>,
@@ -333,6 +333,12 @@ fn main() -> ExitCode {
     }
 }
 
+/// CLI-only monotonic timer for stderr UX stats (never enters deterministic IR or SARIF).
+#[allow(clippy::disallowed_methods)]
+fn cli_wall_clock_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Scan(args) => {
@@ -406,7 +412,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 budget.max_memory_bytes = Some(parse_memory_size(&mem_str)?);
             }
 
-            let effective_cache_dir = if no_cache { None } else { cache_dir.clone() };
+            let scan_started = cli_wall_clock_now();
+            let effective_cache_dir = if no_cache {
+                None
+            } else {
+                Some(cache_dir.unwrap_or_else(LocalCas::default_user_cache_dir))
+            };
             // Auto-hydrate from remote CAS when `--remote-cache` + `--cache-dir` are configured (`ADR-006`).
             if let (Some(remote_uri), Some(local_dir)) = (&remote_cache, &effective_cache_dir) {
                 let endpoint = RemoteEndpoint::parse(remote_uri)?;
@@ -492,13 +503,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     f.message
                 );
             }
+            let elapsed = scan_started.elapsed();
+            let elapsed_str = if elapsed.as_secs() >= 1 {
+                format!("{:.2}s", elapsed.as_secs_f64())
+            } else {
+                format!("{}ms", elapsed.as_millis())
+            };
+            let code_units = out.recomputed_units + out.cached_units;
+            let cache_note = match &effective_cache_dir {
+                Some(dir) => format!("cache: {}", dir.display()),
+                None => "cache: disabled".to_string(),
+            };
             eprintln!(
-                "fouine: scanned {} units ({} recomputed, {} cached), {} active findings ({} suppressed)",
+                "fouine: scanned {} units ({} code: {} recomputed, {} cached; {} iac) | summaries: {} cached, {} recomputed, {} early-cutoff | {} active findings ({} suppressed) | {} ({})",
                 out.units.len(),
+                code_units,
                 out.recomputed_units,
                 out.cached_units,
+                out.iac_units,
+                out.stats.cache_hits,
+                out.stats.recomputed_sccs,
+                out.stats.early_cutoff_hits,
                 active_count,
-                suppressed_count
+                suppressed_count,
+                elapsed_str,
+                cache_note
             );
 
             let failed_threshold = if let Some(min_sev) = resolved.fail_on_severity {

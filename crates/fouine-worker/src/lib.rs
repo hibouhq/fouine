@@ -76,6 +76,7 @@ pub struct ScanOutput {
     pub stats: SummarySolveStats,
     pub recomputed_units: usize,
     pub cached_units: usize,
+    pub iac_units: usize,
 }
 
 /// Deterministic shard assignment (`ADR-006 §3.1`): balances byte volume across `shard_total`
@@ -256,29 +257,43 @@ pub fn scan_workspace_in_memory(
     pack: &CompiledRulePack,
     config: &ScanConfig,
 ) -> ScanOutput {
-    // Normalize CRLF -> LF defensively so LF and CRLF inputs are guaranteed bit-identical!
-    let normalized_files: DetMap<RepoPath, String> = files
-        .iter()
-        .map(|(p, s)| {
-            let norm =
-                String::from_utf8(normalize_newlines(s.as_bytes())).unwrap_or_else(|_| s.clone());
-            (p.clone(), norm)
-        })
-        .collect();
+    // Normalize CRLF -> LF defensively without re-cloning already-LF workspaces from disk.
+    let owned_normalized: Option<DetMap<RepoPath, String>> =
+        if files.values().any(|s| s.as_bytes().contains(&b'\r')) {
+            Some(
+                files
+                    .iter()
+                    .map(|(p, s)| {
+                        let norm = if s.as_bytes().contains(&b'\r') {
+                            String::from_utf8(normalize_newlines(s.as_bytes()))
+                                .unwrap_or_else(|_| s.clone())
+                        } else {
+                            s.clone()
+                        };
+                        (p.clone(), norm)
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    let normalized_files: &DetMap<RepoPath, String> = owned_normalized.as_ref().unwrap_or(files);
 
     let local_cas = config.cache_dir.as_ref().map(LocalCas::new);
     let (mut units, recomputed_units, cached_units) =
-        extract_code_units(&normalized_files, pack, config, local_cas.as_ref());
+        extract_code_units(normalized_files, pack, config, local_cas.as_ref());
 
     let known_ids = pack.known_rule_ids();
-    let mut iac_units = analyze_iac_workspace(&normalized_files, config.limits, Some(&known_ids));
+    let mut iac_units = analyze_iac_workspace(normalized_files, config.limits, Some(&known_ids));
+    let iac_units_count = iac_units.len();
     pack.evaluate_iac_graph_rules(&mut iac_units);
     units.append(&mut iac_units);
     apply_cst_rules_to_units(
         &mut units,
-        &normalized_files,
+        normalized_files,
         pack,
         config.debug_disable_prefilter,
+        config.budget.jobs.max(1),
     );
     units.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -319,25 +334,29 @@ pub fn scan_workspace_in_memory(
     );
 
     if let Some(ref cas) = local_cas {
-        let _ = cas.flush_summary_pack();
-        let manifest = CacheManifest {
-            schema_version: 1,
-            commit_sha: config.base_commit_sha.clone(),
-            engine_digest: engine_digest().to_hex(),
-            rulepack_digest: pack.rpack_digest.to_hex(),
-            units: DetMap::new(),
-            summaries: DetMap::new(),
-            unit_pack_refs: cas.read_unit_pack_refs(),
-            summary_pack_ref: cas.read_summary_pack_ref(),
-            signature: None,
-        };
-        let _ = cas.save_manifest("latest", &manifest);
+        if solved.stats.recomputed_sccs > 0 || !cas.has_summary_pack() {
+            let _ = cas.flush_summary_pack();
+        }
+        if recomputed_units > 0 || solved.stats.recomputed_sccs > 0 {
+            let manifest = CacheManifest {
+                schema_version: 1,
+                commit_sha: config.base_commit_sha.clone(),
+                engine_digest: engine_digest().to_hex(),
+                rulepack_digest: pack.rpack_digest.to_hex(),
+                units: DetMap::new(),
+                summaries: DetMap::new(),
+                unit_pack_refs: cas.read_unit_pack_refs(),
+                summary_pack_ref: cas.read_summary_pack_ref(),
+                signature: None,
+            };
+            let _ = cas.save_manifest("latest", &manifest);
+        }
     }
 
     let ast_meta = pack.ast_rule_meta();
     let mut findings = stitch_findings(
         &units,
-        &normalized_files,
+        normalized_files,
         &graph,
         &solved,
         &pack.taint_specs,
@@ -412,6 +431,7 @@ pub fn scan_workspace_in_memory(
         stats: solved.stats,
         recomputed_units,
         cached_units,
+        iac_units: iac_units_count,
     }
 }
 
@@ -450,11 +470,17 @@ fn extract_code_units(
         let Some(frontend) = frontend_for_path(path) else {
             continue;
         };
-        let unit_key = UnitFacts::unit_cache_key(
+        let content_key = UnitFacts::unit_cache_key(
             ENGINE_IR_VERSION,
             frontend.grammar_version(),
             pack.taint_model_pack_digest,
             src.as_bytes(),
+        );
+        // Scope CAS key with RepoPath so identical files at different paths or scan roots
+        // never collide on embedded `UnitFacts.path` or path-derived `CallableId`s.
+        let unit_key = ContentDigest::hash(
+            "fouine.cas.unit.v1",
+            &[content_key.as_bytes(), path.as_str().as_bytes()],
         );
         if let Some(cas) = cas
             && let Some(hit) = cas.get_unit_facts(unit_key)
@@ -548,7 +574,10 @@ fn apply_cst_rules_to_units(
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
     disable_prefilter: bool,
+    jobs: usize,
 ) {
+    use rayon::prelude::*;
+
     let has_cst_or_taint = pack
         .rules
         .iter()
@@ -563,25 +592,31 @@ fn apply_cst_rules_to_units(
         .map(|r| (r.id.as_str().to_string(), r.message.clone()))
         .collect();
 
-    for unit in units.iter_mut() {
+    let run_one = |unit: &mut UnitFacts| {
         if unit.skipped.is_some() {
-            continue;
+            return;
         }
         let Some((lang, ts_lang)) = ts_language_for_path(&unit.path) else {
-            continue;
+            return;
         };
         let Some(src) = files.get(&unit.path) else {
-            continue;
+            return;
         };
+        if !pack.needs_cst_parse(lang, src, disable_prefilter) {
+            return;
+        }
         let mut parser = tree_sitter::Parser::new();
         if parser.set_language(&ts_lang).is_err() {
-            continue;
+            return;
         }
         let Some(tree) = parser.parse(src, None) else {
-            continue;
+            return;
         };
         let mut all_matches = pack.match_cst_rules(&tree, lang, src, disable_prefilter);
         all_matches.extend(pack.match_dynamic_taint_rules(&tree, lang, src));
+        if all_matches.is_empty() {
+            return;
+        }
         for m in all_matches {
             let msg = messages
                 .get(m.rule_id.as_str())
@@ -598,6 +633,16 @@ fn apply_cst_rules_to_units(
         }
         unit.ast_findings.sort();
         unit.ast_findings.dedup();
+    };
+
+    if jobs <= 1 || units.len() < 16 {
+        units.iter_mut().for_each(run_one);
+    } else if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
+        pool.install(|| {
+            units.par_iter_mut().for_each(run_one);
+        });
+    } else {
+        units.par_iter_mut().for_each(run_one);
     }
 }
 
