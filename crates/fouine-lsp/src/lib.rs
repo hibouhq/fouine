@@ -122,6 +122,7 @@ pub struct LspServerState {
     pub uri_overrides: DetMap<RepoPath, String>,
     pub trees: DetMap<RepoPath, Tree>,
     pub cached_units: DetMap<RepoPath, (ContentDigest, UnitFacts)>,
+    pub cached_secrets: DetMap<RepoPath, (ContentDigest, Vec<Finding>)>,
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
     pub cached_summaries: DetMap<CallableId, CallableSummary>,
     pub last_diagnostics: DetMap<RepoPath, Vec<LspDiagnostic>>,
@@ -151,6 +152,7 @@ impl LspServerState {
             uri_overrides: DetMap::new(),
             trees: DetMap::new(),
             cached_units: DetMap::new(),
+            cached_secrets: DetMap::new(),
             cached_ir_digests: DetMap::new(),
             cached_summaries: DetMap::new(),
             last_diagnostics: DetMap::new(),
@@ -244,7 +246,7 @@ impl LspServerState {
             Vec::new()
         };
 
-        findings.extend(self.pack.scan_secrets_as_findings(path.as_str(), &text_for_secrets));
+        findings.extend(self.scan_secrets_cached(&path, &text_for_secrets));
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
 
         // Update cached findings for this path while keeping workspace-wide findings for other files.
@@ -256,7 +258,11 @@ impl LspServerState {
             .filter(|f| f.suppression.is_none())
             .map(|f| self.finding_to_diagnostic(f))
             .collect();
-        self.last_diagnostics.insert(path, diags.clone());
+        if diags.is_empty() {
+            self.last_diagnostics.remove(&path);
+        } else {
+            self.last_diagnostics.insert(path, diags.clone());
+        }
         diags
     }
 
@@ -272,6 +278,7 @@ impl LspServerState {
     fn evaluate_workspace_graph(&mut self, hydrate_cas: bool) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         let active_paths: DetSet<RepoPath> = self.buffers.keys().cloned().collect();
         self.cached_units.retain(|p, _| active_paths.contains(p));
+        self.cached_secrets.retain(|p, _| active_paths.contains(p));
 
         let mut code_units: Vec<UnitFacts> = Vec::new();
         let buf_snapshot: Vec<(RepoPath, String)> = self
@@ -412,16 +419,19 @@ impl LspServerState {
             &self.pack.taint_specs,
             &ast_meta,
         );
-        for (p, src) in &self.buffers {
-            findings.extend(self.pack.scan_secrets_as_findings(p.as_str(), src));
+        for (p, src) in &buf_snapshot {
+            findings.extend(self.scan_secrets_cached(p, src));
         }
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
         self.last_findings = findings.clone();
 
+        let prev_files: DetSet<RepoPath> = self
+            .last_diagnostics
+            .iter()
+            .filter(|(_, d)| !d.is_empty())
+            .map(|(p, _)| p.clone())
+            .collect();
         let mut by_file: DetMap<RepoPath, Vec<LspDiagnostic>> = DetMap::new();
-        for p in self.buffers.keys() {
-            by_file.insert(p.clone(), Vec::new());
-        }
         for f in &findings {
             if f.suppression.is_some() {
                 continue;
@@ -432,6 +442,9 @@ impl LspServerState {
                 .push(self.finding_to_diagnostic(f));
         }
         self.last_diagnostics = by_file.clone();
+        for old_p in prev_files {
+            by_file.entry(old_p).or_default();
+        }
         by_file
     }
 
@@ -459,11 +472,7 @@ impl LspServerState {
             }
         }
 
-        let prev_files: DetSet<RepoPath> = self.last_diagnostics.keys().cloned().collect();
-        let mut diags = self.evaluate_workspace_graph(true);
-        for old_p in prev_files {
-            diags.entry(old_p).or_default();
-        }
+        let diags = self.evaluate_workspace_graph(true);
         self.last_scan_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         self.state_label = "ready".into();
         self.status_message = None;
@@ -489,6 +498,7 @@ impl LspServerState {
 
         self.buffers.remove(path);
         self.cached_units.remove(path);
+        self.cached_secrets.remove(path);
         let mut res = self.did_save(path);
         res.entry(path.clone()).or_default();
         res
@@ -514,6 +524,7 @@ impl LspServerState {
                 // Deleted
                 if self.buffers.remove(&rp).is_some() {
                     self.cached_units.remove(&rp);
+                    self.cached_secrets.remove(&rp);
                     self.trees.remove(&rp);
                     removed.push(rp.clone());
                     anchor.get_or_insert(rp);
@@ -540,6 +551,22 @@ impl LspServerState {
             out.entry(rp).or_default();
         }
         out
+    }
+
+    fn scan_secrets_cached(&mut self, path: &RepoPath, src: &str) -> Vec<Finding> {
+        let digest = ContentDigest::hash(
+            "fouine.lsp-secrets.v1",
+            &[src.as_bytes(), self.pack.rpack_digest.as_bytes()],
+        );
+        if let Some((cached_digest, findings)) = self.cached_secrets.get(path)
+            && *cached_digest == digest
+        {
+            return findings.clone();
+        }
+        let found = self.pack.scan_secrets_as_findings(path.as_str(), src);
+        self.cached_secrets
+            .insert(path.clone(), (digest, found.clone()));
+        found
     }
 
     fn refresh_single_unit(&mut self, path: &RepoPath, text: &str) -> UnitFacts {
@@ -2083,6 +2110,53 @@ mod tests {
 
         let rescan = msgs.iter().find(|m| m["id"] == 6).unwrap();
         assert_eq!(rescan["result"]["state"], "ready");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evaluate_workspace_emits_sparse_diagnostics_and_caches_secrets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fouine-lsp-sparse-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("clean.go"), "package main\nfunc ok() {}\n").unwrap();
+        fs::write(
+            tmp.join("dirty.py"),
+            "import yaml\ndef load_it(raw):\n    return yaml.load(raw)\n",
+        )
+        .unwrap();
+
+        let root_uri = fs_path_to_uri(&tmp);
+        let mut lsp = LspServerState::new(root_uri, None);
+        let initial = lsp.index_workspace_from_disk();
+        let clean = RepoPath::new("clean.go").unwrap();
+        let dirty = RepoPath::new("dirty.py").unwrap();
+
+        assert!(
+            !initial.contains_key(&clean),
+            "clean files should not emit empty diagnostic arrays: {initial:?}"
+        );
+        assert!(
+            initial.get(&dirty).is_some_and(|d| !d.is_empty()),
+            "dirty file should emit diagnostics: {initial:?}"
+        );
+        assert!(lsp.cached_secrets.contains_key(&clean));
+        assert!(lsp.cached_secrets.contains_key(&dirty));
+
+        // Fixing dirty.py should emit an empty diagnostic slice once to clear it, then omit it afterwards.
+        fs::write(tmp.join("dirty.py"), "def load_it(raw):\n    return raw\n").unwrap();
+        let cleared = lsp.index_workspace_from_disk();
+        assert_eq!(cleared.get(&dirty).map(Vec::len), Some(0));
+        assert!(!cleared.contains_key(&clean));
+
+        let steady = lsp.index_workspace_from_disk();
+        assert!(
+            steady.is_empty(),
+            "subsequent clean scan should emit no notifications: {steady:?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

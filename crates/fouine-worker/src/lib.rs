@@ -324,6 +324,10 @@ fn walk_dir_paths(
             continue;
         }
         if path.is_dir() {
+            // Do not cross into nested git checkouts or worktrees embedded inside a workspace.
+            if path.join(".git").exists() {
+                continue;
+            }
             let rel_str = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -1220,6 +1224,7 @@ func load(path string) ([]byte, error) {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("ignored_dir")).unwrap();
         fs::create_dir_all(dir.join(".claude/worktrees/wt1")).unwrap();
+        fs::create_dir_all(dir.join("nested_repo/.git")).unwrap();
 
         fs::write(
             dir.join(".gitignore"),
@@ -1231,6 +1236,7 @@ func load(path string) ([]byte, error) {
         fs::write(dir.join("src/keep.gen.go"), "package main\n").unwrap();
         fs::write(dir.join("ignored_dir/bad.go"), "package main\n").unwrap();
         fs::write(dir.join(".claude/worktrees/wt1/dup.go"), "package main\n").unwrap();
+        fs::write(dir.join("nested_repo/main.go"), "package main\n").unwrap();
 
         let files = load_workspace_files(&dir).unwrap();
         let paths: Vec<&str> = files.keys().map(RepoPath::as_str).collect();
@@ -1240,6 +1246,10 @@ func load(path string) ([]byte, error) {
         assert!(!paths.contains(&"ignored_dir/bad.go"), "paths: {paths:?}");
         assert!(
             !paths.contains(&".claude/worktrees/wt1/dup.go"),
+            "paths: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"nested_repo/main.go"),
             "paths: {paths:?}"
         );
         let _ = fs::remove_dir_all(&dir);
