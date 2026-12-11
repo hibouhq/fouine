@@ -1,0 +1,11 @@
+rules:
+  - id: H-PY-009
+    name: unsafe-yaml-load
+    languages: [python]
+    severity: ERROR
+    message: Unsafe yaml.load without SafeLoader enables arbitrary object deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    patterns:
+      - pattern: yaml.load($DATA)
+      - pattern-not: yaml.load($DATA, Loader=SafeLoader)

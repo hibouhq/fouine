@@ -1,8 +1,0 @@
-apiVersion: fouine.hibou.dev/v1
-kind: SearchRule
-id: FM001
-name: invalid-suppression
-languages: [java, go, rust, typescript, python, kubernetes, helm, terraform, dockerfile]
-cwe: [CWE-710]
-severity: WARNING
-message: Invalid or unjustified inline suppression directive.

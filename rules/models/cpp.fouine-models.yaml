@@ -1,0 +1,44 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: cpp-core-posix-libc
+languages: [cpp]
+
+param_sources:
+  - category: env-or-cli
+    param_raw_contains: [argv]
+
+sources:
+  - category: env-or-cli
+    call_equals: [getenv, std::getenv, fgets, gets, scanf, getline, std::getline]
+  - category: http-input
+    call_equals: [recv, recvfrom, read]
+
+sanitizers:
+  - category: int-parse
+    call_equals: [atoi, atol, atoll, strtol, strtoul, strtoll, std::stoi, std::stol, std::stoul]
+
+propagators:
+  - method_names: [c_str, data, str, substr]
+  - method_names: [append]
+    from_arg: 0
+    to_receiver: true
+  - call_equals: [strcpy, strncpy, strcat, strncat, memcpy, memmove]
+    from_arg: 1
+    to_arg: 0
+  - call_equals: [sprintf, snprintf]
+    from_arg: 2
+    to_arg: 0
+
+sinks:
+  - category: cmd-exec
+    call_equals: [system, std::system, popen, execl, execlp, execv, execvp, execve]
+    scan_all_args: true
+  - category: sql-exec
+    call_equals: [sqlite3_exec, mysql_query, PQexec, PQexecParams]
+    scan_all_args: true
+  - category: path-traversal
+    call_equals: [fopen, open, openat, remove, unlink, std::ifstream, std::ofstream]
+    arg_slot: 0
+  - category: buffer-overflow
+    call_equals: [strcpy, strcat, gets, sprintf]
+    scan_all_args: true

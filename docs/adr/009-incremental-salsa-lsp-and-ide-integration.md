@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §7
+Proposed (2026-12-07; amended 2026-12-10 by [ADR-015](015-frontend-lowering-precision-and-enterprise-sast-parity.md) — unified Stage 2 `compute_scc_summary_key` invalidation on `did_save`; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md) — hover/diagnostic UX & unified suppression quick-fixes). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §7
 and complements [Hibou ADR-042](https://github.com/hibouhq/hibou/blob/main/docs/adr/042-ide-extensions.md).
 
 ## Context
@@ -104,14 +104,23 @@ editor usage with **zero code duplication**:
    - Speaks standard LSP 3.17/3.18 directly over `stdin`/`stdout` with zero dependency on
      `hibou`.
 
-### 4. Code Actions & Privacy Invariants
+### 4. Diagnostic Display, Hover Card, Code Actions & Privacy Invariants ([ADR-016 §5–§6](016-rule-identity-naming-spec-and-unified-suppressions.md))
 
-- **Snippet Quick-Fixes:** Offers two code actions on every finding:
-  1.Rule-remediation auto-fix when the rule declares a deterministic AST `fix:` rewrite;
+- **Diagnostic & Hover Display Contract:**
+  - Every LSP diagnostic sets `code: "<id>"` (e.g., `"H-GO-002"`) and formats its
+    summary as `[CWE-78] H-GO-002 (command-injection): <message>`.
+  - `textDocument/hover` renders a structured Markdown card combining:
+    1. Header: `` `H-GO-002` **(`command-injection`)** — *High* ``
+    2. Concise description message
+    3. `**Weaknesses:**` clickable MITRE CWE links (`[CWE-78](https://cwe.mitre.org/data/definitions/78.html)`)
+    4. `**Data / Provenance Flow:**` numbered clickable `path:line` witness steps (for taint / cross-resource / Helm flows).
+- **Snippet Quick-Fixes (Unified Across SAST, IaC & Secrets):** Offers consistent code actions on every finding:
+  1. Rule-remediation auto-fix when the rule declares a deterministic AST `fix:` rewrite;
   2. Native suppression insertion (`// #nosec <ID> -- ${1:reason}`, `# nosec <ID> -- ${1:reason}`
-     in YAML/HCL/Dockerfile, or `fouine:disable <ID> -- ${1:reason}`) using LSP 3.18
+     in `#`-comment languages, or `fouine:disable <ID> -- ${1:reason}`) using LSP 3.18
      snippet cursor placement on `reason` (falling back to plain template on 3.17 clients,
-     matching [Hibou ADR-042](https://github.com/hibouhq/hibou/blob/main/docs/adr/042-ide-extensions.md)).
+     matching [Hibou ADR-042](https://github.com/hibouhq/hibou/blob/main/docs/adr/042-ide-extensions.md)
+     and aligning `hibou/internal/lsp/directives.go` so SAST, IaC, and Secrets share one contract).
 - **Hard Privacy Invariant:** `fouine-lsp` links `fouine-cache` in **strict read-only
   remote mode** (`RemoteAccess::ReadOnly`). Uncommitted source code, ASTs, summaries, and
   findings **never** leave the developer's machine.

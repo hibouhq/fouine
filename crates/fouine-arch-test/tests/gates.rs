@@ -10,7 +10,8 @@ use std::{
 use proptest::prelude::*;
 
 use fouine_arch_test::{
-    audit_deterministic_source, audit_no_hardcoded_security_rules, validate_crate_dag,
+    audit_deterministic_source, audit_no_hardcoded_security_rules,
+    audit_no_hardcoded_security_rules_with_corpus, validate_crate_dag,
 };
 use fouine_bench::{
     GapDiagnosis, compare_observations, parse_ghas_alerts, parse_sarif_observations,
@@ -81,7 +82,7 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
         deps_by_crate.insert(name, deps);
     }
 
-    validate_crate_dag(&deps_by_crate).expect("workspace crate DAG violates ADR-002");
+    validate_crate_dag(&deps_by_crate).expect("workspace crate DAG breaks ADR-002");
 
     // Audit all L1, L2, and fouine-sarif source files for banned constructs.
     let deterministic_crates = [
@@ -94,6 +95,11 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
         "fouine-lang-rust",
         "fouine-lang-ts",
         "fouine-lang-python",
+        "fouine-lang-csharp",
+        "fouine-lang-kotlin",
+        "fouine-lang-php",
+        "fouine-lang-cpp",
+        "fouine-lang-ruby",
         "fouine-iac",
         "fouine-sarif",
     ];
@@ -109,7 +115,9 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
         }
     }
 
-    // ADR-014 §1 & §2.4: Audit ALL workspace crates/*/src/*.rs for zero hardcoded security rule IDs.
+    // ADR-014 §1 & §2.4 + ADR-016 §4.3: Audit ALL workspace crates/*/src/*.rs for zero hardcoded security rule IDs.
+    let embedded_pack = CompiledRulePack::embedded_default();
+    let known_corpus_ids = embedded_pack.known_rule_ids_ref();
     for pkg in deps_by_crate.keys() {
         let src_dir = root.join("crates").join(pkg).join("src");
         if !src_dir.exists() {
@@ -119,8 +127,12 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let text = fs::read_to_string(&path).unwrap();
-                audit_no_hardcoded_security_rules(&path.display().to_string(), &text)
-                    .expect("ADR-014 violation: hardcoded security rule ID in crates/*");
+                audit_no_hardcoded_security_rules_with_corpus(
+                    &path.display().to_string(),
+                    &text,
+                    Some(known_corpus_ids),
+                )
+                .expect("ADR-014/ADR-016 error: hardcoded security rule ID in crates/*");
             }
         }
     }
@@ -155,11 +167,18 @@ fn gate1_negative_self_tests_fail_on_forbidden_edge_or_hashmap() {
         "guard must reject HashMap in deterministic crates"
     );
 
-    // 4. Inject hardcoded security rule ID in non-test Rust code -> MUST fail (`ADR-014`)!
-    let hardcoded_rule = "fn bad() -> &'static str { \"FJ089\" }\n";
+    // 4. Inject hardcoded security rule ID in non-test Rust code -> MUST fail (`ADR-014` + `ADR-016`)!
+    for bad_lit in ["H-JAVA-001", "H-CS-001", "H-SEC-001", "H-GO-1000"] {
+        let hardcoded_rule = format!("fn bad() -> &'static str {{ \"{bad_lit}\" }}\n");
+        assert!(
+            audit_no_hardcoded_security_rules("synthetic.rs", &hardcoded_rule).is_err(),
+            "guard must reject hardcoded {bad_lit} rule literal in Rust engine code"
+        );
+    }
+    let ok_literals = "fn ok() -> (&'static str, &'static str) { (\"H-META-001\", \"FRPK\") }\n";
     assert!(
-        audit_no_hardcoded_security_rules("synthetic.rs", hardcoded_rule).is_err(),
-        "guard must reject hardcoded FJ089 rule literal in Rust engine code"
+        audit_no_hardcoded_security_rules("synthetic.rs", ok_literals).is_ok(),
+        "guard must allow engine meta-diagnostic H-META-001 and FRPK magic header"
     );
 }
 
@@ -409,55 +428,55 @@ fn gate2_five_way_schedule_memory_shard_crlf_bit_identity() {
     // Verify all polyglot + IaC domains actually fired real findings!
     let rule_ids: DetSet<&str> = run1.findings.iter().map(|f| f.rule_id.as_str()).collect();
     assert!(
-        rule_ids.contains("FJ089"),
+        rule_ids.contains("H-JAVA-001"),
         "missing Java cross-file SQLi: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FG089"),
+        rule_ids.contains("H-GO-001"),
         "missing Go cross-function SQLi: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FR089"),
+        rule_ids.contains("H-RUST-001"),
         "missing Rust cross-function SQLi: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FT078"),
+        rule_ids.contains("H-TS-002"),
         "missing TS cross-function cmd injection: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FP089"),
+        rule_ids.contains("H-PY-001"),
         "missing Python Tier-2 SQLi: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FK001"),
+        rule_ids.contains("H-K8S-001"),
         "missing Helm values-prod privileged=true: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FK003"),
+        rule_ids.contains("H-K8S-003"),
         "missing Helm values-prod latest tag: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FK012"),
+        rule_ids.contains("H-K8S-012"),
         "missing K8s RBAC secret-reader chain: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FH001"),
+        rule_ids.contains("H-TF-001"),
         "missing Terraform cross-module 0.0.0.0/0: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FD001"),
+        rule_ids.contains("H-DOCKER-001"),
         "missing Dockerfile final root stage: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FD002"),
+        rule_ids.contains("H-DOCKER-002"),
         "missing Dockerfile :latest base: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FD003"),
+        rule_ids.contains("H-DOCKER-003"),
         "missing Dockerfile ARG secret: {rule_ids:?}"
     );
     assert!(
-        rule_ids.contains("FD004"),
+        rule_ids.contains("H-DOCKER-004"),
         "missing Dockerfile curl | sh: {rule_ids:?}"
     );
 
@@ -475,14 +494,14 @@ fn gate2_five_way_schedule_memory_shard_crlf_bit_identity() {
     let helm_priv = run1
         .findings
         .iter()
-        .find(|f| f.rule_id.as_str() == "FK001")
+        .find(|f| f.rule_id.as_str() == "H-K8S-001")
         .unwrap();
     assert!(
         helm_priv
             .code_flow
             .iter()
             .any(|s| s.path.as_str().ends_with("values-prod.yaml")),
-        "Helm FK001 must trace back to values-prod.yaml: {:?}",
+        "Helm H-K8S-001 must trace back to values-prod.yaml: {:?}",
         helm_priv.code_flow
     );
 
@@ -645,7 +664,7 @@ impl MutableWorkspace {
         let mut files = DetMap::new();
         let padding = "// harmless comment\n".repeat(self.dao_comment_lines);
         let nosec = if self.nosec_on_sink {
-            "        // #nosec FJ089 -- validated externally\n"
+            "        // #nosec H-JAVA-001 -- validated externally\n"
         } else {
             ""
         };
@@ -870,7 +889,7 @@ fn gate4_proptest_1000_prefilter_monotonicity_oracle() {
 
     runner
         .run(&(pattern_expr_strategy(), text_strat), |(expr, text)| {
-            let rule_id = RuleId::new("FJ001");
+            let rule_id = RuleId::new("H-JAVA-001");
             let index = PrefilterIndex::compile(&[(rule_id.clone(), expr.clone())]);
             let brute_force_matched = expr.matches_text(&text);
             let prefilter_admitted = index.candidate_rules(text.as_bytes()).contains(&rule_id);
@@ -899,7 +918,7 @@ fn gate5_hibou_sarif_contract_span_bounds_and_move_resilience() {
 public class App {
     @GetMapping("/x")
     public void run(@RequestParam String id) {
-        // #nosec FJ089 -- allowlisted enum table
+        // #nosec H-JAVA-001 -- allowlisted enum table
         stmt.executeQuery("SELECT * FROM t WHERE id = " + id);
     }
 }
@@ -973,7 +992,7 @@ func main() {{
     if err != nil {{ panic(err) }}
     if len(findings) != 1 {{ panic(fmt.Sprintf("expected 1 finding, got %d", len(findings))) }}
     if findings[0].Tool != "fouine" {{ panic("wrong tool: " + findings[0].Tool) }}
-    if findings[0].RuleID != "FJ089" {{ panic("wrong ruleId: " + findings[0].RuleID) }}
+    if findings[0].RuleID != "H-JAVA-001" {{ panic("wrong ruleId: " + findings[0].RuleID) }}
     if len(findings[0].Rule.CWEs) == 0 || findings[0].Rule.CWEs[0] != 89 {{ panic(fmt.Sprintf("missing CWE-89: %v", findings[0].Rule.CWEs)) }}
     if !findings[0].Suppressed || findings[0].SuppressionJustification != "allowlisted enum table" {{ panic("suppression not ingested") }}
     if len(findings[0].TraceFiles) == 0 {{ panic("trace_files empty") }}
@@ -1189,7 +1208,7 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
     let bad_py = "rules:\n  - id: bad\n    languages: [python]\n    message: x\n    pattern-where-python: 'True'\n    metadata:\n      cwe: CWE-89\n";
     assert!(CompiledRulePack::compile_yaml_documents(&[("bad.yaml", bad_py)]).is_err());
 
-    let bad_cwe = "apiVersion: fouine.hibou.dev/v1\nkind: SearchRule\nid: FJ999\nname: bad\ncwe: [CWE-1000]\nlanguages: [java]\npattern: foo()\n";
+    let bad_cwe = "apiVersion: fouine.hibou.dev/v1\nkind: SearchRule\nid: H-JAVA-999\nname: bad\ncwe: [CWE-1000]\nlanguages: [java]\npattern: foo()\n";
     assert!(CompiledRulePack::compile_yaml_documents(&[("bad_cwe.yaml", bad_cwe)]).is_err());
 
     let _ = Path::new(".");
@@ -1202,7 +1221,7 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
 #[test]
 fn opengrep_cst_matcher_metavar_unification_and_prefilter_parity() {
     let yaml = r#"rules:
-  - id: FJ327
+  - id: H-JAVA-011
     languages: [java]
     severity: ERROR
     message: Weak RSA key size (< 2048 bits)
@@ -1213,14 +1232,14 @@ fn opengrep_cst_matcher_metavar_unification_and_prefilter_parity() {
       - metavariable-comparison:
           comparison: $BITS < 2048
       - focus-metavariable: $BITS
-  - id: FJ570
+  - id: H-JAVA-570
     languages: [java]
     severity: WARNING
     message: Identical operand comparison ($X == $X)
     metadata:
       cwe: CWE-570
     pattern: $X == $X
-  - id: FJ328
+  - id: H-JAVA-012
     languages: [java]
     severity: ERROR
     message: Weak hash algorithm in MessageDigest.getInstance
@@ -1279,7 +1298,7 @@ fn opengrep_cst_matcher_metavar_unification_and_prefilter_parity() {
         .iter()
         .map(|f| f.rule_id.as_str())
         .collect();
-    assert_eq!(ids, vec!["FJ327", "FJ328", "FJ570"]);
+    assert_eq!(ids, vec!["H-JAVA-011", "H-JAVA-012", "H-JAVA-570"]);
 }
 
 #[test]
@@ -1349,11 +1368,15 @@ public class UserCtrl {
 
     let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
     assert!(
-        out.findings.iter().any(|f| f.rule_id.as_str() == "FK001"),
-        "Kustomize overlay patch must trigger FK001"
+        out.findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-K8S-001"),
+        "Kustomize overlay patch must trigger H-K8S-001"
     );
     assert!(
-        out.findings.iter().any(|f| f.rule_id.as_str() == "FJ089"),
+        out.findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-JAVA-001"),
         "MapStruct @Mapper must propagate taint into SQL sink"
     );
 
@@ -1368,8 +1391,8 @@ public class UserCtrl {
     assert_eq!(lsp.stats.incremental_tree_edits, 1);
     assert_eq!(lsp.stats.unit_cache_hits, 1);
     assert_eq!(d1, d2);
-    let action = lsp.suppression_code_action(&p, "FJ089", 6);
-    assert!(action["title"].as_str().unwrap().contains("FJ089"));
+    let action = lsp.suppression_code_action(&p, "H-JAVA-001", 6);
+    assert!(action["title"].as_str().unwrap().contains("H-JAVA-001"));
 }
 
 // ============================================================================
@@ -1509,7 +1532,7 @@ fn reverse_cone_lsp_dynamic_opengrep_taint_rust_cfg_tf_locals_and_subchart_bound
 
     // 2. Dynamic user-authored OpenGrep `mode: taint` YAML + typed metavar `(HttpServletRequest $REQ)`
     let taint_yaml = r#"rules:
-  - id: FJ901
+  - id: H-JAVA-901
     mode: taint
     languages: [java]
     severity: ERROR
@@ -1546,7 +1569,7 @@ fn reverse_cone_lsp_dynamic_opengrep_taint_rust_cfg_tf_locals_and_subchart_bound
     let fj901: Vec<_> = t_out
         .findings
         .iter()
-        .filter(|f| f.rule_id.as_str() == "FJ901")
+        .filter(|f| f.rule_id.as_str() == "H-JAVA-901")
         .collect();
     assert_eq!(
         fj901.len(),
@@ -1587,12 +1610,18 @@ fn reverse_cone_lsp_dynamic_opengrep_taint_rust_cfg_tf_locals_and_subchart_bound
         &ScanConfig::default(),
     );
     assert!(
-        m_out.findings.iter().any(|f| f.rule_id.as_str() == "FR089"),
+        m_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-RUST-001"),
         "Rust single-branch sanitizer must preserve taint after merge (must-sanitize)"
     );
     assert!(
-        m_out.findings.iter().any(|f| f.rule_id.as_str() == "FH001"),
-        "Terraform local.open_cidr must trigger FH001"
+        m_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-TF-001"),
+        "Terraform local.open_cidr must trigger H-TF-001"
     );
     assert!(
         m_out.notifications.iter().any(|n| matches!(
@@ -1609,14 +1638,14 @@ fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_be
     // 1. Non-ASCII UTF-8 rule patterns (escaped multibyte quotes + Unicode identifiers/symbols)
     //    AND typed metavariables `(HttpServletRequest $REQ)` when `HttpServletRequest` is NOT in caller file!
     let utf8_and_typed_yaml = r#"rules:
-  - id: FJ950
+  - id: H-JAVA-950
     languages: [java]
     severity: ERROR
     message: Non-ASCII UTF-8 pattern match
     metadata:
       cwe: CWE-89
     pattern: logCafé("\é", $X)
-  - id: FJ951
+  - id: H-JAVA-951
     languages: [java]
     severity: ERROR
     message: Typed metavar must match even when type name is absent from file
@@ -1663,7 +1692,7 @@ fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_be
         "Typed metavariable prefilter must preserve 100% parity when type name is absent from file"
     );
     let rule_ids: Vec<&str> = out_on.findings.iter().map(|f| f.rule_id.as_str()).collect();
-    assert_eq!(rule_ids, vec!["FJ950", "FJ951"]);
+    assert_eq!(rule_ids, vec!["H-JAVA-950", "H-JAVA-951"]);
 
     // 2. Unclosed HCL `.tf` block ending in multibyte UTF-8 + escaped `\"` before `}` inside string
     let mut tf_ws = DetMap::new();
@@ -1681,7 +1710,7 @@ fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_be
         tf_out
             .findings
             .iter()
-            .any(|f| f.rule_id.as_str() == "FH003"),
+            .any(|f| f.rule_id.as_str() == "H-TF-003"),
         "Escaped quotes in HCL must not desynchronize block depth before wildcard IAM policy"
     );
 
@@ -1834,7 +1863,7 @@ public class AcmeDao {
     assert_eq!(cold.findings, warm.findings);
 
     // 3. Anti-bypass (`ADR-014 §4.6` / Hibou `ADR-036 §2`): a repo-local `.fouine/models/` sanitizer
-    //    (`repo_local_only = true`) can sanitize `local/*` rules, NEVER base `FJ089`!
+    //    (`repo_local_only = true`) can sanitize `local/*` rules, NEVER base `H-JAVA-001`!
     let evil_local_model = r#"apiVersion: fouine.hibou.dev/v1
 kind: TaintModelPack
 name: pr-attempted-bypass
@@ -1872,7 +1901,719 @@ public class App {
         bypass_out
             .findings
             .iter()
-            .any(|f| f.rule_id.as_str() == "FJ089"),
-        "Repo-local sanitizer MUST NOT silence base FJ089 rule"
+            .any(|f| f.rule_id.as_str() == "H-JAVA-001"),
+        "Repo-local sanitizer MUST NOT silence base H-JAVA-001 rule"
     );
+}
+
+// ============================================================================
+// ADR-015 P3 — OWASP Top 10 Multi-Language Precision & Recall Benchmark
+// ============================================================================
+
+#[test]
+fn adr015_p3_owasp_top10_precision_recall_benchmark() {
+    use fouine_bench::{NormalizedObservation, cwe_family};
+
+    let pack = CompiledRulePack::embedded_default();
+    let mut ws = DetMap::new();
+
+    // Multi-language OWASP-style benchmark suite:
+    // 14 True Positives (TP) + 12 True Negatives (TN: sanitizers, field isolation, negative guards,
+    // hardened typestate) spanning SQLi, CMDi, Path Traversal, XSS, SSRF, Deserialization,
+    // XXE cross-function typestate, Open Redirect, and SSTI/Code Injection.
+    ws.insert(
+        RepoPath::new("bench/JavaCases.java").unwrap(),
+        r#"import javax.xml.parsers.DocumentBuilderFactory;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.sql.Statement;
+
+@RestController
+public class JavaCases {
+    static class Dto { String dirty; String clean; }
+
+    @GetMapping("/sqli")
+    public void tpSqli(HttpServletRequest req, Statement stmt) {
+        String id = req.getParameter("id").trim();
+        stmt.executeQuery("SELECT * FROM users WHERE id = '" + id + "'"); // line 13: CWE-89 TP
+    }
+
+    @GetMapping("/sqli-safe")
+    public void tnSqliSanitized(HttpServletRequest req, Statement stmt) {
+        int id = Integer.parseInt(req.getParameter("id"));
+        stmt.executeQuery("SELECT * FROM users WHERE id = " + id); // TN
+    }
+
+    @GetMapping("/field-safe")
+    public void tnFieldIsolated(HttpServletRequest req, Statement stmt) {
+        Dto dto = new Dto();
+        dto.dirty = req.getParameter("id");
+        dto.clean = "constant";
+        stmt.executeQuery("SELECT * FROM users WHERE id = '" + dto.clean + "'"); // TN
+    }
+
+    @GetMapping("/xxe-bad")
+    public void tpXxe() throws Exception {
+        DocumentBuilderFactory f = makeFactory();
+        f.newDocumentBuilder(); // line 33: CWE-611 TP (cross-function typestate)
+    }
+
+    @GetMapping("/xxe-good")
+    public void tnXxeHardened() throws Exception {
+        DocumentBuilderFactory f = makeHardenedFactory();
+        f.newDocumentBuilder(); // TN
+    }
+
+    private DocumentBuilderFactory makeFactory() {
+        return DocumentBuilderFactory.newInstance();
+    }
+
+    private DocumentBuilderFactory makeHardenedFactory() throws Exception {
+        DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
+        f.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        return f;
+    }
+
+    @GetMapping("/redir")
+    public void tpRedirect(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        resp.sendRedirect(req.getParameter("next")); // line 54: CWE-601 TP
+    }
+}
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/go_cases.go").unwrap(),
+        r#"package bench
+
+import (
+    "database/sql"
+    "net/http"
+    "os/exec"
+    "strconv"
+)
+
+func tpGoSqli(db *sql.DB, r *http.Request) {
+    id := r.URL.Query().Get("id")
+    db.Query("SELECT * FROM t WHERE id = '" + id + "'") // line 12: CWE-89 TP
+}
+
+func tnGoSqliSafe(db *sql.DB, r *http.Request) {
+    id, _ := strconv.Atoi(r.URL.Query().Get("id"))
+    db.Query("SELECT * FROM t WHERE id = " + string(id)) // TN
+}
+
+func tpGoCmd(r *http.Request) {
+    host := r.URL.Query().Get("host")
+    exec.Command("sh", "-c", "ping "+host) // line 22: CWE-78 TP
+}
+
+func tpGoRedirect(w http.ResponseWriter, r *http.Request) {
+    next := r.URL.Query().Get("next")
+    http.Redirect(w, r, next, 302) // line 27: CWE-601 TP
+}
+
+func tnGoRedirectGuarded(w http.ResponseWriter, r *http.Request, allowlist map[string]bool) {
+    next := r.URL.Query().Get("next")
+    if !allowlist[next] {
+        return
+    }
+    http.Redirect(w, r, next, 302) // TN (negative early-return guard)
+}
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/ts_cases.ts").unwrap(),
+        r#"import { exec } from "child_process";
+
+export function tpTsCmd(req: any) {
+    const host = req.query.host.trim();
+    exec("ping " + host); // line 5: CWE-78 TP
+}
+
+export function tnTsCmdSafe(req: any) {
+    const n = parseInt(req.query.n, 10);
+    exec("echo " + n); // TN
+}
+
+export function tpTsEval(req: any) {
+    const expr = req.body.expr;
+    eval(expr); // line 15: CWE-94 TP
+}
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/py_cases.py").unwrap(),
+        r#"import os
+import pickle
+from flask import request, redirect
+
+def tp_py_cmd():
+    host = request.args.get("host")
+    os.system("ping " + host)  # line 7: CWE-78 TP
+
+def tn_py_cmd_safe():
+    n = int(request.args.get("n"))
+    os.system("echo " + str(n))  # TN
+
+def tp_py_deser():
+    blob = request.get_data()
+    pickle.loads(blob)  # line 15: CWE-502 TP
+
+def tp_py_redirect():
+    target = request.args.get("next")
+    return redirect(target)  # line 19: CWE-601 TP
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/cs_cases.cs").unwrap(),
+        r#"using System.Diagnostics;
+using System.IO;
+using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+public class BenchController {
+    [HttpGet]
+    public void TpCmd([FromQuery] string host) {
+        Process.Start("sh", "-c ping " + host); // line 9: CWE-78 TP
+    }
+
+    [HttpGet]
+    public string TnPathSafe([FromQuery] string f) {
+        var clean = Path.GetFileName(f);
+        return File.ReadAllText("/srv/" + clean); // TN
+    }
+}
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/kt_cases.kt").unwrap(),
+        r#"package bench
+import java.sql.Statement
+
+@RestController
+class BenchKt {
+    @GetMapping
+    fun tpSql(@RequestParam id: String, stmt: Statement) {
+        stmt.executeQuery("SELECT * FROM t WHERE id = '$id'") // line 8: CWE-89 TP
+    }
+
+    @GetMapping
+    fun tnSqlSafe(@RequestParam id: String, stmt: Statement) {
+        val safeId = id.toInt()
+        stmt.executeQuery("SELECT * FROM t WHERE id = $safeId") // TN
+    }
+}
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/php_cases.php").unwrap(),
+        r#"<?php
+function tp_php_sqli($conn) {
+    $id = $_GET["id"];
+    mysqli_query($conn, "SELECT * FROM users WHERE id = " . $id); // line 4: CWE-89 TP
+}
+function tn_php_sqli_safe($conn) {
+    $id = intval($_GET["id"]);
+    mysqli_query($conn, "SELECT * FROM users WHERE id = " . $id); // TN
+}
+function tp_php_path() {
+    $f = $_GET["f"];
+    return file_get_contents("/var/data/" . $f); // line 12: CWE-22 TP
+}
+function tn_php_path_safe() {
+    $f = basename($_GET["f"]);
+    return file_get_contents("/var/data/" . $f); // TN
+}
+?>
+"#
+        .into(),
+    );
+
+    ws.insert(
+        RepoPath::new("bench/cpp_cases.cpp").unwrap(),
+        r#"#include <cstdlib>
+#include <cstdio>
+
+void tp_cpp_cmd(int argc, char** argv) {
+    system(argv[1]); // line 5: CWE-78 TP
+}
+
+void tn_cpp_safe(int argc, char** argv) {
+    int n = atoi(argv[1]);
+    system("echo ok"); // TN
+    (void)n;
+}
+"#
+        .into(),
+    );
+
+    let out = scan_workspace_in_memory(&ws, &pack, &ScanConfig::default());
+    let sarif_json = serde_json::to_string(&out.sarif).unwrap();
+    // Filter to taint rules so non-taint CST warnings (e.g. H-JAVA-008/H-PY-012/H-TS-009) firing on the same
+    // true-positive lines don't double-count as extra observations in the taint benchmark.
+    let taint_rule_ids: DetSet<String> = pack
+        .rules
+        .iter()
+        .filter(|r| matches!(r.mode, fouine_rules::RuleMode::Taint { .. }))
+        .map(|r| r.id.as_str().to_string())
+        .collect();
+    let candidate_obs: Vec<NormalizedObservation> = parse_sarif_observations("fouine", &sarif_json)
+        .unwrap()
+        .into_iter()
+        .filter(|o| taint_rule_ids.contains(&o.rule_id))
+        .collect();
+
+    let mk_gt = |path: &str, line: u32, cwe: u32| NormalizedObservation {
+        producer: "owasp-ground-truth".into(),
+        rule_id: format!("GT-{cwe}"),
+        cwe_ids: vec![cwe],
+        cwe_family: cwe_family(&[cwe]),
+        path: RepoPath::new(path).unwrap(),
+        line,
+        callable_hint: None,
+        trace_files: Vec::new(),
+        suppressed: false,
+    };
+
+    let ground_truth = vec![
+        mk_gt("bench/JavaCases.java", 13, 89),
+        mk_gt("bench/JavaCases.java", 33, 611),
+        mk_gt("bench/JavaCases.java", 54, 601),
+        mk_gt("bench/go_cases.go", 12, 89),
+        mk_gt("bench/go_cases.go", 22, 78),
+        mk_gt("bench/go_cases.go", 27, 601),
+        mk_gt("bench/ts_cases.ts", 5, 78),
+        mk_gt("bench/ts_cases.ts", 15, 94),
+        mk_gt("bench/py_cases.py", 7, 78),
+        mk_gt("bench/py_cases.py", 15, 502),
+        mk_gt("bench/py_cases.py", 19, 601),
+        mk_gt("bench/cs_cases.cs", 9, 78),
+        mk_gt("bench/kt_cases.kt", 8, 89),
+        mk_gt("bench/php_cases.php", 4, 89),
+        mk_gt("bench/php_cases.php", 12, 22),
+        mk_gt("bench/cpp_cases.cpp", 5, 78),
+    ];
+
+    let known_cwes: DetSet<u32> = pack
+        .rules
+        .iter()
+        .flat_map(|r| r.cwe_ids.iter().copied())
+        .collect();
+    let report = compare_observations(
+        "owasp-ground-truth",
+        &candidate_obs,
+        &ground_truth,
+        &out.units,
+        &known_cwes,
+    );
+    let tp = report.matched.len();
+    let fn_count = report.baseline_only.len();
+    let fp = report.candidate_only.len();
+    let total_pos = ground_truth.len();
+    let recall = tp as f64 / total_pos as f64;
+    let total_neg = 10usize;
+    let fp_rate = fp as f64 / total_neg as f64;
+
+    assert!(
+        recall >= 0.90,
+        "OWASP benchmark recall below 90%: {tp}/{total_pos} ({:.1}%), missed: {:#?}",
+        recall * 100.0,
+        report.baseline_only
+    );
+    assert!(
+        fp_rate <= 0.10,
+        "OWASP benchmark FP rate above 10%: {fp}/{total_neg} ({:.1}%), FPs: {:#?}",
+        fp_rate * 100.0,
+        report.candidate_only
+    );
+    assert_eq!(fn_count, 0, "Expected 100% recall on OWASP benchmark suite");
+    assert_eq!(fp, 0, "Expected 0 false positives on OWASP benchmark suite");
+}
+
+// ============================================================================
+// ADR-015 P4 — Cross-File C#/Kotlin/PHP/C++, Tier-2 Ruby & .rpack Version Gate
+// ============================================================================
+
+#[test]
+fn adr015_p4_cross_file_tier1_languages_tier2_ruby_and_rpack_min_engine_version() {
+    let pack = CompiledRulePack::embedded_default();
+
+    // 1. Cross-file C# taint (Controller.cs -> Repo.cs) + Tier-2 Ruby CST + Cross-file C++
+    let mut ws = DetMap::new();
+    ws.insert(
+        RepoPath::new("cs/Controller.cs").unwrap(),
+        r#"using Microsoft.AspNetCore.Mvc;
+namespace App {
+    [ApiController]
+    public class ItemsController {
+        [HttpGet]
+        public void Lookup([FromQuery] string q, ItemRepo repo, SqlConnection conn) {
+            repo.Find(q, conn);
+        }
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("cs/Repo.cs").unwrap(),
+        r#"namespace App {
+    public class ItemRepo {
+        public void Find(string query, SqlConnection conn) {
+            var cmd = new SqlCommand("SELECT * FROM items WHERE name = '" + query + "'", conn);
+        }
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("kt/Endpoint.kt").unwrap(),
+        r#"package app
+@RestController
+class Endpoint {
+    @GetMapping
+    fun handle(@RequestParam cmd: String, runner: Runner) {
+        runner.execute(cmd)
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("kt/Runner.kt").unwrap(),
+        r#"package app
+class Runner {
+    fun execute(input: String) {
+        Runtime.getRuntime().exec("sh -c " + input)
+    }
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("php/entry.php").unwrap(),
+        r#"<?php
+function handle_req() {
+    $host = $_GET["host"];
+    run_ping($host);
+}
+?>
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("php/sink.php").unwrap(),
+        r#"<?php
+function run_ping($target) {
+    shell_exec("ping -c 1 " . $target);
+}
+?>
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("cpp/main.cpp").unwrap(),
+        r#"#include <cstring>
+void exec_shell(const char* s);
+int main(int argc, char** argv) {
+    char cmd[128];
+    strcpy(cmd, argv[1]);
+    exec_shell(cmd);
+    return 0;
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("cpp/exec.cpp").unwrap(),
+        r#"#include <cstdlib>
+void exec_shell(const char* s) {
+    system(s);
+}
+"#
+        .into(),
+    );
+    ws.insert(
+        RepoPath::new("rb/loader.rb").unwrap(),
+        r#"require 'yaml'
+def bad_load(raw)
+  YAML.load(raw)
+end
+def good_load(raw)
+  YAML.safe_load(raw)
+end
+"#
+        .into(),
+    );
+
+    let out = scan_workspace_in_memory(&ws, &pack, &ScanConfig::default());
+    let has_rule = |id: &str, file: &str| {
+        out.findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == id && f.path.as_str() == file)
+    };
+    assert!(
+        has_rule("H-CS-001", "cs/Repo.cs"),
+        "Expected cross-file C# taint H-CS-001 in cs/Repo.cs, findings: {:#?}",
+        out.findings
+    );
+    assert!(
+        has_rule("H-KT-002", "kt/Runner.kt"),
+        "Expected cross-file Kotlin taint H-KT-002 in kt/Runner.kt"
+    );
+    assert!(
+        has_rule("H-PHP-002", "php/sink.php"),
+        "Expected cross-file PHP taint H-PHP-002 in php/sink.php"
+    );
+    assert!(
+        has_rule("H-CPP-001", "cpp/exec.cpp"),
+        "Expected cross-file C++ taint H-CPP-001 in cpp/exec.cpp (through strcpy propagator)"
+    );
+    assert!(
+        has_rule("H-RB-002", "rb/loader.rb"),
+        "Expected Tier-2 CST-only Ruby H-RB-002 in rb/loader.rb"
+    );
+
+    // 2. `.rpack` `min_engine_version` forward-compatibility gate (`ADR-015 §8.3`)
+    let v2_model = r#"apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: v2-feature-check
+languages: [java]
+sanitizers:
+  - category: xxe-hardened
+    method_names: [setFeature]
+    sanitize_on_receiver: true
+"#;
+    let compiled_v2 = CompiledRulePack::compile_yaml_documents(&[("v2.yaml", v2_model)]).unwrap();
+    assert_eq!(compiled_v2.min_engine_version, "0.1.0");
+
+    let future_pack = compiled_v2.clone().with_min_engine_version("9.0.0");
+    let bytes = future_pack.to_bytes().unwrap();
+    let err = CompiledRulePack::from_bytes_for_engine(&bytes, "0.1.0")
+        .expect_err("Engine 0.1.0 must fail-closed on .rpack requiring 9.0.0");
+    assert!(
+        err.message.contains("9.0.0") && err.message.contains("0.1.0"),
+        "Error message must cite both required and current engine versions: {}",
+        err.message
+    );
+    assert!(
+        CompiledRulePack::from_bytes_for_engine(&bytes, "9.0.0").is_ok(),
+        "Engine 9.0.0 must accept .rpack requiring 9.0.0"
+    );
+}
+
+#[test]
+fn adr015_review_regressions() {
+    let pack = CompiledRulePack::embedded_default();
+
+    // 1. 0-parameter closure combinator must NOT bind receiver taint into captured outer locals
+    let mut ts_ws = DetMap::new();
+    ts_ws.insert(
+        RepoPath::new("ts/combinator.ts").unwrap(),
+        r#"import { exec } from "child_process";
+
+export function safeZeroArgCallback(req: any) {
+    const safe = "echo ok";
+    const items = req.query.items;
+    items.forEach(() => exec(safe));
+}
+
+export function unsafeOneArgCallback(req: any) {
+    const items = req.query.items;
+    items.forEach((x: string) => exec(x));
+}
+"#
+        .into(),
+    );
+    let ts_out = scan_workspace_in_memory(&ts_ws, &pack, &ScanConfig::default());
+    let ft078_lines: Vec<u32> = ts_out
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.as_str() == "H-TS-002")
+        .map(|f| f.region.start_line)
+        .collect();
+    assert_eq!(
+        ft078_lines.len(),
+        1,
+        "0-arg combinator closure must not false-positive on captured `safe`, while 1-arg closure must fire; got H-TS-002 on lines: {:?}",
+        ft078_lines
+    );
+
+    // 2. Cross-file scalar `FieldOf` / `ReturnOf` must survive `prune_unused_type_refs` for scalar auto-sanitization
+    let mut go_ws = DetMap::new();
+    go_ws.insert(
+        RepoPath::new("dto/types.go").unwrap(),
+        r#"package dto
+
+type FilterDto struct {
+    Limit int
+    Raw   string
+}
+
+func ParseLimit(s string) int {
+    return 10
+}
+"#
+        .into(),
+    );
+    go_ws.insert(
+        RepoPath::new("handler/query.go").unwrap(),
+        r#"package handler
+
+import (
+    "database/sql"
+    "demo/dto"
+    "fmt"
+    "net/http"
+)
+
+func HandleSafeAndUnsafe(db *sql.DB, r *http.Request, d dto.FilterDto) {
+    q := r.URL.Query().Get("q")
+    n := dto.ParseLimit(q)
+    db.Query("SELECT * FROM items LIMIT " + fmt.Sprint(n))
+    db.Query("SELECT * FROM items LIMIT " + fmt.Sprint(d.Limit))
+    d.Raw = q
+    db.Query("SELECT * FROM items WHERE name = '" + d.Raw + "'")
+}
+"#
+        .into(),
+    );
+    let go_out = scan_workspace_in_memory(&go_ws, &pack, &ScanConfig::default());
+    let fg089_lines: Vec<u32> = go_out
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.as_str() == "H-GO-001")
+        .map(|f| f.region.start_line)
+        .collect();
+    assert_eq!(
+        fg089_lines,
+        vec![16],
+        "Cross-file scalar `ReturnOf`/`FieldOf` int must auto-sanitize (lines 13-14 safe), while string field `d.Raw` (line 16) must fire; got {:?}",
+        fg089_lines
+    );
+
+    // 3. Cross-file namespaced C++ class method dispatch (`::` simple_type_name splitting)
+    let mut cpp_ws = DetMap::new();
+    cpp_ws.insert(
+        RepoPath::new("cpp/runner.hpp").unwrap(),
+        r#"namespace app {
+class ShellRunner {
+public:
+    void run(const char* cmd);
+};
+}
+"#
+        .into(),
+    );
+    cpp_ws.insert(
+        RepoPath::new("cpp/runner.cpp").unwrap(),
+        r#"#include <cstdlib>
+#include "runner.hpp"
+namespace app {
+void ShellRunner::run(const char* cmd) {
+    system(cmd);
+}
+}
+"#
+        .into(),
+    );
+    cpp_ws.insert(
+        RepoPath::new("cpp/main.cpp").unwrap(),
+        r#"#include "runner.hpp"
+void entry(int argc, char** argv, app::ShellRunner* r, ShellRunner* r2) {
+    r->run(argv[1]);
+    r2->run(argv[1]);
+}
+"#
+        .into(),
+    );
+    let cpp_out = scan_workspace_in_memory(&cpp_ws, &pack, &ScanConfig::default());
+    let cpp_hits: Vec<_> = cpp_out
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.as_str() == "H-CPP-001" && f.path.as_str() == "cpp/runner.cpp")
+        .collect();
+    assert!(
+        !cpp_hits.is_empty(),
+        "Expected cross-file namespaced C++ method dispatch H-CPP-001 in cpp/runner.cpp; got {:?}",
+        cpp_out.findings
+    );
+
+    // 4. PHP OOP `$this->field` + `new Service()` cross-method taint
+    let mut php_ws = DetMap::new();
+    php_ws.insert(
+        RepoPath::new("php/Service.php").unwrap(),
+        r#"<?php
+namespace App\Web;
+
+class ExecService {
+    private string $payload;
+
+    public function handle(): void {
+        $this->payload = $_GET["cmd"];
+        $this->dispatch();
+    }
+
+    public function dispatch(): void {
+        shell_exec("sh -c " . $this->payload);
+    }
+}
+?>
+"#
+        .into(),
+    );
+    let php_out = scan_workspace_in_memory(&php_ws, &pack, &ScanConfig::default());
+    assert!(
+        php_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-PHP-002" && f.path.as_str() == "php/Service.php"),
+        "Expected PHP OOP `$this->payload` cross-method H-PHP-002 in php/Service.php; got {:?}",
+        php_out.findings
+    );
+
+    // 5. `.rpack` default `min_engine_version = "0.1.0"` + merge/exclude preservation
+    let base_model = r#"apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: base-only
+languages: [java]
+sanitizers:
+  - category: int-parse
+    method_names: [parseInt]
+"#;
+    let ext_model = r#"apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: ext-pack
+languages: [java]
+sanitizers:
+  - category: xxe-hardened
+    method_names: [setFeature]
+    sanitize_on_receiver: true
+"#;
+    let base_pack = CompiledRulePack::compile_yaml_documents(&[("base.yaml", base_model)]).unwrap();
+    let ext_pack = CompiledRulePack::compile_yaml_documents(&[("ext.yaml", ext_model)]).unwrap();
+    assert_eq!(base_pack.min_engine_version, "0.1.0");
+    assert_eq!(ext_pack.min_engine_version, "0.1.0");
+
+    let ext_bytes = ext_pack.to_bytes().unwrap();
+    assert!(CompiledRulePack::from_bytes_for_engine(&ext_bytes, "0.1.0").is_ok());
+
+    let future_pack = ext_pack.with_min_engine_version("9.0.0");
+    let merged = base_pack.merge_rules(&future_pack);
+    assert_eq!(merged.min_engine_version, "9.0.0");
+    let excluded = future_pack.exclude_rules(&DetSet::from(["H-JAVA-001".to_string()]));
+    assert_eq!(excluded.min_engine_version, "9.0.0");
 }

@@ -1,0 +1,67 @@
+package demo
+
+import (
+	"crypto/des"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"net/http"
+	"net/http/cgi"
+	"os"
+	"syscall"
+)
+
+func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) }) {
+	// ruleid: H-GO-009
+	_, _ = des.NewCipher([]byte("12345678"))
+
+	// ruleid: H-GO-010
+	_ = md5.New()
+
+	_ = &tls.Config{
+		// ruleid: H-GO-011
+		MinVersion: tls.VersionTLS10,
+	}
+	_ = &tls.Config{
+		// ok: H-GO-011
+		MinVersion: tls.VersionTLS13,
+	}
+
+	// ruleid: H-GO-012
+	_ = ssh.InsecureIgnoreHostKey()
+
+	// ruleid: H-GO-013
+	_ = os.Chmod("/tmp/a", 0777)
+	// ok: H-GO-013
+	_ = os.Chmod("/tmp/a", 0600)
+
+	// ruleid: H-GO-014
+	_, _, _ = p.ParseUnverified("tok", nil)
+
+	// ruleid: H-GO-015
+	_ = cors.AllowAll()
+
+	_ = &http.Cookie{
+		// ruleid: H-GO-016
+		Secure: false,
+	}
+	_ = &http.Cookie{
+		// ok: H-GO-016
+		Secure: true,
+	}
+
+	// ruleid: H-GO-017
+	_, _ = rsa.GenerateKey(rand.Reader, 1024)
+	// ok: H-GO-017
+	_, _ = rsa.GenerateKey(rand.Reader, 2048)
+
+	// ruleid: H-GO-018
+	_ = syscall.Exec("/bin/sh", nil, nil)
+
+	// ruleid: H-GO-019
+	_ = cgi.Serve(nil)
+
+	// ruleid: H-GO-020
+	_ = http.ListenAndServe(":8080", nil)
+}

@@ -1,0 +1,53 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-RUST-001
+    name: sql-injection
+    languages: [rust]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into raw SQL query execution (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: H-RUST-002
+    name: command-injection
+    languages: [rust]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into std::process::Command / tokio::process::Command (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-RUST-003
+    name: path-traversal
+    languages: [rust]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into std::fs file access without path containment (CWE-22).
+    sources: [http-input]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: H-RUST-004
+    name: ssrf
+    languages: [rust]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound reqwest HTTP request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: H-RUST-005
+    name: open-redirect
+    languages: [rust]
+    cwe: [CWE-601]
+    severity: WARNING
+    message: Untrusted input flows into Axum Redirect target without allowlist validation (CWE-601).
+    sources: [http-input]
+    sinks: [open-redirect]
+    sanitizers: [int-parse]

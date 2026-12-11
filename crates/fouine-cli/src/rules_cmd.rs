@@ -12,6 +12,21 @@ use ed25519_dalek::SigningKey;
 
 use fouine_cache::{OciRulepackClient, RulepackBlobCache, parse_ed25519_public_key, sha256_hex};
 use fouine_core::DetSet;
+
+fn current_engine_semver() -> SemVer {
+    if fouine_core::is_dev_engine_version(fouine_core::ENGINE_VERSION) {
+        return SemVer {
+            major: u64::MAX,
+            minor: 0,
+            patch: 0,
+        };
+    }
+    SemVer::parse(fouine_core::ENGINE_VERSION).unwrap_or(SemVer {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    })
+}
 use fouine_rules::{
     CompiledRulePack, DefaultRulesSpec, IgnoreEntry, OciPackRef, RepoConfig, SemVer, UpgradeLevel,
     VersionCandidate, diff_findings, diff_packs, find_stale_ignore_ids, rewrite_config_pins,
@@ -152,7 +167,7 @@ fn load_cached_pack_for_ref(
             cache.root().display()
         )
     })?;
-    let pack = CompiledRulePack::from_bytes(&bytes)?;
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
     let expected_ns = parsed.expected_namespace(as_alias);
     validate_pack_namespaces(&pack, expected_ns.as_deref())?;
 
@@ -180,7 +195,7 @@ fn load_rpack_file(
     }
     let bytes = fs::read(path)?;
     let sha = sha256_hex(&bytes);
-    let pack = CompiledRulePack::from_bytes(&bytes)?;
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
     let prov = RulepackProvenance {
         pack_ref: path.display().to_string(),
         version: pack.bundle_version.clone(),
@@ -429,7 +444,7 @@ pub fn cmd_rules_push(
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(rpack_path)?;
-    let pack = CompiledRulePack::from_bytes(&bytes)?;
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
     let parsed = OciPackRef::parse(oci_ref_raw)?;
     let version = parsed
         .tag
@@ -497,11 +512,7 @@ pub fn cmd_rules_pull(
     let env_pub_key = std::env::var("FOUINE_RPACK_PUBLIC_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let engine_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
-        major: 0,
-        minor: 1,
-        patch: 0,
-    });
+    let engine_ver = current_engine_semver();
 
     for (raw_ref, as_alias, pub_key_opt) in targets {
         let parsed = OciPackRef::parse(&raw_ref)?;
@@ -563,11 +574,7 @@ pub fn cmd_rules_upgrade(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cache = rulepack_cache(rpack_cache_dir);
     let client = OciRulepackClient::new(token);
-    let engine_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
-        major: 0,
-        minor: 1,
-        patch: 0,
-    });
+    let engine_ver = current_engine_semver();
 
     let loaded_cfg = load_repo_config(workspace_root, config_path)?;
     let cfg_file_path = loaded_cfg
@@ -821,7 +828,27 @@ fn resolve_diff_pack(
     Ok(pack)
 }
 
-/// `fouine rules show <RULE_ID>` (`ADR-014 §4.4`).
+/// Loads optional post-GA `RETIRED.yaml` / `RETIRED.yml` rule IDs from a rule directory (`ADR-016 §1.3`).
+pub fn load_retired_ids_from_dir(
+    dir: &Path,
+) -> Result<Option<DetSet<String>>, fouine_rules::RuleCompileError> {
+    for fname in ["RETIRED.yaml", "RETIRED.yml"] {
+        let candidate = dir.join(fname);
+        if candidate.is_file() {
+            let raw =
+                fs::read_to_string(&candidate).map_err(|e| fouine_rules::RuleCompileError {
+                    code: fouine_core::DiagnosticCode::RuleUnsupportedOp,
+                    source: candidate.display().to_string(),
+                    message: format!("failed to read {}: {e}", candidate.display()),
+                })?;
+            return fouine_rules::parse_retired_rules_yaml(&candidate.display().to_string(), &raw)
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// `fouine rules show <RULE_ID>` (`ADR-014 §4.4`, `ADR-016 §6`).
 pub fn cmd_rules_show(
     rule_id: &str,
     rpack: Option<&Path>,
@@ -830,15 +857,33 @@ pub fn cmd_rules_show(
         Some(p) => CompiledRulePack::from_bytes(&fs::read(p)?)?,
         None => CompiledRulePack::embedded_default(),
     };
-    let rule = pack
-        .rules
-        .iter()
-        .find(|r| r.id.as_str() == rule_id)
-        .ok_or_else(|| format!("rule `{rule_id}` not found in pack"))?;
-    println!(
-        "Rule {} ({}) | severity: {:?} | CWE: {:?}",
-        rule.id, rule.name, rule.severity, rule.cwe_ids
-    );
+    if let Some(rule) = pack.rules.iter().find(|r| r.id.as_str() == rule_id) {
+        if rule.name == rule.id.as_str() || rule.name.is_empty() {
+            println!(
+                "Rule {} | severity: {:?} | CWE: {:?}",
+                rule.id, rule.severity, rule.cwe_ids
+            );
+        } else {
+            println!(
+                "Rule {} ({}) | severity: {:?} | CWE: {:?}",
+                rule.id, rule.name, rule.severity, rule.cwe_ids
+            );
+        }
+    } else if let Some(secret) = pack.secret_rules.iter().find(|r| r.id == rule_id) {
+        if secret.name == secret.id || secret.name.is_empty() {
+            println!(
+                "SecretRule {} | severity: {:?} | CWE: [CWE-{}]",
+                secret.id, secret.severity, secret.cwe_id
+            );
+        } else {
+            println!(
+                "SecretRule {} ({}) | severity: {:?} | CWE: [CWE-{}]",
+                secret.id, secret.name, secret.severity, secret.cwe_id
+            );
+        }
+    } else {
+        return Err(format!("rule `{rule_id}` not found in pack").into());
+    }
     if let Some((path, yaml)) = pack.find_rule_yaml(rule_id) {
         println!("# Source: {path}\n{yaml}");
     }
@@ -862,7 +907,6 @@ fn parse_signing_key_hex(raw: &str) -> Result<SigningKey, Box<dyn std::error::Er
     }
     Ok(SigningKey::from_bytes(&bytes))
 }
-
 
 /// Imports external Kingfisher rule YAML(s) into a compiled `SecretRulePack` YAML document.
 pub fn cmd_rules_import_kingfisher(
@@ -898,7 +942,33 @@ pub fn cmd_rules_import_kingfisher(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let (rules, report) = fouine_rules::import_kingfisher_yaml(&refs)?;
+    let existing_by_slug = if output.is_file()
+        && let Ok(existing_raw) = fs::read_to_string(output)
+    {
+        fouine_rules::load_existing_secret_slug_map(&existing_raw)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let mut start_ordinal_floor: u32 = 2;
+    if let Some(parent) = output.parent() {
+        for candidate_dir in [Some(parent), parent.parent()].into_iter().flatten() {
+            if let Ok(Some(retired)) = load_retired_ids_from_dir(candidate_dir) {
+                for id in retired {
+                    if let Some(rest) = id.strip_prefix("H-SEC-")
+                        && let Ok(n) = rest.parse::<u32>()
+                    {
+                        start_ordinal_floor = start_ordinal_floor.max(n.saturating_add(1));
+                    }
+                }
+            }
+        }
+    }
+    let existing_opt = (!existing_by_slug.is_empty()).then_some(&existing_by_slug);
+    let (rules, report) = fouine_rules::import_kingfisher_yaml_with_existing(
+        &refs,
+        existing_opt,
+        start_ordinal_floor,
+    )?;
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -916,7 +986,16 @@ pub fn cmd_rules_import_kingfisher(
     for rule in &rules {
         let _ = writeln!(yaml, "  - id: {}", serde_json::to_string(&rule.id)?);
         let _ = writeln!(yaml, "    name: {}", serde_json::to_string(&rule.name)?);
-        let _ = writeln!(yaml, "    pattern: {}", serde_json::to_string(&rule.pattern)?);
+        let _ = writeln!(
+            yaml,
+            "    message: {}",
+            serde_json::to_string(&rule.message)?
+        );
+        let _ = writeln!(
+            yaml,
+            "    pattern: {}",
+            serde_json::to_string(&rule.pattern)?
+        );
         if let Some(group) = rule.secret_group {
             let _ = writeln!(yaml, "    secret_group: {group}");
         }
@@ -955,7 +1034,11 @@ pub fn cmd_rules_import_kingfisher(
         );
         let _ = writeln!(yaml, "    cwe_id: {}", rule.cwe_id);
         if !rule.keywords.is_empty() {
-            let _ = writeln!(yaml, "    keywords: {}", serde_json::to_string(&rule.keywords)?);
+            let _ = writeln!(
+                yaml,
+                "    keywords: {}",
+                serde_json::to_string(&rule.keywords)?
+            );
         }
         if !rule.references.is_empty() {
             let _ = writeln!(

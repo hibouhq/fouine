@@ -1,0 +1,174 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-TF-001
+    name: open-security-group
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform resource `{id}` allows unrestricted 0.0.0.0/0 ingress (CWE-284)."
+    match:
+      kinds:
+        - aws_security_group
+        - aws_security_group_rule
+        - aws_vpc_security_group_ingress_rule
+      origin_attr: effective_cidr
+      where:
+        - attr: effective_cidr
+          op: contains
+          value: "0.0.0.0/0"
+  - kind: GraphRule
+    id: H-TF-002
+    name: public-s3-bucket
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: ERROR
+    message: "Terraform S3 resource `{id}` grants public-read or public-read-write ACL (CWE-732)."
+    match:
+      kinds:
+        - aws_s3_bucket
+        - aws_s3_bucket_acl
+      origin_attr: acl
+      where:
+        - attr: acl
+          op: contains_any
+          values: [public-read, public-read-write]
+  - kind: GraphRule
+    id: H-TF-003
+    name: wildcard-iam-policy
+    languages: [terraform]
+    cwe: [CWE-269]
+    severity: ERROR
+    message: "Terraform IAM policy `{id}` grants wildcard '*' permissions (CWE-269)."
+    match:
+      kinds:
+        - aws_iam_policy
+        - aws_iam_role_policy
+        - aws_iam_user_policy
+      where:
+        - attr: raw_body
+          op: contains
+          value: '"*"'
+        - attr: raw_body
+          op: regex
+          value: "(Action|actions)"
+  - kind: GraphRule
+    id: H-TF-004
+    name: aws-rds-publicly-accessible
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform RDS instance `{id}` is publicly accessible from the internet (CWE-284)."
+    match:
+      kinds: [aws_db_instance]
+      where:
+        - attr: publicly_accessible
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-TF-005
+    name: aws-rds-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: ERROR
+    message: "Terraform RDS instance `{id}` disables storage encryption at rest (CWE-311)."
+    match:
+      kinds: [aws_db_instance, aws_rds_cluster]
+      where:
+        - attr: storage_encrypted
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-006
+    name: aws-ebs-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "Terraform EBS volume `{id}` disables encryption at rest (CWE-311)."
+    match:
+      kinds: [aws_ebs_volume]
+      where:
+        - attr: encrypted
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-007
+    name: aws-kms-no-rotation
+    languages: [terraform]
+    cwe: [CWE-320]
+    severity: WARNING
+    message: "Terraform KMS key `{id}` disables automatic key rotation (CWE-320)."
+    match:
+      kinds: [aws_kms_key]
+      where:
+        - attr: enable_key_rotation
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-008
+    name: aws-ec2-imdsv1-allowed
+    languages: [terraform]
+    cwe: [CWE-918]
+    severity: WARNING
+    message: "Terraform EC2 instance `{id}` allows IMDSv1 (http_tokens=optional) instead of enforcing IMDSv2 (CWE-918)."
+    match:
+      kinds: [aws_instance, aws_launch_template]
+      where:
+        - attr: http_tokens
+          op: contains
+          value: "optional"
+  - kind: GraphRule
+    id: H-TF-009
+    name: aws-s3-public-access-unblocked
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: ERROR
+    message: "Terraform S3 public access block `{id}` allows public ACLs (block_public_acls=false) (CWE-732)."
+    match:
+      kinds: [aws_s3_bucket_public_access_block]
+      where:
+        - attr: block_public_acls
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-010
+    name: gcp-public-storage-bucket
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: ERROR
+    message: "Terraform GCP storage IAM resource `{id}` grants public access to allUsers/allAuthenticatedUsers (CWE-732)."
+    match:
+      kinds:
+        - google_storage_bucket_iam_member
+        - google_storage_bucket_iam_binding
+      where:
+        - attr: member
+          op: contains_any
+          values: [allUsers, allAuthenticatedUsers]
+  - kind: GraphRule
+    id: H-TF-011
+    name: azure-storage-weak-tls
+    languages: [terraform]
+    cwe: [CWE-327]
+    severity: ERROR
+    message: "Terraform Azure storage account `{id}` allows deprecated TLS 1.0/1.1 (CWE-327)."
+    match:
+      kinds: [azurerm_storage_account]
+      where:
+        - attr: min_tls_version
+          op: contains_any
+          values: [TLS1_0, TLS1_1]
+  - kind: GraphRule
+    id: H-TF-012
+    name: gcp-open-firewall
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform GCP firewall `{id}` allows unrestricted 0.0.0.0/0 ingress (CWE-284)."
+    match:
+      kinds: [google_compute_firewall]
+      where:
+        - attr: source_ranges
+          op: contains
+          value: "0.0.0.0/0"

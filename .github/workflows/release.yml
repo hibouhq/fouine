@@ -49,6 +49,8 @@ jobs:
 
       - name: Build reproducible release binary (`ADR-013 §2`)
         shell: bash
+        env:
+          FOUINE_VERSION: ${{ github.ref_name }}
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src"
@@ -101,9 +103,12 @@ jobs:
               merge-multiple: true
 
           - name: Compile first-party Apache-2.0 rule pack
+            env:
+              FOUINE_VERSION: ${{ github.ref_name }}
             run: |
+              VERSION="${GITHUB_REF_NAME#v}"
               cargo run --locked --release -p fouine-cli -- \
-                rules compile ./rules -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
+                rules compile ./rules --bundle-version "$VERSION" -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
 
           - name: Install Sigstore cosign
             uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

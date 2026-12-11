@@ -5,37 +5,72 @@ languages: [python]
 
 sources:
   - category: http-input
-    call_prefixes:
+    call_equals:
       - request.args.get
       - request.form.get
+      - request.values.get
       - request.GET.get
       - request.POST.get
       - request.COOKIES.get
       - request.headers.get
-    call_equals: [input]
+      - request.cookies.get
+      - request.query_params.get
+      - request.get_json
+      - request.get_data
+      - input
+    member_prefixes:
+      - request.args
+      - request.form
+      - request.GET
+      - request.POST
+      - request.body
+      - request.data
+      - request.query_params
   - category: env-or-cli
     call_equals: [os.getenv, os.environ.get]
+    member_prefixes: [sys.argv, os.environ]
 
 sanitizers:
   - category: int-parse
-    call_equals: [int, float]
+    call_equals: [int, float, bool, uuid.UUID]
   - category: path-clean
-    call_equals: [os.path.basename]
+    call_equals: [os.path.basename, werkzeug.utils.secure_filename, secure_filename]
+  - category: html-escape
+    call_equals: [html.escape, markupsafe.escape, escape, bleach.clean]
+  - category: cmd-allowlist
+    call_equals: [shlex.quote]
+
+propagators:
+  - method_names: [strip, lstrip, rstrip, lower, upper, replace, format, join, decode, encode]
+  - call_equals: [str, bytes, os.path.join, json.loads, json.dumps, urllib.parse.unquote]
+    from_arg: 0
+  - method_names: [append, extend]
+    from_arg: 0
+    to_receiver: true
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.execute, .executemany, .raw, .extra]
+    call_suffixes: [.execute, .executemany, .executescript, .raw, .extra]
   - category: cmd-exec
     arg_slot: 0
-    call_equals: [os.system, os.popen, subprocess.run, subprocess.Popen, subprocess.call, subprocess.check_output, subprocess.check_call]
+    call_equals: [os.system, os.popen, subprocess.run, subprocess.Popen, subprocess.call, subprocess.check_output, subprocess.check_call, os.execv, os.execve]
+  - category: code-exec
+    arg_slot: 0
+    call_equals: [eval, exec]
   - category: path-traversal
     arg_slot: 0
-    call_equals: [open]
-    call_suffixes: [.read_text, .read_bytes]
+    call_equals: [open, os.remove, os.unlink, shutil.copy, shutil.move, send_file]
+    call_suffixes: [.read_text, .read_bytes, .write_text, .write_bytes]
   - category: ssrf-http
     arg_slot: 0
-    call_equals: [requests.get, requests.post, requests.put, requests.request, urllib.request.urlopen]
+    call_equals: [requests.get, requests.post, requests.put, requests.delete, requests.patch, requests.request, urllib.request.urlopen, httpx.get, httpx.post, aiohttp.ClientSession.get]
   - category: deserialization
     arg_slot: 0
-    call_equals: [pickle.loads, pickle.load, marshal.loads, shelve.open]
+    call_equals: [pickle.loads, pickle.load, marshal.loads, shelve.open, yaml.unsafe_load, jsonpickle.decode]
+  - category: ssti-template
+    arg_slot: 0
+    call_equals: [flask.render_template_string, render_template_string, jinja2.Template, Template, mako.template.Template]
+  - category: open-redirect
+    arg_slot: 0
+    call_equals: [flask.redirect, redirect, django.shortcuts.redirect, HttpResponseRedirect]

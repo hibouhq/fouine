@@ -1,0 +1,73 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-GO-001
+    name: sql-injection
+    languages: [go]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into database/sql query string (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: H-GO-002
+    name: command-injection
+    languages: [go]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into os/exec Command invocation (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-GO-003
+    name: path-traversal
+    languages: [go]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into os.ReadFile/os.Open path without containment (CWE-22).
+    sources: [http-input, env-or-cli]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: H-GO-004
+    name: ssrf
+    languages: [go]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound net/http request URL (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: H-GO-005
+    name: reflected-xss
+    languages: [go]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input converted to raw template.HTML/JS/URL bypasses auto-escaping (CWE-79).
+    sources: [http-input]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]
+  - kind: TaintRule
+    id: H-GO-006
+    name: open-redirect
+    languages: [go]
+    cwe: [CWE-601]
+    severity: WARNING
+    message: Untrusted input flows into http.Redirect destination without allowlist validation (CWE-601).
+    sources: [http-input]
+    sinks: [open-redirect]
+    sanitizers: [url-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-GO-007
+    name: template-injection
+    languages: [go]
+    cwe: [CWE-94]
+    severity: ERROR
+    message: Untrusted input flows into template.Parse enabling server-side template injection (CWE-94).
+    sources: [http-input]
+    sinks: [ssti-template]
+    sanitizers: [int-parse]

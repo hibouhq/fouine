@@ -11,45 +11,74 @@ sources:
       - req.body
       - req.headers
       - req.cookies
+      - req.url
+      - req.originalUrl
       - request.query
       - request.params
       - request.body
+      - request.headers
+      - ctx.query
+      - ctx.params
+      - ctx.request.body
       - location.search
       - location.hash
+      - window.location.search
+      - window.location.hash
+      - document.URL
+      - document.referrer
+    call_suffixes:
+      - searchParams.get
+      - headers.get
+      - cookies.get
   - category: env-or-cli
     member_prefixes:
       - process.env
+      - process.argv
 
 sanitizers:
   - category: int-parse
-    call_equals: [parseInt, Number, parseFloat]
+    call_equals: [parseInt, Number, parseFloat, BigInt]
   - category: path-clean
     call_equals: [path.basename]
     call_suffixes: [.basename]
   - category: html-escape
-    call_equals: [escapeHtml, encodeURIComponent]
-    call_suffixes: [sanitize]
+    call_equals: [escapeHtml, encodeURIComponent, encodeURI, DOMPurify.sanitize]
+    call_suffixes: [.sanitize, .escape]
+
+propagators:
+  - method_names: [trim, trimStart, trimEnd, toLowerCase, toUpperCase, slice, substring, replace, replaceAll, concat, join, toString]
+  - call_equals: [JSON.parse, JSON.stringify, Buffer.from, path.join, path.resolve, decodeURIComponent, decodeURI]
+    from_arg: 0
+  - method_names: [push, set]
+    from_arg: 0
+    to_receiver: true
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.query, .$queryRawUnsafe, .$executeRawUnsafe, .raw]
+    call_suffixes: [.query, .$queryRawUnsafe, .$executeRawUnsafe, .raw, .execute, .unsafe]
   - category: cmd-exec
     arg_slot: 0
-    call_equals: [exec, execSync]
+    call_equals: [exec, execSync, spawnSync]
     call_suffixes: [.exec, .execSync]
+  - category: code-exec
+    arg_slot: 0
+    call_equals: [eval, vm.runInNewContext, vm.runInThisContext, vm.runInContext]
   - category: xss-html
     arg_slot: 0
-    call_suffixes: [.send, .write]
-    call_equals: [document.write]
+    call_suffixes: [.send, .write, .html]
+    call_equals: [document.write, document.writeln]
     assign_lhs_suffixes: [.innerHTML, .outerHTML]
   - category: path-traversal
     arg_slot: 0
-    call_suffixes: [.readFile, .readFileSync, .writeFile, .writeFileSync, .sendFile]
+    call_suffixes: [.readFile, .readFileSync, .writeFile, .writeFileSync, .sendFile, .createReadStream, .createWriteStream, .unlink, .unlinkSync]
   - category: ssrf-http
     arg_slot: 0
-    call_equals: [fetch]
-    call_suffixes: [axios.get, axios.post, axios.request]
+    call_equals: [fetch, got, undici.request]
+    call_suffixes: [axios.get, axios.post, axios.put, axios.delete, axios.request, http.get, https.get]
   - category: open-redirect
     arg_slot: 0
     call_suffixes: [.redirect]
+  - category: ssti-template
+    arg_slot: 0
+    call_equals: [ejs.render, pug.render, handlebars.compile, nunjucks.renderString]

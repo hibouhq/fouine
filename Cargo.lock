@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-arch-test"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "blake3",
  "fouine-bench",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-bench"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-cache"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-cli"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-core"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "blake3",
  "serde",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-iac"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -637,16 +637,37 @@ dependencies = [
 
 [[package]]
 name = "fouine-ir"
-version = "0.1.0"
+version = "0.0.0-dev"
+dependencies = [
+ "aho-corasick",
+ "fouine-core",
+ "rmp-serde",
+ "serde",
+]
+
+[[package]]
+name = "fouine-lang-cpp"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
- "serde",
- "serde_json",
+ "fouine-ir",
+ "tree-sitter",
+ "tree-sitter-cpp",
+]
+
+[[package]]
+name = "fouine-lang-csharp"
+version = "0.0.0-dev"
+dependencies = [
+ "fouine-core",
+ "fouine-ir",
+ "tree-sitter",
+ "tree-sitter-c-sharp",
 ]
 
 [[package]]
 name = "fouine-lang-go"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -656,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-lang-java"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -665,8 +686,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fouine-lang-kotlin"
+version = "0.0.0-dev"
+dependencies = [
+ "fouine-core",
+ "fouine-ir",
+ "tree-sitter",
+ "tree-sitter-kotlin-ng",
+]
+
+[[package]]
+name = "fouine-lang-php"
+version = "0.0.0-dev"
+dependencies = [
+ "fouine-core",
+ "fouine-ir",
+ "tree-sitter",
+ "tree-sitter-php",
+]
+
+[[package]]
 name = "fouine-lang-python"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -675,8 +716,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fouine-lang-ruby"
+version = "0.0.0-dev"
+dependencies = [
+ "fouine-core",
+ "fouine-ir",
+ "tree-sitter",
+ "tree-sitter-ruby",
+]
+
+[[package]]
 name = "fouine-lang-rust"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -686,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-lang-ts"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -696,15 +747,20 @@ dependencies = [
 
 [[package]]
 name = "fouine-lsp"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-cache",
  "fouine-core",
  "fouine-iac",
  "fouine-ir",
+ "fouine-lang-cpp",
+ "fouine-lang-csharp",
  "fouine-lang-go",
  "fouine-lang-java",
+ "fouine-lang-kotlin",
+ "fouine-lang-php",
  "fouine-lang-python",
+ "fouine-lang-ruby",
  "fouine-lang-rust",
  "fouine-lang-ts",
  "fouine-rules",
@@ -718,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-rules"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "aho-corasick",
  "fouine-core",
@@ -734,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-sarif"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-taint",
@@ -744,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-scheduler"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "bumpalo",
  "fouine-core",
@@ -753,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "fouine-taint"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-core",
  "fouine-ir",
@@ -763,15 +819,20 @@ dependencies = [
 
 [[package]]
 name = "fouine-worker"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "fouine-cache",
  "fouine-core",
  "fouine-iac",
  "fouine-ir",
+ "fouine-lang-cpp",
+ "fouine-lang-csharp",
  "fouine-lang-go",
  "fouine-lang-java",
+ "fouine-lang-kotlin",
+ "fouine-lang-php",
  "fouine-lang-python",
+ "fouine-lang-ruby",
  "fouine-lang-rust",
  "fouine-lang-ts",
  "fouine-rules",
@@ -1601,6 +1662,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-c-sharp"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67f06accca7b45351758663b8215089e643d53bd9a660ce0349314263737fcb0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-cpp"
+version = "0.23.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-go"
 version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1621,16 +1702,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-kotlin-ng"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
+name = "tree-sitter-php"
+version = "0.23.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f066e94e9272cfe4f1dcb07a1c50c66097eca648f2d7233d299c8ae9ed8c130c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-python"
 version = "0.23.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d065aaa27f3aaceaf60c1f0e0ac09e1cb9eb8ed28e7bcdaa52129cffc7f4b04"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-ruby"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -1,0 +1,52 @@
+import crypto from "crypto";
+
+export function testCases(code: string, tok: string, html: string) {
+  // ruleid: H-TS-010
+  const fn = new Function(code);
+
+  const tlsBad = {
+    // ruleid: H-TS-011
+    rejectUnauthorized: false,
+  };
+  const tlsGood = {
+    // ok: H-TS-011
+    rejectUnauthorized: true,
+  };
+
+  // ruleid: H-TS-012
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+
+  // ruleid: H-TS-014
+  document.write(html);
+
+  // ruleid: H-TS-015
+  crypto.createHash("md5");
+  // ok: H-TS-015
+  crypto.createHash("sha256");
+
+  // ruleid: H-TS-016
+  crypto.createCipher("aes192", "secret");
+
+  // ruleid: H-TS-017
+  jwt.decode(tok);
+
+  const jwtOpts = {
+    // ruleid: H-TS-018
+    algorithms: ["none"],
+  };
+
+  const spawnOpts = {
+    // ruleid: H-TS-019
+    shell: true,
+  };
+
+  // ruleid: H-TS-020
+  cors({ origin: "*" });
+
+  const cookieOpts = {
+    // ruleid: H-TS-021
+    httpOnly: false,
+  };
+
+  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts };
+}

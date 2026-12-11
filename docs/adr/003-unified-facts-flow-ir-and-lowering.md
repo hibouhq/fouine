@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) and
+Proposed (2026-12-07; amended 2026-12-10 by [ADR-015](015-frontend-lowering-precision-and-enterprise-sast-parity.md) — mandatory ANF receiver-first call lowering, shared call-model emitter, and Tier-1 frontend lowering parity). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) and
 depends on [ADR-002](002-workspace-architecture-and-determinism.md).
 
 ## Context

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Governs every crate and rule in `hibouhq/fouine`.
+Proposed (2026-12-07; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)). Governs every crate and rule in `hibouhq/fouine`.
 
 ## Context
 
@@ -46,7 +46,9 @@ until all seven gates run green on it.
   2. `fouine-arch-test` parses `cargo metadata` + Rust source ASTs to enforce the
      [ADR-002](002-workspace-architecture-and-determinism.md) inward crate DAG, verifies
      that non-test Rust code under `crates/*` defines **zero hardcoded security rules**
-     (`F[JGRTPKHD][0-9]{3}`, [ADR-014 §2.4](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)),
+     (matching `^H-[A-Z][A-Z0-9]{1,7}-\d{3,4}$` or any compiled rule ID in `rules/**`,
+     excluding engine meta-diagnostic `H-META-001`; [ADR-014 §2.4](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md),
+     [ADR-016 §7](016-rule-identity-naming-spec-and-unified-suppressions.md)),
      and verifies that injecting a synthetic forbidden edge causes `fouine-arch-test` to
      **fail** (a guard test that cannot fail is decoration).
 
@@ -142,8 +144,9 @@ until all seven gates run green on it.
 - **Mechanism:**
   1. **Inline Annotation Harness (`// ruleid: <id>`, `// ok: <id>`, `// flow: lineA -> lineB`):**
      Compatible with OpenGrep/Semgrep's test annotation syntax so thousands of public
-     annotated test files run unmodified. Every rule in `fouine-rules` requires **at
-     least 2 positive fixtures** (including a multi-hop/aliased variant) and **2 negative
+     annotated test files run unmodified. Every SAST/IaC rule in `fouine-rules` requires
+     compile-time ID/name/domain/retired compliance ([ADR-016 §7](016-rule-identity-naming-spec-and-unified-suppressions.md))
+     plus **at least 2 positive fixtures** (including a multi-hop/aliased variant) and **2 negative
      near-miss fixtures** (sanitized, parameterized, dead-branch, or constant literal) —
      enforced by `fouine rules verify`!
   2. **Helm Differential Oracle:** Renders Hibou's [`chart/hibou`](https://github.com/hibouhq/hibou/tree/main/chart/hibou)

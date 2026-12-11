@@ -3,22 +3,16 @@
 use tree_sitter::{Node, Parser};
 
 use fouine_core::{
-    AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, FileId, LocalId, RepoPath,
+    AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, DetSet, FileId, LocalId, RepoPath,
     SkipReason, SuppressionPolicy, SymbolId, extract_suppressions,
 };
 use fouine_ir::{
-    BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, LanguageTaintModels, Operand, Place, Projection, SourceSpan, SpanTable, SymbolDecl,
-    SymbolKind, Terminator, UnitFacts,
+    BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, GuardPolarity, ImportScope,
+    LanguageFrontend, LanguageId, LanguageTaintModels, LocalTypeRef, Operand, Place, Projection,
+    SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator, UnitFacts,
 };
 
-static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
-    param_sources: Vec::new(),
-    expr_sources: Vec::new(),
-    sanitizers: Vec::new(),
-    propagators: Vec::new(),
-    sinks: Vec::new(),
-};
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels::empty();
 
 pub struct JavaFrontend;
 
@@ -242,17 +236,6 @@ fn extract_type_decl(
         _ => SymbolKind::Class,
     };
 
-    facts.declarations.push(SymbolDecl {
-        id: SymbolId::new(path, &qname),
-        qualified_name: qname.clone(),
-        simple_name: simple_name.clone(),
-        kind,
-        super_types,
-        annotations: annotations.clone(),
-        callable_id: None,
-        arity: None,
-    });
-
     let has_lombok_data = annotations.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -297,6 +280,20 @@ fn extract_type_decl(
             }
         }
 
+        facts.declarations.push(SymbolDecl {
+            id: SymbolId::new(path, &qname),
+            qualified_name: qname.clone(),
+            simple_name: simple_name.clone(),
+            kind,
+            super_types,
+            annotations: annotations.clone(),
+            callable_id: None,
+            arity: None,
+            field_types: field_types.clone(),
+            return_type: None,
+            interface_methods: Vec::new(),
+        });
+
         // Synthesize Lombok getter/setter transfer stubs (`ADR-003 §3.1`) without javac!
         if has_lombok_data {
             for field in &fields_for_lombok {
@@ -326,6 +323,20 @@ fn extract_type_decl(
                 _ => {}
             }
         }
+    } else {
+        facts.declarations.push(SymbolDecl {
+            id: SymbolId::new(path, &qname),
+            qualified_name: qname,
+            simple_name,
+            kind,
+            super_types,
+            annotations,
+            callable_id: None,
+            arity: None,
+            field_types,
+            return_type: None,
+            interface_methods: Vec::new(),
+        });
     }
 }
 
@@ -346,6 +357,7 @@ fn synthesize_lombok_accessors(
             receiver_local: Some(LocalId(0)),
             params: Vec::new(),
             local_types: DetMap::new(),
+            local_type_refs: DetMap::new(),
             blocks: vec![BasicBlock {
                 id: BlockId(0),
                 statements: vec![FlowStmt::Project {
@@ -370,6 +382,7 @@ fn synthesize_lombok_accessors(
             receiver_local: Some(LocalId(0)),
             params: vec![LocalId(1)],
             local_types: DetMap::new(),
+            local_type_refs: DetMap::new(),
             blocks: vec![BasicBlock {
                 id: BlockId(0),
                 statements: vec![FlowStmt::StoreField {
@@ -393,15 +406,20 @@ fn capitalize(s: &str) -> String {
 
 struct JavaLowerer<'a> {
     src: &'a str,
+    path: &'a RepoPath,
+    qname: String,
     cid: CallableId,
     imports: &'a ImportScope,
     models: &'a LanguageTaintModels,
     spans: &'a mut SpanTable,
+    child_callables: Vec<(CallableId, CallableIr)>,
+    next_closure: u32,
     next_local: u32,
     next_anchor: u32,
     next_block: u32,
     locals: DetMap<String, LocalId>,
     local_types: DetMap<LocalId, String>,
+    local_type_refs: DetMap<LocalId, LocalTypeRef>,
     blocks: Vec<BasicBlock>,
 }
 
@@ -540,31 +558,81 @@ impl<'a> JavaLowerer<'a> {
                 cur_bb
             }
             "if_statement" => {
-                let cond_text = node
-                    .child_by_field_name("condition")
-                    .map(|c| text_of(c, self.src))
-                    .unwrap_or("");
-                let guarded_local = find_first_known_local(cond_text, &self.locals);
-                let guard = if cond_text.contains("allowlist")
-                    || cond_text.contains("whitelist")
-                    || cond_text.contains("startsWith")
-                    || cond_text.contains("matches(")
-                {
-                    GuardKind::Allowlist
-                } else {
-                    GuardKind::Unknown
-                };
+                let mut polarity = GuardPolarity::Positive;
+                let mut guard = GuardKind::Unknown;
+                let mut guarded_place = Place::local(LocalId(0));
+
+                if let Some(mut cond_node) = node.child_by_field_name("condition") {
+                    loop {
+                        match cond_node.kind() {
+                            "parenthesized_expression" => {
+                                if let Some(inner) = cond_node.named_child(0) {
+                                    cond_node = inner;
+                                } else {
+                                    break;
+                                }
+                            }
+                            "unary_expression" => {
+                                let raw = text_of(cond_node, self.src).trim();
+                                if raw.starts_with('!')
+                                    && let Some(inner) = cond_node.named_child(0)
+                                {
+                                    polarity = match polarity {
+                                        GuardPolarity::Positive => GuardPolarity::Negative,
+                                        GuardPolarity::Negative => GuardPolarity::Positive,
+                                    };
+                                    cond_node = inner;
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let cond_text = text_of(cond_node, self.src);
+                    let cond_lower = cond_text.to_ascii_lowercase();
+                    if cond_lower.contains("allowlist")
+                        || cond_lower.contains("whitelist")
+                        || cond_text.contains("startsWith")
+                        || cond_text.contains("matches(")
+                        || cond_lower.contains("isallowed")
+                        || cond_lower.contains("isvalid")
+                    {
+                        guard = GuardKind::Allowlist;
+                        if cond_node.kind() == "method_invocation" {
+                            let args =
+                                self.lower_args(cond_node.child_by_field_name("arguments"), cur_bb);
+                            if let Some(Operand::Place(p)) =
+                                args.into_iter().find(|a| matches!(a, Operand::Place(_)))
+                            {
+                                guarded_place = p;
+                            } else if let Some(obj) = cond_node.child_by_field_name("object")
+                                && let Operand::Place(p) = self.lower_expr(obj, cur_bb)
+                            {
+                                guarded_place = p;
+                            } else if let Some(loc) =
+                                find_first_known_local(cond_text, &self.locals)
+                            {
+                                guarded_place = Place::local(loc);
+                            }
+                        } else if let Some(loc) = find_first_known_local(cond_text, &self.locals) {
+                            guarded_place = Place::local(loc);
+                        }
+                    } else if let Some(loc) = find_first_known_local(cond_text, &self.locals) {
+                        guarded_place = Place::local(loc);
+                    }
+                }
 
                 let then_bb = self.alloc_block();
                 let else_bb = self.alloc_block();
                 let join_bb = self.alloc_block();
 
-                let guard_place = Place::local(guarded_local.unwrap_or(LocalId(0)));
                 self.set_term(
                     cur_bb,
                     Terminator::Branch {
-                        place: guard_place,
+                        place: guarded_place,
                         guard,
+                        polarity,
                         true_block: then_bb,
                         false_block: else_bb,
                     },
@@ -624,6 +692,37 @@ impl<'a> JavaLowerer<'a> {
                     .map(|r| self.lower_expr(r, cur_bb))
                     .unwrap_or_else(|| Operand::Constant(String::new()));
                 if let Some(lhs) = node.child_by_field_name("left") {
+                    if lhs.kind() == "field_access"
+                        && let (Some(obj), Some(field)) = (
+                            lhs.child_by_field_name("object"),
+                            lhs.child_by_field_name("field"),
+                        )
+                        && let Operand::Place(base_p) = self.lower_expr(obj, cur_bb)
+                    {
+                        let src_p = match &rhs {
+                            Operand::Place(p) => p.clone(),
+                            Operand::Constant(_) => {
+                                let tmp = self.alloc_local(None);
+                                self.push_stmt(
+                                    cur_bb,
+                                    FlowStmt::Assign {
+                                        dst: Place::local(tmp),
+                                        src: rhs.clone(),
+                                    },
+                                );
+                                Place::local(tmp)
+                            }
+                        };
+                        self.push_stmt(
+                            cur_bb,
+                            FlowStmt::StoreField {
+                                base: base_p,
+                                projection: Projection::Field(text_of(field, self.src).to_string()),
+                                src: src_p,
+                            },
+                        );
+                        return rhs;
+                    }
                     let lhs_name = text_of(lhs, self.src);
                     if let Some(&loc) = self.locals.get(lhs_name) {
                         self.push_stmt(
@@ -660,6 +759,13 @@ impl<'a> JavaLowerer<'a> {
                     .unwrap_or("");
                 if let Some(Operand::Place(p)) = base {
                     let dst = self.alloc_local(None);
+                    self.local_type_refs.insert(
+                        dst,
+                        LocalTypeRef::FieldOf {
+                            base_local: p.local,
+                            field: field.to_string(),
+                        },
+                    );
                     self.push_stmt(
                         cur_bb,
                         FlowStmt::Project {
@@ -691,6 +797,8 @@ impl<'a> JavaLowerer<'a> {
                                 model_id: sink.model_id,
                                 arg_slot: sink.arg_slot,
                                 anchor: anc,
+                                receiver_local: None,
+                                expected_receiver_types: Vec::new(),
                             },
                         );
                     }
@@ -707,9 +815,140 @@ impl<'a> JavaLowerer<'a> {
                 }
                 Operand::Place(Place::local(tmp))
             }
+            "lambda_expression" => self.lower_lambda(node, cur_bb),
             "method_invocation" => self.lower_method_invocation(node, cur_bb),
             _ => Operand::Constant(text_of(node, self.src).to_string()),
         }
+    }
+
+    fn lower_lambda(&mut self, node: Node<'_>, cur_bb: BlockId) -> Operand {
+        let closure_idx = self.next_closure;
+        self.next_closure += 1;
+        let child_qname = format!("{}$lambda{closure_idx}", self.qname);
+
+        let mut explicit_params = Vec::new();
+        if let Some(params) = node.child_by_field_name("parameters") {
+            if params.kind() == "identifier" {
+                explicit_params.push(text_of(params, self.src).trim().to_string());
+            } else {
+                let mut c = params.walk();
+                for ch in params.named_children(&mut c) {
+                    let pname = ch
+                        .child_by_field_name("name")
+                        .map(|n| text_of(n, self.src).trim().to_string())
+                        .unwrap_or_else(|| text_of(ch, self.src).trim().to_string());
+                    if !pname.is_empty() {
+                        explicit_params.push(pname);
+                    }
+                }
+            }
+        }
+        let explicit_names: DetSet<String> = explicit_params.iter().cloned().collect();
+        let mut body_idents = DetSet::new();
+        if let Some(b) = node.child_by_field_name("body") {
+            let mut stack = vec![b];
+            while let Some(n) = stack.pop() {
+                if n.kind() == "identifier" {
+                    body_idents.insert(text_of(n, self.src));
+                } else if n.named_child_count() > 0 {
+                    let mut c = n.walk();
+                    for ch in n.named_children(&mut c) {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+        let mut capture_entries: Vec<(String, LocalId, Option<String>)> = Vec::new();
+        for (name, &outer_loc) in &self.locals {
+            if !explicit_names.contains(name) && body_idents.contains(name.as_str()) {
+                capture_entries.push((
+                    name.clone(),
+                    outer_loc,
+                    self.local_types.get(&outer_loc).cloned(),
+                ));
+            }
+        }
+
+        let total_arity =
+            u16::try_from(explicit_params.len() + capture_entries.len()).unwrap_or(u16::MAX);
+        let child_cid = CallableId::new(self.path, &child_qname, total_arity);
+
+        let mut child_lowerer = JavaLowerer {
+            src: self.src,
+            path: self.path,
+            qname: child_qname.clone(),
+            cid: child_cid,
+            imports: self.imports,
+            models: self.models,
+            spans: self.spans,
+            child_callables: Vec::new(),
+            next_closure: 0,
+            next_local: 0,
+            next_anchor: 0,
+            next_block: 0,
+            locals: DetMap::new(),
+            local_types: DetMap::new(),
+            local_type_refs: DetMap::new(),
+            blocks: Vec::new(),
+        };
+
+        let entry_bb = child_lowerer.alloc_block();
+        let mut child_param_locals = Vec::new();
+        for pname in explicit_params {
+            child_param_locals.push(child_lowerer.alloc_local(Some(&pname)));
+        }
+        let mut captures = Vec::new();
+        for (cname, outer_loc, outer_ty) in capture_entries {
+            let cap_loc = child_lowerer.alloc_local(Some(&cname));
+            if let Some(ty) = outer_ty {
+                child_lowerer.local_types.insert(cap_loc, ty);
+            }
+            child_param_locals.push(cap_loc);
+            captures.push((cap_loc, Place::local(outer_loc)));
+        }
+
+        let mut end_bb = entry_bb;
+        let mut tail_val = None;
+        if let Some(body) = node.child_by_field_name("body") {
+            if body.kind() == "block" {
+                end_bb = child_lowerer.lower_stmt(body, entry_bb);
+            } else if let Operand::Place(p) = child_lowerer.lower_expr(body, entry_bb) {
+                tail_val = Some(p);
+            }
+        }
+        if child_lowerer
+            .blocks
+            .iter()
+            .find(|b| b.id == end_bb)
+            .is_some_and(|b| matches!(b.terminator, Terminator::Unreachable))
+        {
+            child_lowerer.set_term(end_bb, Terminator::Return { value: tail_val });
+        }
+
+        let child_ir = CallableIr {
+            qualified_name: child_qname.clone(),
+            receiver_local: None,
+            params: child_param_locals,
+            local_types: child_lowerer.local_types,
+            local_type_refs: child_lowerer.local_type_refs,
+            blocks: child_lowerer.blocks,
+        };
+        let mut nested = child_lowerer.child_callables;
+        self.child_callables.push((child_cid, child_ir));
+        self.child_callables.append(&mut nested);
+
+        let dst = self.alloc_local(None);
+        let anchor = self.alloc_anchor(node, format!("closure:{child_qname}"));
+        self.push_stmt(
+            cur_bb,
+            FlowStmt::ClosureMake {
+                dst,
+                callee: child_cid,
+                captures,
+                anchor,
+            },
+        );
+        Operand::Place(Place::local(dst))
     }
 
     fn lower_args(&mut self, args_node: Option<Node<'_>>, cur_bb: BlockId) -> Vec<Operand> {
@@ -734,151 +973,40 @@ impl<'a> JavaLowerer<'a> {
         } else {
             format!("{obj_text}.{method}")
         };
+        // ANF receiver-first lowering (`ADR-015 §1.1`): always lower receiver once before matching.
+        let recv_place = obj_node.and_then(|on| match self.lower_expr(on, cur_bb) {
+            Operand::Place(p) => Some(p),
+            Operand::Constant(_) => None,
+        });
         let args = self.lower_args(node.child_by_field_name("arguments"), cur_bb);
         let dst = self.alloc_local(None);
 
-        // 1. Data-driven Source APIs (from `.fouine-models.yaml` / `mode: taint`)
-        let matched_sources = self.models.match_call_sources(&full_call, obj_text, method);
-        if !matched_sources.is_empty() {
-            for (model_id, label_bits) in matched_sources {
-                let anc = self.alloc_anchor(node, full_call.clone());
-                self.push_stmt(
-                    cur_bb,
-                    FlowStmt::SourceAnchor {
-                        place: Place::local(dst),
-                        model_id,
-                        label_bits,
-                        anchor: anc,
-                    },
-                );
+        let recv_type_hint = recv_place
+            .as_ref()
+            .and_then(|rp| self.local_types.get(&rp.local).cloned());
+        let models = self.models;
+        let imports = self.imports;
+        let emission = models.emit_call_models_with_imports(
+            &full_call,
+            obj_text,
+            method,
+            recv_place.as_ref(),
+            recv_type_hint.as_deref(),
+            Some(imports),
+            &args,
+            dst,
+            |tok| self.alloc_anchor(node, tok),
+        );
+        if emission.matched_any() {
+            for stmt in emission.statements {
+                self.push_stmt(cur_bb, stmt);
             }
             return Operand::Place(Place::local(dst));
         }
 
-        // 2. Data-driven Sanitizer APIs
-        let matched_sans = self
-            .models
-            .match_call_sanitizers(&full_call, obj_text, method);
-        if !matched_sans.is_empty()
-            && let Some(Operand::Place(p)) = args.first()
-        {
-            self.push_stmt(
-                cur_bb,
-                FlowStmt::Assign {
-                    dst: Place::local(dst),
-                    src: Operand::Place(p.clone()),
-                },
-            );
-            for (san_id, san_bits) in matched_sans {
-                let anc = self.alloc_anchor(node, full_call.clone());
-                self.push_stmt(
-                    cur_bb,
-                    FlowStmt::SanitizerAnchor {
-                        place: Place::local(dst),
-                        model_id: san_id,
-                        sanitizer_bits: san_bits,
-                        exact: true,
-                        anchor: anc,
-                    },
-                );
-            }
-            return Operand::Place(Place::local(dst));
-        }
-
-        // 3. Data-driven Propagator APIs
-        let matched_props = self.models.match_call_propagators(&full_call, method);
-        if !matched_props.is_empty() {
-            let src_place = matched_props.first().and_then(|(_, slot)| match slot {
-                Some(idx) => args.get(*idx as usize).and_then(|op| match op {
-                    Operand::Place(p) => Some(p.clone()),
-                    Operand::Constant(_) => None,
-                }),
-                None => obj_node
-                    .and_then(|on| match self.lower_expr(on, cur_bb) {
-                        Operand::Place(p) => Some(p),
-                        Operand::Constant(_) => None,
-                    })
-                    .or_else(|| {
-                        args.first().and_then(|op| match op {
-                            Operand::Place(p) => Some(p.clone()),
-                            Operand::Constant(_) => None,
-                        })
-                    }),
-            });
-            if let Some(sp) = src_place {
-                for (prop_id, _) in matched_props {
-                    let anc = self.alloc_anchor(node, full_call.clone());
-                    self.push_stmt(
-                        cur_bb,
-                        FlowStmt::PropagatorAnchor {
-                            src: sp.clone(),
-                            dst: Place::local(dst),
-                            model_id: prop_id,
-                            anchor: anc,
-                        },
-                    );
-                }
-                return Operand::Place(Place::local(dst));
-            }
-        }
-
-        // 4. Data-driven Sink APIs
-        let matched_sinks = self.models.match_call_sinks(&full_call, method);
-        if !matched_sinks.is_empty() {
-            let recv_place = obj_node.and_then(|on| match self.lower_expr(on, cur_bb) {
-                Operand::Place(p) => Some(p),
-                Operand::Constant(_) => None,
-            });
-            for sink in matched_sinks {
-                if sink.sink_on_receiver {
-                    if let Some(ref rp) = recv_place {
-                        let anc = self.alloc_anchor(node, format!("{full_call}()"));
-                        self.push_stmt(
-                            cur_bb,
-                            FlowStmt::SinkAnchor {
-                                place: rp.clone(),
-                                model_id: sink.model_id,
-                                arg_slot: 0,
-                                anchor: anc,
-                            },
-                        );
-                    }
-                } else if sink.scan_all_args {
-                    for (slot, arg) in args.iter().enumerate() {
-                        if let Operand::Place(p) = arg {
-                            let anc = self.alloc_anchor(node, format!("{full_call}(arg{slot})"));
-                            self.push_stmt(
-                                cur_bb,
-                                FlowStmt::SinkAnchor {
-                                    place: p.clone(),
-                                    model_id: sink.model_id,
-                                    arg_slot: slot as u8,
-                                    anchor: anc,
-                                },
-                            );
-                            break;
-                        }
-                    }
-                } else if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
-                    let anc = self.alloc_anchor(node, format!("{method}(arg{})", sink.arg_slot));
-                    self.push_stmt(
-                        cur_bb,
-                        FlowStmt::SinkAnchor {
-                            place: p.clone(),
-                            model_id: sink.model_id,
-                            arg_slot: sink.arg_slot,
-                            anchor: anc,
-                        },
-                    );
-                }
-            }
-            return Operand::Place(Place::local(dst));
-        }
-
-        // 5. StringBuilder.append language semantics
+        // StringBuilder.append language semantics
         if method == "append"
-            && let Some(on) = obj_node
-            && let Operand::Place(recv) = self.lower_expr(on, cur_bb)
+            && let Some(recv) = recv_place
         {
             let mut parts = vec![Operand::Place(recv.clone())];
             parts.extend(args);
@@ -892,44 +1020,41 @@ impl<'a> JavaLowerer<'a> {
             return Operand::Place(recv);
         }
 
-        // 5. JavaBean DTO fallback (`obj.setFoo(v)` / `obj.getFoo()`, `ADR-003 §3.1`)
-        if let Some(on) = obj_node {
-            let recv_op = self.lower_expr(on, cur_bb);
-            if let Operand::Place(recv_place) = recv_op {
-                if let Some(field_suffix) = method.strip_prefix("set")
-                    && !field_suffix.is_empty()
-                    && args.len() == 1
-                    && let Operand::Place(val_place) = &args[0]
-                    && !self.local_types.contains_key(&recv_place.local)
-                {
-                    let field = decapitalize(field_suffix);
-                    self.push_stmt(
-                        cur_bb,
-                        FlowStmt::StoreField {
-                            base: recv_place,
-                            projection: Projection::Field(field),
-                            src: val_place.clone(),
-                        },
-                    );
-                    return Operand::Place(Place::local(dst));
-                }
-
-                let anc = self.alloc_anchor(node, format!("{method}/{arity}", arity = args.len()));
-                let type_hint = self.local_types.get(&recv_place.local).cloned();
+        // JavaBean DTO fallback (`obj.setFoo(v)` / `obj.getFoo()`, `ADR-003 §3.1`)
+        if let Some(recv_place) = recv_place {
+            if let Some(field_suffix) = method.strip_prefix("set")
+                && !field_suffix.is_empty()
+                && args.len() == 1
+                && let Operand::Place(val_place) = &args[0]
+                && !self.local_types.contains_key(&recv_place.local)
+            {
+                let field = decapitalize(field_suffix);
                 self.push_stmt(
                     cur_bb,
-                    FlowStmt::CallVirtual {
-                        dst: Some(Place::local(dst)),
-                        receiver: recv_place,
-                        receiver_type_hint: type_hint,
-                        method: method.to_string(),
-                        arity: u16::try_from(args.len()).unwrap_or(u16::MAX),
-                        args,
-                        anchor: anc,
+                    FlowStmt::StoreField {
+                        base: recv_place,
+                        projection: Projection::Field(field),
+                        src: val_place.clone(),
                     },
                 );
                 return Operand::Place(Place::local(dst));
             }
+
+            let anc = self.alloc_anchor(node, format!("{method}/{arity}", arity = args.len()));
+            let type_hint = self.local_types.get(&recv_place.local).cloned();
+            self.push_stmt(
+                cur_bb,
+                FlowStmt::CallVirtual {
+                    dst: Some(Place::local(dst)),
+                    receiver: recv_place,
+                    receiver_type_hint: type_hint,
+                    method: method.to_string(),
+                    arity: u16::try_from(args.len()).unwrap_or(u16::MAX),
+                    args,
+                    anchor: anc,
+                },
+            );
+            return Operand::Place(Place::local(dst));
         }
 
         // 6. Static / same-class call
@@ -1036,21 +1161,37 @@ fn extract_java_method(
     }
 
     let qname = format!("{owner_qname}.{method_name}");
+    let return_type = node
+        .child_by_field_name("type")
+        .map(|t| {
+            text_of(t, src)
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
     let arity = u16::try_from(raw_params.len()).unwrap_or(u16::MAX);
     let cid = CallableId::new(path, &qname, arity);
 
     let imports_snapshot = facts.imports.clone();
     let mut lowerer = JavaLowerer {
         src,
+        path,
+        qname: qname.clone(),
         cid,
         imports: &imports_snapshot,
         models,
         spans: &mut facts.spans,
+        child_callables: Vec::new(),
+        next_closure: 0,
         next_local: 0,
         next_anchor: 0,
         next_block: 0,
         locals: DetMap::new(),
         local_types: DetMap::new(),
+        local_type_refs: DetMap::new(),
         blocks: Vec::new(),
     };
 
@@ -1114,11 +1255,13 @@ fn extract_java_method(
         );
     }
 
+    let child_callables = lowerer.child_callables;
     let ir = CallableIr {
         qualified_name: qname.clone(),
         receiver_local: Some(this_local),
         params: param_locals,
         local_types: lowerer.local_types,
+        local_type_refs: lowerer.local_type_refs,
         blocks: lowerer.blocks,
     };
 
@@ -1131,8 +1274,14 @@ fn extract_java_method(
         annotations: method_annotations,
         callable_id: Some(cid),
         arity: Some(arity),
+        field_types: DetMap::new(),
+        return_type,
+        interface_methods: Vec::new(),
     });
     facts.callables.insert(cid, ir);
+    for (ccid, cir) in child_callables {
+        facts.callables.insert(ccid, cir);
+    }
 }
 
 /// Enterprise Java XML companion (`ADR-003 §3.1`):
@@ -1177,6 +1326,9 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                 annotations: vec!["Bean".into()],
                 callable_id: None,
                 arity: None,
+                field_types: DetMap::new(),
+                return_type: None,
+                interface_methods: Vec::new(),
             });
         }
         pos = end;
@@ -1200,6 +1352,9 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                 annotations: vec!["RestController".into(), "Servlet".into()],
                 callable_id: None,
                 arity: None,
+                field_types: DetMap::new(),
+                return_type: None,
+                interface_methods: Vec::new(),
             });
         }
         spos = start + end_rel + "</servlet-class>".len();
@@ -1256,6 +1411,8 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                             model_id: sink_id,
                             arg_slot: 0,
                             anchor: anc,
+                            receiver_local: None,
+                            expected_receiver_types: Vec::new(),
                         });
                     }
                     facts.callables.insert(
@@ -1265,6 +1422,7 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                             receiver_local: None,
                             params: vec![LocalId(0)],
                             local_types: DetMap::new(),
+                            local_type_refs: DetMap::new(),
                             blocks: vec![BasicBlock {
                                 id: BlockId(0),
                                 statements: stmts,
@@ -1281,6 +1439,9 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                         annotations: vec!["MyBatisMapper".into()],
                         callable_id: Some(cid),
                         arity: Some(1),
+                        field_types: DetMap::new(),
+                        return_type: None,
+                        interface_methods: Vec::new(),
                     });
                 }
                 cursor = body_end + close_pat.len().min(src.len().saturating_sub(body_end));

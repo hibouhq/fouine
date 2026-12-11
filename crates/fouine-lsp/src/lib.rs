@@ -11,19 +11,29 @@ use serde_json::{Value, json};
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use fouine_cache::LocalCas;
-use fouine_core::{CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, normalize_newlines};
+use fouine_core::{
+    CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, normalize_newlines,
+};
 use fouine_iac::analyze_iac_workspace;
-use fouine_ir::{AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts};
+use fouine_ir::{
+    AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts,
+};
+use fouine_lang_cpp::CppFrontend;
+use fouine_lang_csharp::CSharpFrontend;
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
+use fouine_lang_kotlin::KotlinFrontend;
+use fouine_lang_php::PhpFrontend;
 use fouine_lang_python::PythonFrontend;
+use fouine_lang_ruby::RubyFrontend;
 use fouine_lang_rust::RustFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
 use fouine_rules::{CompiledRulePack, IgnoreEntry, RuleMode, apply_repo_ignores};
 use fouine_scheduler::{ResourceBudget, ResourceProfile};
 use fouine_taint::{
-    Finding, FindingSeverity, NoopSummaryCache, SymbolGraph, TaintSolveOutput, condense_scc_dag,
-    solve_scc, solve_taint_summaries, solve_taint_summaries_with_jobs, stitch_findings,
+    Finding, FindingSeverity, NoopSummaryCache, SymbolGraph, TaintSolveOutput,
+    compute_scc_summary_key, condense_scc_dag, solve_scc, solve_taint_summaries,
+    solve_taint_summaries_with_jobs, stitch_findings,
 };
 use fouine_worker::{ScanConfig, is_supported_file, load_workspace_files_filtered};
 
@@ -124,6 +134,7 @@ pub struct LspServerState {
     pub cached_units: DetMap<RepoPath, (ContentDigest, UnitFacts)>,
     pub cached_secrets: DetMap<RepoPath, (ContentDigest, Vec<Finding>)>,
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
+    pub cached_summary_keys: DetMap<CallableId, ContentDigest>,
     pub cached_summaries: DetMap<CallableId, CallableSummary>,
     pub last_diagnostics: DetMap<RepoPath, Vec<LspDiagnostic>>,
     pub last_findings: Vec<Finding>,
@@ -154,6 +165,7 @@ impl LspServerState {
             cached_units: DetMap::new(),
             cached_secrets: DetMap::new(),
             cached_ir_digests: DetMap::new(),
+            cached_summary_keys: DetMap::new(),
             cached_summaries: DetMap::new(),
             last_diagnostics: DetMap::new(),
             last_findings: Vec::new(),
@@ -247,6 +259,7 @@ impl LspServerState {
         };
 
         findings.extend(self.scan_secrets_cached(&path, &text_for_secrets));
+        dedup_findings(&mut findings);
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
 
         // Update cached findings for this path while keeping workspace-wide findings for other files.
@@ -275,7 +288,10 @@ impl LspServerState {
         self.evaluate_workspace_graph(false)
     }
 
-    fn evaluate_workspace_graph(&mut self, hydrate_cas: bool) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
+    fn evaluate_workspace_graph(
+        &mut self,
+        hydrate_cas: bool,
+    ) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         let active_paths: DetSet<RepoPath> = self.buffers.keys().cloned().collect();
         self.cached_units.retain(|p, _| active_paths.contains(p));
         self.cached_secrets.retain(|p, _| active_paths.contains(p));
@@ -321,18 +337,23 @@ impl LspServerState {
             for (&cid, summary) in &out.summaries {
                 self.cached_summaries.insert(cid, summary.clone());
             }
+            let empty_prev = DetMap::new();
+            for scc in &condense_scc_dag(&graph) {
+                let scc_key = compute_scc_summary_key(
+                    self.pack.taint_model_pack_digest,
+                    scc,
+                    &graph,
+                    &self.cached_summaries,
+                    &empty_prev,
+                );
+                for &cid in &scc.members {
+                    self.cached_summary_keys.insert(cid, scc_key);
+                }
+            }
             out
         } else {
             let sccs = condense_scc_dag(&graph);
 
-            let mut reverse_edges: DetMap<CallableId, DetSet<CallableId>> = DetMap::new();
-            for (&caller, callees) in &graph.call_edges {
-                for &callee in callees {
-                    reverse_edges.entry(callee).or_default().insert(caller);
-                }
-            }
-
-            let mut dirty: DetSet<CallableId> = DetSet::new();
             let mut removed_cids: Vec<CallableId> = Vec::new();
             for &old_cid in self.cached_ir_digests.keys() {
                 if !live_cids.contains(&old_cid) {
@@ -341,30 +362,34 @@ impl LspServerState {
             }
             for old_cid in removed_cids {
                 self.cached_ir_digests.remove(&old_cid);
+                self.cached_summary_keys.remove(&old_cid);
                 self.cached_summaries.remove(&old_cid);
-                dirty.extend(live_cids.iter().copied());
             }
-
             for (&cid, (_, ir)) in &graph.callables {
-                let ir_digest = ir.semantic_digest();
-                let ir_changed = self.cached_ir_digests.get(&cid) != Some(&ir_digest);
-                let missing_summary = !self.cached_summaries.contains_key(&cid);
-                if ir_changed || missing_summary {
-                    dirty.insert(cid);
-                    if missing_summary && let Some(callers) = reverse_edges.get(&cid) {
-                        dirty.extend(callers.iter().copied());
-                    }
-                    self.cached_ir_digests.insert(cid, ir_digest);
-                }
+                self.cached_ir_digests.insert(cid, ir.semantic_digest());
             }
 
             let mut recomputed_callables = 0usize;
             let mut any_early_cutoff = false;
             let mut skipped_files = Vec::new();
+            let empty_prev = DetMap::new();
 
+            // `sccs` is topologically ordered bottom-up: each SCC's summary key hashes its own
+            // `CallableIr`, Stage-2 resolved cross-file types, `call_edges`, and external callee
+            // summary digests (`ADR-015 §3.1`), guaranteeing sound invalidation + early cutoff!
             for scc in &sccs {
-                let scc_dirty = scc.members.iter().any(|cid| dirty.contains(cid));
-                if !scc_dirty {
+                let scc_key = compute_scc_summary_key(
+                    self.pack.taint_model_pack_digest,
+                    scc,
+                    &graph,
+                    &self.cached_summaries,
+                    &empty_prev,
+                );
+                let all_fresh = scc.members.iter().all(|cid| {
+                    self.cached_summary_keys.get(cid) == Some(&scc_key)
+                        && self.cached_summaries.contains_key(cid)
+                });
+                if all_fresh {
                     continue;
                 }
                 recomputed_callables += scc.members.len();
@@ -383,11 +408,8 @@ impl LspServerState {
                     let new_digest = new_summary.semantic_digest();
                     if old_digest == Some(new_digest) {
                         any_early_cutoff = true;
-                    } else if let Some(callers) = reverse_edges.get(&cid) {
-                        for &caller in callers {
-                            dirty.insert(caller);
-                        }
                     }
+                    self.cached_summary_keys.insert(cid, scc_key);
                     self.cached_summaries.insert(cid, new_summary);
                 }
             }
@@ -422,6 +444,7 @@ impl LspServerState {
         for (p, src) in &buf_snapshot {
             findings.extend(self.scan_secrets_cached(p, src));
         }
+        dedup_findings(&mut findings);
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
         self.last_findings = findings.clone();
 
@@ -505,7 +528,10 @@ impl LspServerState {
     }
 
     /// Handles `workspace/didChangeWatchedFiles` events for non-open files on disk.
-    pub fn handle_watched_files(&mut self, changes: &[(String, u64)]) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
+    pub fn handle_watched_files(
+        &mut self,
+        changes: &[(String, u64)],
+    ) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         let Some(root) = self.disk_root.clone() else {
             return DetMap::new();
         };
@@ -571,7 +597,7 @@ impl LspServerState {
 
     fn refresh_single_unit(&mut self, path: &RepoPath, text: &str) -> UnitFacts {
         let digest = ContentDigest::hash(
-            "fouine.lsp-buf.v2",
+            "fouine.lsp-buf.v6",
             &[
                 text.as_bytes(),
                 self.pack.rpack_digest.as_bytes(),
@@ -729,7 +755,12 @@ impl LspServerState {
     }
 
     fn finding_to_diagnostic(&self, f: &Finding) -> LspDiagnostic {
-        let mut diag = finding_to_lsp_diagnostic_with_buffers(&self.root_uri, &self.buffers, &self.uri_overrides, f);
+        let mut diag = finding_to_lsp_diagnostic_with_buffers(
+            &self.root_uri,
+            &self.buffers,
+            &self.uri_overrides,
+            f,
+        );
         diag.data = Some(LspDiagnosticData {
             rule_id: f.rule_id.as_str().to_string(),
             match_based_id: f.match_based_id.clone(),
@@ -747,10 +778,38 @@ impl LspServerState {
         rule_id: &str,
         line_0_based: u32,
     ) -> Value {
-        let comment_prefix = if uses_hash_comment(path) {
-            "# nosec"
+        self.build_suppression_action(path, rule_id, line_0_based, false)
+    }
+
+    /// Generates unified quick-fix code actions (`#nosec` primary + `fouine:disable` tool-scoped)
+    /// across SAST, IaC, and Secrets (`ADR-016 §5–§6`).
+    pub fn suppression_code_actions(
+        &self,
+        path: &RepoPath,
+        rule_id: &str,
+        line_0_based: u32,
+    ) -> Vec<Value> {
+        vec![
+            self.build_suppression_action(path, rule_id, line_0_based, false),
+            self.build_suppression_action(path, rule_id, line_0_based, true),
+        ]
+    }
+
+    fn build_suppression_action(
+        &self,
+        path: &RepoPath,
+        rule_id: &str,
+        line_0_based: u32,
+        tool_scoped: bool,
+    ) -> Value {
+        let is_xml_or_html = matches!(path.extension(), Some("xml" | "html" | "htm" | "xhtml"));
+        let leader = suppression_comment_leader(path);
+        let (label, directive) = if tool_scoped {
+            ("fouine:disable", "fouine:disable")
+        } else if leader == "#" && !is_xml_or_html {
+            ("#nosec", "nosec")
         } else {
-            "// #nosec"
+            ("#nosec", "#nosec")
         };
         let indent = self
             .buffers
@@ -761,47 +820,20 @@ impl LspServerState {
         let uri = self.uri_for(path);
         let pos = json!({ "line": line_0_based, "character": 0 });
 
-        if self.pack.is_secret_rule(rule_id) {
-            let prefix = if uses_hash_comment(path) {
-                "# fouine:ignore"
-            } else {
-                "// fouine:ignore"
-            };
-            if self.client_supports_snippets {
-                let snippet = format!("{indent}{prefix} {rule_id} -- ${{1:reason}}\n");
-                return json!({
-                    "title": format!("Suppress {rule_id} with justification (fouine:ignore)"),
-                    "kind": "quickfix",
-                    "edit": {
-                        "documentChanges": [{
-                            "textDocument": { "uri": uri, "version": null },
-                            "edits": [{
-                                "range": { "start": pos, "end": pos },
-                                "snippet": { "kind": "snippet", "value": snippet }
-                            }]
-                        }]
-                    }
-                });
-            }
-            let plain = format!("{indent}{prefix} {rule_id} -- justification\n");
-            return json!({
-                "title": format!("Suppress {rule_id} with justification (fouine:ignore)"),
-                "kind": "quickfix",
-                "edit": {
-                    "changes": {
-                        uri: [{
-                            "range": { "start": pos, "end": pos },
-                            "newText": plain
-                        }]
-                    }
-                }
-            });
-        }
+        let snippet = if is_xml_or_html {
+            format!("{indent}<!-- {directive} {rule_id} -- ${{1:reason}} -->\n")
+        } else {
+            format!("{indent}{leader} {directive} {rule_id} -- ${{1:reason}}\n")
+        };
+        let plain = if is_xml_or_html {
+            format!("{indent}<!-- {directive} {rule_id} -- justification -->\n")
+        } else {
+            format!("{indent}{leader} {directive} {rule_id} -- justification\n")
+        };
 
         if self.client_supports_snippets {
-            let snippet = format!("{indent}{comment_prefix} {rule_id} -- ${{1:reason}}\n");
             json!({
-                "title": format!("Suppress {rule_id} with justification (#nosec)"),
+                "title": format!("Suppress {rule_id} with justification ({label})"),
                 "kind": "quickfix",
                 "edit": {
                     "documentChanges": [{
@@ -814,9 +846,8 @@ impl LspServerState {
                 }
             })
         } else {
-            let plain = format!("{indent}{comment_prefix} {rule_id} -- justification\n");
             json!({
-                "title": format!("Suppress {rule_id} with justification (#nosec)"),
+                "title": format!("Suppress {rule_id} with justification ({label})"),
                 "kind": "quickfix",
                 "edit": {
                     "changes": {
@@ -860,12 +891,18 @@ impl LspServerState {
                 FindingSeverity::Warning => "Medium",
                 FindingSeverity::Note => "Low",
             };
-            let mut block = format!(
-                "**`{}` ({})** — *{}*\n\n{}",
-                f.rule_id, f.rule_name, sev, f.message
-            );
+            let header = if f.rule_name == f.rule_id.as_str() || f.rule_name.is_empty() {
+                format!("`{}` — *{sev}*", f.rule_id)
+            } else {
+                format!("`{}` **(`{}`)** — *{sev}*", f.rule_id, f.rule_name)
+            };
+            let mut block = format!("{header}\n\n{}", f.message);
             if !f.cwe_ids.is_empty() {
-                let cwes: Vec<String> = f.cwe_ids.iter().map(|c| format!("CWE-{c}")).collect();
+                let cwes: Vec<String> = f
+                    .cwe_ids
+                    .iter()
+                    .map(|c| format!("[CWE-{c}](https://cwe.mitre.org/data/definitions/{c}.html)"))
+                    .collect();
                 block.push_str(&format!("\n\n**Weaknesses:** {}", cwes.join(", ")));
             }
             if !f.code_flow.is_empty() {
@@ -912,7 +949,7 @@ impl LspServerState {
         let mut out = json!({
             "root": root_str,
             "state": self.state_label,
-            "engineVersion": env!("CARGO_PKG_VERSION"),
+            "engineVersion": fouine_core::ENGINE_VERSION,
             "ruleCount": self.pack.rules.len() + self.pack.secret_rules.len(),
             "indexedFiles": self.buffers.len(),
             "counts": counts,
@@ -1025,7 +1062,8 @@ fn uses_hash_comment(path: &RepoPath) -> bool {
         || fname == "Containerfile"
         || fname.starts_with("Containerfile.")
         || fname == "Makefile"
-        || fname == "Jenkinsfile"
+        || fname == "Gemfile"
+        || fname == "Rakefile"
         || fname == ".env"
         || fname.starts_with(".env.")
     {
@@ -1160,6 +1198,11 @@ fn ts_language_for(path: &RepoPath) -> Option<tree_sitter::Language> {
             Some(fouine_lang_ts::tree_sitter_language(path))
         }
         "py" => Some(fouine_lang_python::tree_sitter_language()),
+        "cs" => Some(fouine_lang_csharp::tree_sitter_language()),
+        "kt" | "kts" => Some(fouine_lang_kotlin::tree_sitter_language()),
+        "php" | "phtml" => Some(fouine_lang_php::tree_sitter_language()),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(fouine_lang_cpp::tree_sitter_language()),
+        "rb" => Some(fouine_lang_ruby::tree_sitter_language()),
         _ => None,
     }
 }
@@ -1171,6 +1214,11 @@ fn frontend_for(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "rs" => Some(Box::new(RustFrontend)),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Box::new(TypeScriptFrontend)),
         "py" => Some(Box::new(PythonFrontend)),
+        "cs" => Some(Box::new(CSharpFrontend)),
+        "kt" | "kts" => Some(Box::new(KotlinFrontend)),
+        "php" | "phtml" => Some(Box::new(PhpFrontend)),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Box::new(CppFrontend)),
+        "rb" => Some(Box::new(RubyFrontend)),
         _ => None,
     }
 }
@@ -1201,10 +1249,9 @@ fn finding_to_lsp_diagnostic_with_buffers(
         .code_flow
         .iter()
         .map(|step| {
-            let uri = uri_overrides
-                .get(&step.path)
-                .cloned()
-                .unwrap_or_else(|| format!("{}/{}", root_uri.trim_end_matches('/'), step.path.as_str()));
+            let uri = uri_overrides.get(&step.path).cloned().unwrap_or_else(|| {
+                format!("{}/{}", root_uri.trim_end_matches('/'), step.path.as_str())
+            });
             LspRelatedInfo {
                 location: LspLocation {
                     uri,
@@ -1220,10 +1267,36 @@ fn finding_to_lsp_diagnostic_with_buffers(
         severity,
         code: f.rule_id.as_str().to_string(),
         source: "fouine".into(),
-        message: format!("{cwe_tag}{} ({}): {}", f.rule_id, f.rule_name, f.message),
+        message: if f.rule_name == f.rule_id.as_str() || f.rule_name.is_empty() {
+            format!("{cwe_tag}{}: {}", f.rule_id, f.message)
+        } else {
+            format!("{cwe_tag}{} ({}): {}", f.rule_id, f.rule_name, f.message)
+        },
         related_information,
         data: None,
     }
+}
+
+fn dedup_findings(findings: &mut Vec<Finding>) {
+    findings.sort_by(|a, b| {
+        a.rule_id
+            .cmp(&b.rule_id)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.region.cmp(&b.region))
+            .then_with(|| a.code_flow.len().cmp(&b.code_flow.len()))
+            .then_with(|| a.match_based_id.cmp(&b.match_based_id))
+    });
+    findings.dedup_by(|a, b| a.rule_id == b.rule_id && a.path == b.path && a.region == b.region);
+}
+
+fn suppression_comment_leader(path: &RepoPath) -> &'static str {
+    if matches!(path.extension(), Some("sql" | "lua" | "hs")) {
+        return "--";
+    }
+    if uses_hash_comment(path) {
+        return "#";
+    }
+    "//"
 }
 
 #[derive(Clone, Debug)]
@@ -1325,7 +1398,10 @@ fn matches_local_query(
                 }
                 Some("file" | "path") => f.path.as_str().to_ascii_lowercase().contains(&term.value),
                 Some("rule") => {
-                    f.rule_id.as_str().to_ascii_lowercase().contains(&term.value)
+                    f.rule_id
+                        .as_str()
+                        .to_ascii_lowercase()
+                        .contains(&term.value)
                         || f.rule_name.to_ascii_lowercase().contains(&term.value)
                 }
                 Some("cwe") => {
@@ -1342,7 +1418,10 @@ fn matches_local_query(
                 }
                 _ => {
                     f.message.to_ascii_lowercase().contains(&term.value)
-                        || f.rule_id.as_str().to_ascii_lowercase().contains(&term.value)
+                        || f.rule_id
+                            .as_str()
+                            .to_ascii_lowercase()
+                            .contains(&term.value)
                         || f.rule_name.to_ascii_lowercase().contains(&term.value)
                         || f.path.as_str().to_ascii_lowercase().contains(&term.value)
                 }
@@ -1403,7 +1482,11 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                     .and_then(|arr| arr.first())
                     .and_then(|f| f.get("uri"))
                     .and_then(|u| u.as_str())
-                    .or_else(|| params.and_then(|p| p.get("rootUri")).and_then(|u| u.as_str()));
+                    .or_else(|| {
+                        params
+                            .and_then(|p| p.get("rootUri"))
+                            .and_then(|u| u.as_str())
+                    });
 
                 if let Some(root_uri) = root {
                     state.root_uri = root_uri.to_string();
@@ -1432,14 +1515,14 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                                         "fouine": {
                                             "protocol": FOUINE_LSP_PROTOCOL,
                                             "requests": FOUINE_REQUESTS,
-                                            "engineVersion": env!("CARGO_PKG_VERSION"),
+                                            "engineVersion": fouine_core::ENGINE_VERSION,
                                             "ruleCount": state.pack.rules.len()
                                         }
                                     }
                                 },
                                 "serverInfo": {
                                     "name": "fouine",
-                                    "version": env!("CARGO_PKG_VERSION")
+                                    "version": fouine_core::ENGINE_VERSION
                                 }
                             }
                         }),
@@ -1599,7 +1682,7 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                                     .and_then(|s| s.get("line"))
                                     .and_then(|l| l.as_u64())
                                     .unwrap_or(0) as u32;
-                                actions.push(state.suppression_code_action(&rp, code, line));
+                                actions.extend(state.suppression_code_actions(&rp, code, line));
                             }
                         }
                     }
@@ -1785,9 +1868,7 @@ fn uri_to_fs_path(uri: &str) -> Option<PathBuf> {
         return None;
     }
     // Handle Windows drive URI (`file:///C:/...` -> `C:/...`).
-    let path_str = if rest.starts_with('/')
-        && rest.as_bytes().get(2).is_some_and(|b| *b == b':')
-    {
+    let path_str = if rest.starts_with('/') && rest.as_bytes().get(2).is_some_and(|b| *b == b':') {
         &rest[1..]
     } else {
         rest
@@ -1975,21 +2056,31 @@ mod tests {
         let utf16 = byte_col_to_utf16(line, (eval_byte_idx + 1) as u32);
         // `let x = "` (9) + `🦀` (2 UTF-16) + `"; ` (3) = 14 UTF-16 code units (vs 16 UTF-8 bytes).
         assert_eq!(utf16, 14);
-        assert_eq!(utf16_to_byte_col_1based(line, 14), (eval_byte_idx + 1) as u32);
+        assert_eq!(
+            utf16_to_byte_col_1based(line, 14),
+            (eval_byte_idx + 1) as u32
+        );
     }
 
     #[test]
     fn cst_rules_and_iac_rules_fire_on_did_open_or_change() {
         let mut lsp = LspServerState::new("file:///repo", None);
-        // Python CST rule FP502 (yaml.load)
+        // Python CST rule H-PY-009 (yaml.load)
         let py = RepoPath::new("app.py").unwrap();
         let diags = lsp.did_open_or_change(py, "import yaml\ndata = yaml.load(raw)\n".into());
         assert!(
-            diags.iter().any(|d| d.code == "FP502"),
-            "expected FP502 CST rule on did_open_or_change, got {diags:?}"
+            diags.iter().any(|d| d.code == "H-PY-009"),
+            "expected H-PY-009 CST rule on did_open_or_change, got {diags:?}"
         );
         assert_eq!(
-            diags.iter().find(|d| d.code == "FP502").unwrap().data.as_ref().unwrap().category,
+            diags
+                .iter()
+                .find(|d| d.code == "H-PY-009")
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()
+                .category,
             "sast"
         );
 
@@ -2007,22 +2098,45 @@ mod tests {
     fn code_action_handles_dockerfile_indentation_and_snippet_capabilities() {
         let mut lsp = LspServerState::new("file:///repo", None);
         let df = RepoPath::new("Dockerfile").unwrap();
-        lsp.buffers.insert(df.clone(), "  FROM ubuntu:latest\n".into());
+        lsp.buffers
+            .insert(df.clone(), "  FROM ubuntu:latest\n".into());
 
         // 3.17 fallback (no snippetEditSupport): plain text without ${1:reason}
         lsp.client_supports_snippets = false;
-        let plain = lsp.suppression_code_action(&df, "FD001", 0);
+        let plain = lsp.suppression_code_action(&df, "H-DOCKER-001", 0);
         let text = plain["edit"]["changes"]["file:///repo/Dockerfile"][0]["newText"]
             .as_str()
             .unwrap();
-        assert_eq!(text, "  # nosec FD001 -- justification\n");
+        assert_eq!(text, "  # nosec H-DOCKER-001 -- justification\n");
 
         // 3.18 snippet edit
         lsp.client_supports_snippets = true;
-        let snip = lsp.suppression_code_action(&df, "FD001", 0);
+        let snip = lsp.suppression_code_action(&df, "H-DOCKER-001", 0);
         let edit = &snip["edit"]["documentChanges"][0]["edits"][0];
         assert_eq!(edit["snippet"]["kind"], "snippet");
-        assert_eq!(edit["snippet"]["value"], "  # nosec FD001 -- ${1:reason}\n");
+        assert_eq!(
+            edit["snippet"]["value"],
+            "  # nosec H-DOCKER-001 -- ${1:reason}\n"
+        );
+
+        let xml = RepoPath::new("mappers/UserMapper.xml").unwrap();
+        lsp.buffers.insert(
+            xml.clone(),
+            "  <select id=\"q\">SELECT * FROM u</select>\n".into(),
+        );
+        let xml_act = lsp.suppression_code_action(&xml, "H-JAVA-001", 0);
+        assert_eq!(
+            xml_act["edit"]["documentChanges"][0]["edits"][0]["snippet"]["value"],
+            "  <!-- #nosec H-JAVA-001 -- ${1:reason} -->\n"
+        );
+
+        let jf = RepoPath::new("Jenkinsfile").unwrap();
+        lsp.buffers.insert(jf.clone(), "sh(params.CMD)\n".into());
+        let jf_act = lsp.suppression_code_action(&jf, "H-GO-002", 0);
+        assert_eq!(
+            jf_act["edit"]["documentChanges"][0]["edits"][0]["snippet"]["value"],
+            "// #nosec H-GO-002 -- ${1:reason}\n"
+        );
     }
 
     #[test]
@@ -2057,7 +2171,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "fouine/findings",
-                "params": { "query": "severity:medium OR rule:FP502" }
+                "params": { "query": "severity:medium OR rule:H-PY-009" }
             }),
             json!({
                 "jsonrpc": "2.0",
@@ -2084,11 +2198,19 @@ mod tests {
         ]);
 
         let mut output = Vec::new();
-        run_stdio_loop(&mut Cursor::new(input), &mut output, LspStartOptions::default()).unwrap();
+        run_stdio_loop(
+            &mut Cursor::new(input),
+            &mut output,
+            LspStartOptions::default(),
+        )
+        .unwrap();
         let msgs = parse_framed_messages(&output);
 
         let init = msgs.iter().find(|m| m["id"] == 1).unwrap();
-        assert_eq!(init["result"]["capabilities"]["experimental"]["fouine"]["protocol"], 1);
+        assert_eq!(
+            init["result"]["capabilities"]["experimental"]["fouine"]["protocol"],
+            1
+        );
         assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
 
         let st = msgs.iter().find(|m| m["id"] == 2).unwrap();
@@ -2099,11 +2221,11 @@ mod tests {
         let arr = findings["result"]["findings"].as_array().unwrap();
         assert!(!arr.is_empty());
         assert_eq!(arr[0]["origin"], "local");
-        assert_eq!(arr[0]["rule"], "FP502");
+        assert_eq!(arr[0]["rule"], "H-PY-009");
 
         let hover = msgs.iter().find(|m| m["id"] == 4).unwrap();
         let md = hover["result"]["contents"]["value"].as_str().unwrap();
-        assert!(md.contains("FP502"));
+        assert!(md.contains("H-PY-009"));
 
         let unknown = msgs.iter().find(|m| m["id"] == 5).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
@@ -2116,10 +2238,8 @@ mod tests {
 
     #[test]
     fn evaluate_workspace_emits_sparse_diagnostics_and_caches_secrets() {
-        let tmp = std::env::temp_dir().join(format!(
-            "fouine-lsp-sparse-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("fouine-lsp-sparse-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("clean.go"), "package main\nfunc ok() {}\n").unwrap();
@@ -2159,5 +2279,58 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn did_save_invalidates_callers_on_cross_file_struct_field_and_interface_changes() {
+        let mut lsp = LspServerState::new("file:///workspace", None);
+        let types_path = RepoPath::new("srv/types.go").unwrap();
+        let handler_path = RepoPath::new("srv/handler.go").unwrap();
+
+        let handler_src = r#"package srv
+
+import "net/http"
+
+func (s *Server) Handle(r *http.Request) {
+    q := r.FormValue("q")
+    s.store.Query("SELECT * FROM t WHERE q = '" + q + "'")
+}
+"#;
+        // Initially `Server.store` is `*CacheStore` -> NOT a SQL sink!
+        let types_v1 = r#"package srv
+
+type CacheStore struct{}
+
+type Server struct {
+    store *CacheStore
+}
+"#;
+        lsp.did_open_or_change(types_path.clone(), types_v1.into());
+        lsp.did_open_or_change(handler_path.clone(), handler_src.into());
+        let diags_v1 = lsp.did_save(&handler_path);
+        assert!(
+            !diags_v1
+                .get(&handler_path)
+                .is_some_and(|d| d.iter().any(|x| x.code == "H-GO-001")),
+            "CacheStore receiver must not emit H-GO-001: {diags_v1:?}"
+        );
+
+        // Edit ONLY `srv/types.go` so `Server.store` becomes `*sql.DB` (handler.go untouched!).
+        let types_v2 = r#"package srv
+
+import "database/sql"
+
+type Server struct {
+    store *sql.DB
+}
+"#;
+        lsp.did_open_or_change(types_path.clone(), types_v2.into());
+        let diags_v2 = lsp.did_save(&types_path);
+        assert!(
+            diags_v2
+                .get(&handler_path)
+                .is_some_and(|d| d.iter().any(|x| x.code == "H-GO-001")),
+            "changing Server.store to *sql.DB in types.go must invalidate handler.go on did_save: {diags_v2:?}"
+        );
     }
 }

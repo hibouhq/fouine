@@ -1,0 +1,11 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintRule
+id: H-JAVA-001
+name: sql-injection
+languages: [java]
+cwe: [CWE-89]
+severity: ERROR
+message: Untrusted input flows into SQL query execution without parameterization (CWE-89).
+sources: [http-input, env-or-cli]
+sinks: [sql-exec]
+sanitizers: [sql-param, int-parse]

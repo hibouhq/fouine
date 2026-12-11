@@ -1,0 +1,9 @@
+rules:
+  - id: H-TS-009
+    name: dynamic-eval
+    languages: [ts]
+    severity: ERROR
+    message: Dynamic code execution via eval() (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern: eval($X)

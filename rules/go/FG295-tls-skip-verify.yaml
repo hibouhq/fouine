@@ -1,9 +1,0 @@
-rules:
-  - id: FG295
-    name: go-tls-skip-verify
-    languages: [go]
-    severity: ERROR
-    message: TLS certificate verification disabled via InsecureSkipVerify (CWE-295).
-    metadata:
-      cwe: CWE-295
-    pattern: "InsecureSkipVerify: true"

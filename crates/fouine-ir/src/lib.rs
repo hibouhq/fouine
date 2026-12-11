@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
+use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub mod lowering;
+pub use lowering::{CfgBuilder, prune_unused_type_refs};
 
 use fouine_core::{
     AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, DetSet, FileId, FuelLimits, LocalId,
@@ -91,9 +97,15 @@ pub struct SanitizerModel {
     pub method_names: Vec<String>,
     #[serde(default)]
     pub receiver_equals: Vec<String>,
+    /// If set, sanitizes `args[slot]` in-place (for void validators such as `validateId(x)`).
+    #[serde(default)]
+    pub in_place_arg: Option<u8>,
+    /// If true, sanitizes `receiver_place` in-place (for typestate/hardening calls such as `dbf.setFeature(...)`).
+    #[serde(default)]
+    pub sanitize_on_receiver: bool,
 }
 
-/// Stage 1 library/SDK taint propagator descriptor (`arg/receiver -> return`).
+/// Stage 1 library/SDK taint propagator descriptor (`Arg/Recv -> Ret/Recv/Arg`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PropagatorModel {
     pub model_id: PropModelId,
@@ -105,6 +117,12 @@ pub struct PropagatorModel {
     pub method_names: Vec<String>,
     #[serde(default)]
     pub from_arg: Option<u8>,
+    /// If true, propagates taint into `receiver_place` (`Arg -> Recv`, e.g., `buf.Write(x)`).
+    #[serde(default)]
+    pub to_receiver: bool,
+    /// If set, propagates taint into `args[slot]` (`Arg -> Arg` / `Recv -> Arg`, e.g., `json.Unmarshal(data, &dst)`).
+    #[serde(default)]
+    pub to_arg: Option<u8>,
 }
 
 /// Stage 1 taint sink descriptor.
@@ -124,6 +142,15 @@ pub struct SinkModel {
     #[serde(default)]
     pub method_names: Vec<String>,
     #[serde(default)]
+    pub receiver_suffixes: Vec<String>,
+    /// Receiver type suffixes checked in Stage 1 when known intra-file, or deferred to
+    /// Stage 2 (`SymbolGraph`) via `SinkAnchor.receiver_local` for cross-file field/return types.
+    #[serde(default)]
+    pub receiver_types: Vec<String>,
+    /// Optional import package/module suffixes required for this sink to activate.
+    #[serde(default)]
+    pub package_or_module: Vec<String>,
+    #[serde(default)]
     pub constructor_type_suffixes: Vec<String>,
     #[serde(default)]
     pub assign_lhs_suffixes: Vec<String>,
@@ -131,7 +158,288 @@ pub struct SinkModel {
     pub xml_mybatis_dollar_interpolation: bool,
 }
 
-/// Per-language compiled taint models (`ADR-014 §1–§2`).
+/// Normalizes a type expression by stripping pointer/reference/slice prefixes and generic suffixes.
+pub fn normalize_type_name(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('*') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("&mut ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("[]") {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    if let Some((base, _)) = s.split_once('<') {
+        s = base.trim_end();
+    }
+    if let Some((base, _)) = s.split_once('[') {
+        s = base.trim_end();
+    }
+    s
+}
+
+/// Returns true if `ty` matches the expected type suffix `suffix` on a type/package boundary.
+pub fn type_matches_suffix(ty: &str, suffix: &str) -> bool {
+    let raw_t = ty.trim();
+    let raw_s = suffix.trim();
+    if raw_t.is_empty() || raw_s.is_empty() {
+        return false;
+    }
+    if raw_t == raw_s {
+        return true;
+    }
+    let nt = normalize_type_name(raw_t);
+    let ns = normalize_type_name(raw_s);
+    if nt.is_empty() || ns.is_empty() {
+        return false;
+    }
+    if nt == ns {
+        return true;
+    }
+    if let Some(prefix) = nt.strip_suffix(ns) {
+        return prefix.ends_with('.')
+            || prefix.ends_with("::")
+            || prefix.ends_with('/')
+            || ns.starts_with('.');
+    }
+    false
+}
+
+/// Returns true if `ty` matches any of `expected_suffixes`.
+pub fn type_matches_any_suffix(ty: &str, expected_suffixes: &[String]) -> bool {
+    expected_suffixes
+        .iter()
+        .any(|suf| type_matches_suffix(ty, suf))
+}
+
+/// Returns true if `imports` contains at least one package/module matching `required`.
+pub fn import_scope_matches(imports: &ImportScope, required: &[String]) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    let matches_pkg = |pkg: &str| {
+        let p = pkg.trim().trim_matches('"').trim_matches('\'');
+        required.iter().any(|req| {
+            let r = req.trim();
+            p == r || p.ends_with(&format!("/{r}")) || p.ends_with(&format!(".{r}"))
+        })
+    };
+    if let Some(ref own) = imports.package_or_module
+        && matches_pkg(own)
+    {
+        return true;
+    }
+    if imports.explicit_imports.values().any(|v| matches_pkg(v))
+        || imports.explicit_imports.keys().any(|k| matches_pkg(k))
+    {
+        return true;
+    }
+    imports.wildcard_imports.iter().any(|w| matches_pkg(w))
+}
+
+struct PatternAc {
+    ac: AhoCorasick,
+    model_indices: Vec<usize>,
+}
+
+impl std::fmt::Debug for PatternAc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PatternAc(..)")
+    }
+}
+
+impl PatternAc {
+    fn build(patterns: Vec<(String, usize)>) -> Option<Self> {
+        if patterns.is_empty() {
+            return None;
+        }
+        let mut pats = Vec::with_capacity(patterns.len());
+        let mut model_indices = Vec::with_capacity(patterns.len());
+        for (p, idx) in patterns {
+            if !p.is_empty() {
+                pats.push(p);
+                model_indices.push(idx);
+            }
+        }
+        if pats.is_empty() {
+            return None;
+        }
+        let ac = AhoCorasick::new(&pats).ok()?;
+        Some(Self { ac, model_indices })
+    }
+
+    fn push_matches(&self, text: &str, out: &mut Vec<usize>) {
+        for m in self.ac.find_overlapping_iter(text) {
+            out.push(self.model_indices[m.pattern().as_usize()]);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CallModelIndex {
+    expr_sources_by_eq: DetMap<String, Vec<usize>>,
+    expr_sources_by_method: DetMap<String, Vec<usize>>,
+    expr_sources_ac: Option<PatternAc>,
+    sanitizers_by_eq: DetMap<String, Vec<usize>>,
+    sanitizers_by_method: DetMap<String, Vec<usize>>,
+    sanitizers_ac: Option<PatternAc>,
+    sanitizers_scan: Vec<usize>,
+    propagators_by_eq: DetMap<String, Vec<usize>>,
+    propagators_by_method: DetMap<String, Vec<usize>>,
+    propagators_ac: Option<PatternAc>,
+    sinks_by_eq: DetMap<String, Vec<usize>>,
+    sinks_by_method: DetMap<String, Vec<usize>>,
+    sinks_ac: Option<PatternAc>,
+}
+
+impl CallModelIndex {
+    fn build(models: &LanguageTaintModels) -> Self {
+        let mut idx = Self::default();
+        let mut src_pats = Vec::new();
+        for (i, m) in models.expr_sources.iter().enumerate() {
+            for eq in &m.call_equals {
+                idx.expr_sources_by_eq
+                    .entry(eq.clone())
+                    .or_default()
+                    .push(i);
+            }
+            for mn in &m.method_names {
+                idx.expr_sources_by_method
+                    .entry(mn.clone())
+                    .or_default()
+                    .push(i);
+            }
+            for p in &m.call_prefixes {
+                src_pats.push((p.clone(), i));
+            }
+            for s in &m.call_suffixes {
+                src_pats.push((s.clone(), i));
+            }
+        }
+        idx.expr_sources_ac = PatternAc::build(src_pats);
+
+        let mut san_pats = Vec::new();
+        for (i, m) in models.sanitizers.iter().enumerate() {
+            for eq in &m.call_equals {
+                idx.sanitizers_by_eq.entry(eq.clone()).or_default().push(i);
+            }
+            for mn in &m.method_names {
+                idx.sanitizers_by_method
+                    .entry(mn.clone())
+                    .or_default()
+                    .push(i);
+            }
+            for s in &m.call_suffixes {
+                san_pats.push((s.clone(), i));
+            }
+            if !m.call_contains_all.is_empty() {
+                idx.sanitizers_scan.push(i);
+            }
+        }
+        idx.sanitizers_ac = PatternAc::build(san_pats);
+
+        let mut prop_pats = Vec::new();
+        for (i, m) in models.propagators.iter().enumerate() {
+            for eq in &m.call_equals {
+                idx.propagators_by_eq.entry(eq.clone()).or_default().push(i);
+            }
+            for mn in &m.method_names {
+                idx.propagators_by_method
+                    .entry(mn.clone())
+                    .or_default()
+                    .push(i);
+            }
+            for s in &m.call_suffixes {
+                prop_pats.push((s.clone(), i));
+            }
+        }
+        idx.propagators_ac = PatternAc::build(prop_pats);
+
+        let mut sink_pats = Vec::new();
+        for (i, m) in models.sinks.iter().enumerate() {
+            for eq in &m.call_equals {
+                idx.sinks_by_eq.entry(eq.clone()).or_default().push(i);
+            }
+            for mn in &m.method_names {
+                idx.sinks_by_method.entry(mn.clone()).or_default().push(i);
+            }
+            for s in &m.call_suffixes {
+                sink_pats.push((s.clone(), i));
+            }
+        }
+        idx.sinks_ac = PatternAc::build(sink_pats);
+        idx
+    }
+
+    fn for_each_candidate(
+        by_eq: &DetMap<String, Vec<usize>>,
+        by_method: &DetMap<String, Vec<usize>>,
+        ac: Option<&PatternAc>,
+        scan: &[usize],
+        func_text: &str,
+        method_name: &str,
+        mut f: impl FnMut(usize),
+    ) {
+        let eq = by_eq.get(func_text);
+        let meth = if !method_name.is_empty() {
+            by_method.get(method_name)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        if let Some(v) = eq {
+            out.extend_from_slice(v);
+        }
+        if let Some(v) = meth {
+            out.extend_from_slice(v);
+        }
+        if let Some(automaton) = ac {
+            automaton.push_matches(func_text, &mut out);
+        }
+        if out.is_empty() {
+            for &i in scan {
+                f(i);
+            }
+            return;
+        }
+        out.extend_from_slice(scan);
+        out.sort_unstable();
+        out.dedup();
+        for i in out {
+            f(i);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModelIndexCache(OnceLock<CallModelIndex>);
+
+impl Clone for ModelIndexCache {
+    fn clone(&self) -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl std::fmt::Debug for ModelIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModelIndexCache(..)")
+    }
+}
+
+impl PartialEq for ModelIndexCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ModelIndexCache {}
+
+/// Per-language compiled taint models (`ADR-014 §1–§2`, `ADR-015 §1.2`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LanguageTaintModels {
     #[serde(default)]
@@ -144,9 +452,30 @@ pub struct LanguageTaintModels {
     pub propagators: Vec<PropagatorModel>,
     #[serde(default)]
     pub sinks: Vec<SinkModel>,
+    #[serde(skip)]
+    index: ModelIndexCache,
 }
 
 impl LanguageTaintModels {
+    pub const fn empty() -> Self {
+        Self {
+            param_sources: Vec::new(),
+            expr_sources: Vec::new(),
+            sanitizers: Vec::new(),
+            propagators: Vec::new(),
+            sinks: Vec::new(),
+            index: ModelIndexCache(OnceLock::new()),
+        }
+    }
+
+    fn index(&self) -> &CallModelIndex {
+        self.index.0.get_or_init(|| CallModelIndex::build(self))
+    }
+
+    pub fn invalidate_index(&mut self) {
+        self.index = ModelIndexCache::default();
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         self.param_sources
             .extend(other.param_sources.iter().cloned());
@@ -154,6 +483,7 @@ impl LanguageTaintModels {
         self.sanitizers.extend(other.sanitizers.iter().cloned());
         self.propagators.extend(other.propagators.iter().cloned());
         self.sinks.extend(other.sinks.iter().cloned());
+        self.invalidate_index();
     }
 
     pub fn match_param_sources(
@@ -199,24 +529,39 @@ impl LanguageTaintModels {
         method_name: &str,
     ) -> Vec<(SourceModelId, u64)> {
         let mut out = Vec::new();
-        for m in &self.expr_sources {
-            let eq_match = m.call_equals.iter().any(|c| c == func_text);
-            let pre_match = m.call_prefixes.iter().any(|p| func_text.starts_with(p));
-            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
-            let meth_match = !m.method_names.is_empty()
-                && m.method_names.iter().any(|mn| mn == method_name)
-                && (m.receiver_suffixes.is_empty()
-                    || m.receiver_suffixes
-                        .iter()
-                        .any(|rs| receiver_text.ends_with(rs) || func_text.starts_with(rs)))
-                && (m.receiver_prefixes.is_empty()
-                    || m.receiver_prefixes
-                        .iter()
-                        .any(|rp| receiver_text.starts_with(rp) || func_text.starts_with(rp)));
-            if eq_match || pre_match || suf_match || meth_match {
-                out.push((m.model_id, m.label_bits));
-            }
-        }
+        let is_chained_call = func_text.contains('(');
+        let idx = self.index();
+        CallModelIndex::for_each_candidate(
+            &idx.expr_sources_by_eq,
+            &idx.expr_sources_by_method,
+            idx.expr_sources_ac.as_ref(),
+            &[],
+            func_text,
+            method_name,
+            |i| {
+                let m = &self.expr_sources[i];
+                let eq_match = m.call_equals.iter().any(|c| c == func_text);
+                let pre_match = m
+                    .call_prefixes
+                    .iter()
+                    .any(|p| (!is_chained_call || p.contains('(')) && func_text.starts_with(p));
+                let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+                let meth_match = !m.method_names.is_empty()
+                    && m.method_names.iter().any(|mn| mn == method_name)
+                    && (m.receiver_suffixes.is_empty()
+                        || m.receiver_suffixes
+                            .iter()
+                            .any(|rs| receiver_text.ends_with(rs) || func_text.starts_with(rs)))
+                    && (m.receiver_prefixes.is_empty()
+                        || (!is_chained_call
+                            && m.receiver_prefixes.iter().any(|rp| {
+                                receiver_text.starts_with(rp) || func_text.starts_with(rp)
+                            })));
+                if eq_match || pre_match || suf_match || meth_match {
+                    out.push((m.model_id, m.label_bits));
+                }
+            },
+        );
         out
     }
 
@@ -230,28 +575,77 @@ impl LanguageTaintModels {
         out
     }
 
+    pub fn match_call_sanitizer_models<'a>(
+        &'a self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+    ) -> Vec<&'a SanitizerModel> {
+        let mut out = Vec::new();
+        let idx = self.index();
+        CallModelIndex::for_each_candidate(
+            &idx.sanitizers_by_eq,
+            &idx.sanitizers_by_method,
+            idx.sanitizers_ac.as_ref(),
+            &idx.sanitizers_scan,
+            func_text,
+            method_name,
+            |i| {
+                let m = &self.sanitizers[i];
+                let eq_match = m.call_equals.iter().any(|c| c == func_text);
+                let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+                let all_match = m.call_contains_all.iter().any(|group| {
+                    !group.is_empty() && group.iter().all(|tok| func_text.contains(tok))
+                });
+                let meth_match = !m.method_names.is_empty()
+                    && m.method_names.iter().any(|mn| mn == method_name)
+                    && (m.receiver_equals.is_empty()
+                        || m.receiver_equals.iter().any(|r| r == receiver_text));
+                if eq_match || suf_match || all_match || meth_match {
+                    out.push(m);
+                }
+            },
+        );
+        out
+    }
+
     pub fn match_call_sanitizers(
         &self,
         func_text: &str,
         receiver_text: &str,
         method_name: &str,
     ) -> Vec<(SanitizerModelId, u64)> {
+        self.match_call_sanitizer_models(func_text, receiver_text, method_name)
+            .into_iter()
+            .map(|m| (m.model_id, m.sanitizer_bits))
+            .collect()
+    }
+
+    pub fn match_call_propagator_models<'a>(
+        &'a self,
+        func_text: &str,
+        method_name: &str,
+    ) -> Vec<&'a PropagatorModel> {
         let mut out = Vec::new();
-        for m in &self.sanitizers {
-            let eq_match = m.call_equals.iter().any(|c| c == func_text);
-            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
-            let all_match = m
-                .call_contains_all
-                .iter()
-                .any(|group| !group.is_empty() && group.iter().all(|tok| func_text.contains(tok)));
-            let meth_match = !m.method_names.is_empty()
-                && m.method_names.iter().any(|mn| mn == method_name)
-                && (m.receiver_equals.is_empty()
-                    || m.receiver_equals.iter().any(|r| r == receiver_text));
-            if eq_match || suf_match || all_match || meth_match {
-                out.push((m.model_id, m.sanitizer_bits));
-            }
-        }
+        let idx = self.index();
+        CallModelIndex::for_each_candidate(
+            &idx.propagators_by_eq,
+            &idx.propagators_by_method,
+            idx.propagators_ac.as_ref(),
+            &[],
+            func_text,
+            method_name,
+            |i| {
+                let m = &self.propagators[i];
+                let eq_match = m.call_equals.iter().any(|c| c == func_text);
+                let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+                let meth_match =
+                    !m.method_names.is_empty() && m.method_names.iter().any(|mn| mn == method_name);
+                if eq_match || suf_match || meth_match {
+                    out.push(m);
+                }
+            },
+        );
         out
     }
 
@@ -260,17 +654,10 @@ impl LanguageTaintModels {
         func_text: &str,
         method_name: &str,
     ) -> Vec<(PropModelId, Option<u8>)> {
-        let mut out = Vec::new();
-        for m in &self.propagators {
-            let eq_match = m.call_equals.iter().any(|c| c == func_text);
-            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
-            let meth_match =
-                !m.method_names.is_empty() && m.method_names.iter().any(|mn| mn == method_name);
-            if eq_match || suf_match || meth_match {
-                out.push((m.model_id, m.from_arg));
-            }
-        }
-        out
+        self.match_call_propagator_models(func_text, method_name)
+            .into_iter()
+            .map(|m| (m.model_id, m.from_arg))
+            .collect()
     }
 
     pub fn match_call_sinks<'a>(
@@ -278,16 +665,42 @@ impl LanguageTaintModels {
         func_text: &str,
         method_name: &str,
     ) -> Vec<&'a SinkModel> {
+        self.match_call_sinks_with_receiver(func_text, "", method_name, None)
+    }
+
+    pub fn match_call_sinks_with_receiver<'a>(
+        &'a self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+        receiver_type_hint: Option<&str>,
+    ) -> Vec<&'a SinkModel> {
+        let clean_recv = receiver_text.trim_end_matches("()");
         let mut out = Vec::new();
-        for m in &self.sinks {
-            let eq_match = m.call_equals.iter().any(|c| c == func_text);
-            let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
-            let meth_match =
-                !m.method_names.is_empty() && m.method_names.iter().any(|mn| mn == method_name);
-            if eq_match || suf_match || meth_match {
-                out.push(m);
-            }
-        }
+        let idx = self.index();
+        CallModelIndex::for_each_candidate(
+            &idx.sinks_by_eq,
+            &idx.sinks_by_method,
+            idx.sinks_ac.as_ref(),
+            &[],
+            func_text,
+            method_name,
+            |i| {
+                let m = &self.sinks[i];
+                let eq_match = m.call_equals.iter().any(|c| c == func_text);
+                let suf_match = m.call_suffixes.iter().any(|s| func_text.ends_with(s));
+                let meth_match = !m.method_names.is_empty()
+                    && m.method_names.iter().any(|mn| mn == method_name)
+                    && (m.receiver_suffixes.is_empty()
+                        || m.receiver_suffixes.iter().any(|rs| {
+                            clean_recv.ends_with(rs)
+                                || receiver_type_hint.is_some_and(|ty| type_matches_suffix(ty, rs))
+                        }));
+                if eq_match || suf_match || meth_match {
+                    out.push(m);
+                }
+            },
+        );
         out
     }
 
@@ -315,6 +728,266 @@ impl LanguageTaintModels {
             .filter(|m| m.xml_mybatis_dollar_interpolation)
             .map(|m| m.model_id)
             .collect()
+    }
+
+    /// Evaluates source, sanitizer, propagator, and sink models for a lowered call site
+    /// (`ADR-015 §1.1–§1.2`, `§3`, `§4`).
+    ///
+    /// Frontends MUST lower the receiver expression (ANF) and all argument expressions
+    /// before invoking this helper so nested/chained calls always emit their own anchors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_call_models<F>(
+        &self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+        receiver_place: Option<&Place>,
+        receiver_type_hint: Option<&str>,
+        args: &[Operand],
+        dst: LocalId,
+        alloc_anchor: F,
+    ) -> CallModelEmission
+    where
+        F: FnMut(String) -> AnchorOrdinal,
+    {
+        self.emit_call_models_with_imports(
+            func_text,
+            receiver_text,
+            method_name,
+            receiver_place,
+            receiver_type_hint,
+            None,
+            args,
+            dst,
+            alloc_anchor,
+        )
+    }
+
+    /// Same as `emit_call_models`, with optional file `ImportScope` for `package_or_module` filtering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_call_models_with_imports<F>(
+        &self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+        receiver_place: Option<&Place>,
+        receiver_type_hint: Option<&str>,
+        imports: Option<&ImportScope>,
+        args: &[Operand],
+        dst: LocalId,
+        mut alloc_anchor: F,
+    ) -> CallModelEmission
+    where
+        F: FnMut(String) -> AnchorOrdinal,
+    {
+        let mut out = CallModelEmission::default();
+        let arg_place = |slot: usize| -> Option<&Place> {
+            match args.get(slot) {
+                Some(Operand::Place(p)) => Some(p),
+                _ => None,
+            }
+        };
+
+        // Value production into `dst` is mutually exclusive (Source > Sanitizer > Propagator)
+        // so a generic propagator never joins raw unsanitized input over a sanitizer bit on `dst`.
+        let matched_sources = self.match_call_sources(func_text, receiver_text, method_name);
+        if !matched_sources.is_empty() {
+            out.matched_source = true;
+            for (model_id, label_bits) in matched_sources {
+                let anchor = alloc_anchor(func_text.to_string());
+                out.statements.push(FlowStmt::SourceAnchor {
+                    place: Place::local(dst),
+                    model_id,
+                    label_bits,
+                    anchor,
+                });
+            }
+        } else {
+            let matched_sans =
+                self.match_call_sanitizer_models(func_text, receiver_text, method_name);
+            if !matched_sans.is_empty() {
+                let mut assigned_dst = false;
+                for san in matched_sans {
+                    if let Some(slot) = san.in_place_arg {
+                        if let Some(p) = arg_place(usize::from(slot)) {
+                            out.matched_sanitizer = true;
+                            let anchor = alloc_anchor(func_text.to_string());
+                            out.statements.push(FlowStmt::SanitizerAnchor {
+                                place: p.clone(),
+                                model_id: san.model_id,
+                                sanitizer_bits: san.sanitizer_bits,
+                                exact: true,
+                                anchor,
+                            });
+                        }
+                    } else if san.sanitize_on_receiver {
+                        if let Some(rp) = receiver_place {
+                            out.matched_sanitizer = true;
+                            let anchor = alloc_anchor(func_text.to_string());
+                            out.statements.push(FlowStmt::SanitizerAnchor {
+                                place: rp.clone(),
+                                model_id: san.model_id,
+                                sanitizer_bits: san.sanitizer_bits,
+                                exact: true,
+                                anchor,
+                            });
+                        }
+                    } else if let Some(p) = arg_place(0).or(receiver_place) {
+                        out.matched_sanitizer = true;
+                        if !assigned_dst {
+                            assigned_dst = true;
+                            out.statements.push(FlowStmt::Assign {
+                                dst: Place::local(dst),
+                                src: Operand::Place(p.clone()),
+                            });
+                        }
+                        let anchor = alloc_anchor(func_text.to_string());
+                        out.statements.push(FlowStmt::SanitizerAnchor {
+                            place: Place::local(dst),
+                            model_id: san.model_id,
+                            sanitizer_bits: san.sanitizer_bits,
+                            exact: true,
+                            anchor,
+                        });
+                    }
+                }
+            }
+            if !out.matched_sanitizer {
+                let matched_props = self.match_call_propagator_models(func_text, method_name);
+                if !matched_props.is_empty() {
+                    for prop in matched_props {
+                        let src_place = match prop.from_arg {
+                            Some(idx) => arg_place(usize::from(idx)),
+                            None => receiver_place.or_else(|| arg_place(0)),
+                        };
+                        let dst_place = if prop.to_receiver {
+                            receiver_place.cloned()
+                        } else if let Some(dst_slot) = prop.to_arg {
+                            arg_place(usize::from(dst_slot)).cloned()
+                        } else {
+                            Some(Place::local(dst))
+                        };
+                        if let (Some(sp), Some(dp)) = (src_place, dst_place) {
+                            out.matched_propagator = true;
+                            let anchor = alloc_anchor(func_text.to_string());
+                            out.statements.push(FlowStmt::PropagatorAnchor {
+                                src: sp.clone(),
+                                dst: dp.clone(),
+                                model_id: prop.model_id,
+                                anchor,
+                            });
+                            if !prop.to_receiver
+                                && prop.to_arg.is_none()
+                                && prop.from_arg.is_some()
+                                && let Some(rp) = receiver_place
+                                && rp != sp
+                            {
+                                out.statements.push(FlowStmt::PropagatorAnchor {
+                                    src: rp.clone(),
+                                    dst: dp,
+                                    model_id: prop.model_id,
+                                    anchor,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sinks are observed independently (supports `sink_on_receiver`, `scan_all_args`,
+        // `arg_slot`, `receiver_suffixes`, `receiver_types`, and `package_or_module`).
+        let matched_sinks = self.match_call_sinks_with_receiver(
+            func_text,
+            receiver_text,
+            method_name,
+            receiver_type_hint,
+        );
+        if !matched_sinks.is_empty() {
+            for sink in matched_sinks {
+                if !sink.package_or_module.is_empty()
+                    && let Some(imp) = imports
+                    && !import_scope_matches(imp, &sink.package_or_module)
+                {
+                    continue;
+                }
+                let (deferred_recv_local, expected_receiver_types) =
+                    if !sink.receiver_types.is_empty() {
+                        if let Some(hint) = receiver_type_hint {
+                            if !type_matches_any_suffix(hint, &sink.receiver_types) {
+                                continue;
+                            }
+                            (None, Vec::new())
+                        } else {
+                            (receiver_place.map(|p| p.local), sink.receiver_types.clone())
+                        }
+                    } else {
+                        (None, Vec::new())
+                    };
+
+                if sink.sink_on_receiver {
+                    if let Some(rp) = receiver_place {
+                        out.matched_sink = true;
+                        let anchor = alloc_anchor(format!("{func_text}()"));
+                        out.statements.push(FlowStmt::SinkAnchor {
+                            place: rp.clone(),
+                            model_id: sink.model_id,
+                            arg_slot: 0,
+                            anchor,
+                            receiver_local: deferred_recv_local,
+                            expected_receiver_types,
+                        });
+                    }
+                } else if sink.scan_all_args {
+                    for (slot, arg) in args.iter().enumerate() {
+                        if let Operand::Place(p) = arg {
+                            out.matched_sink = true;
+                            let anchor = alloc_anchor(format!("{func_text}(arg{slot})"));
+                            out.statements.push(FlowStmt::SinkAnchor {
+                                place: p.clone(),
+                                model_id: sink.model_id,
+                                arg_slot: u8::try_from(slot).unwrap_or(u8::MAX),
+                                anchor,
+                                receiver_local: deferred_recv_local,
+                                expected_receiver_types: expected_receiver_types.clone(),
+                            });
+                        }
+                    }
+                } else if let Some(p) = arg_place(usize::from(sink.arg_slot)) {
+                    out.matched_sink = true;
+                    let anchor = alloc_anchor(format!("{func_text}(arg{})", sink.arg_slot));
+                    out.statements.push(FlowStmt::SinkAnchor {
+                        place: p.clone(),
+                        model_id: sink.model_id,
+                        arg_slot: sink.arg_slot,
+                        anchor,
+                        receiver_local: deferred_recv_local,
+                        expected_receiver_types,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+}
+
+/// Result of evaluating data-driven `LanguageTaintModels` on a lowered call site (`ADR-015 §1.2`).
+#[derive(Clone, Debug, Default)]
+pub struct CallModelEmission {
+    pub matched_source: bool,
+    pub matched_sanitizer: bool,
+    pub matched_propagator: bool,
+    pub matched_sink: bool,
+    pub statements: Vec<FlowStmt>,
+}
+
+impl CallModelEmission {
+    pub fn matched_any(&self) -> bool {
+        self.matched_source
+            || self.matched_sanitizer
+            || self.matched_propagator
+            || self.matched_sink
     }
 }
 
@@ -348,6 +1021,11 @@ pub enum LanguageId {
     Rust,
     TypeScript,
     Python,
+    CSharp,
+    Kotlin,
+    Php,
+    Cpp,
+    Ruby,
     Helm,
     Kubernetes,
     Terraform,
@@ -364,6 +1042,11 @@ impl LanguageId {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
             Self::Python => "python",
+            Self::CSharp => "csharp",
+            Self::Kotlin => "kotlin",
+            Self::Php => "php",
+            Self::Cpp => "cpp",
+            Self::Ruby => "ruby",
             Self::Helm => "helm",
             Self::Kubernetes => "kubernetes",
             Self::Terraform => "terraform",
@@ -431,6 +1114,15 @@ pub struct SymbolDecl {
     pub annotations: Vec<String>,
     pub callable_id: Option<CallableId>,
     pub arity: Option<u16>,
+    /// Declared field types for structs/classes (`field_name -> declared_type`, Stage 1 intra-file).
+    #[serde(default, with = "detmap_as_entries")]
+    pub field_types: DetMap<String, String>,
+    /// Declared return type for functions/methods (Stage 1 intra-file).
+    #[serde(default)]
+    pub return_type: Option<String>,
+    /// Declared method signatures `(method_name, arity)` for structural interfaces/traits (Go/TS).
+    #[serde(default)]
+    pub interface_methods: Vec<(String, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -505,6 +1197,25 @@ impl AccessPath {
         Self(next)
     }
 
+    pub fn append(&self, suffix: &AccessPath) -> Self {
+        let mut out = self.clone();
+        for p in &suffix.0 {
+            out = out.push(p.clone());
+        }
+        out
+    }
+
+    pub fn strip_prefix(&self, prefix: &AccessPath) -> Option<AccessPath> {
+        if self.0.len() < prefix.0.len() {
+            return None;
+        }
+        if self.0[..prefix.0.len()] == prefix.0[..] {
+            Some(Self(self.0[prefix.0.len()..].to_vec()))
+        } else {
+            None
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -534,6 +1245,13 @@ impl Place {
             path: self.path.push(proj),
         }
     }
+
+    pub fn with_path(&self, suffix: &AccessPath) -> Self {
+        Self {
+            local: self.local,
+            path: self.path.append(suffix),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -554,6 +1272,18 @@ pub enum GuardKind {
     Unknown,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardPolarity {
+    /// Condition holds on `true_block` (e.g., `if allowlist(x) { use(x) }`).
+    #[default]
+    Positive,
+    /// Condition is negated (`!allowlist(x)`): safe branch is `false_block` (e.g., `if !allowlist(x) { return }; use(x)`).
+    Negative,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "term")]
 pub enum Terminator {
@@ -563,6 +1293,8 @@ pub enum Terminator {
     Branch {
         place: Place,
         guard: GuardKind,
+        #[serde(default)]
+        polarity: GuardPolarity,
         true_block: BlockId,
         false_block: BlockId,
     },
@@ -626,6 +1358,7 @@ pub enum FlowStmt {
         dst: LocalId,
         callee: CallableId,
         captures: Vec<(LocalId, Place)>,
+        anchor: AnchorOrdinal,
     },
     TryUnwrap {
         dst: LocalId,
@@ -651,17 +1384,17 @@ pub enum FlowStmt {
         exact: bool,
         anchor: AnchorOrdinal,
     },
-    BranchGuard {
-        place: Place,
-        guard: GuardKind,
-        true_block: BlockId,
-        false_block: BlockId,
-    },
     SinkAnchor {
         place: Place,
         model_id: SinkModelId,
         arg_slot: u8,
         anchor: AnchorOrdinal,
+        /// Optional receiver local whose cross-file type is resolved in Stage 2 (`SymbolGraph`).
+        #[serde(default)]
+        receiver_local: Option<LocalId>,
+        /// Optional expected receiver type suffixes enforced in Stage 2 when `receiver_local` resolves.
+        #[serde(default)]
+        expected_receiver_types: Vec<String>,
     },
     Return {
         value: Option<Place>,
@@ -673,6 +1406,7 @@ impl FlowStmt {
         match self {
             Self::CallStatic { anchor, .. }
             | Self::CallVirtual { anchor, .. }
+            | Self::ClosureMake { anchor, .. }
             | Self::SourceAnchor { anchor, .. }
             | Self::PropagatorAnchor { anchor, .. }
             | Self::SanitizerAnchor { anchor, .. }
@@ -680,6 +1414,14 @@ impl FlowStmt {
             _ => None,
         }
     }
+}
+
+/// Symbolic Stage-1 type dependency resolved across files in Stage 2 (`SymbolGraph`, `ADR-015 §3.1`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum LocalTypeRef {
+    FieldOf { base_local: LocalId, field: String },
+    ReturnOf { callee: String },
 }
 
 /// Intra-procedural CFG for a single callable. Contains ZERO absolute file byte offsets or line numbers!
@@ -691,13 +1433,16 @@ pub struct CallableIr {
     /// Optional declared type hints for locals (enables Java/Rust/Go/TS virtual dispatch).
     #[serde(with = "detmap_as_entries")]
     pub local_types: DetMap<LocalId, String>,
+    /// Symbolic intra-file type dependencies resolved across files in Stage 2 (`SymbolGraph`).
+    #[serde(default, with = "detmap_as_entries")]
+    pub local_type_refs: DetMap<LocalId, LocalTypeRef>,
     pub blocks: Vec<BasicBlock>,
 }
 
 impl CallableIr {
     pub fn semantic_digest(&self) -> ContentDigest {
-        let canonical = serde_json::to_vec(self).expect("CallableIr serialization is infallible");
-        ContentDigest::hash("fouine.callable-ir.v1", &[&canonical])
+        let canonical = rmp_serde::to_vec(self).expect("CallableIr serialization is infallible");
+        ContentDigest::hash("fouine.callable-ir.v2", &[&canonical])
     }
 
     pub fn arity(&self) -> u16 {
@@ -759,7 +1504,8 @@ impl SanitizerBitSet {
 pub enum SummaryOrigin {
     Param(u16, AccessPath),
     Receiver(AccessPath),
-    Source(SourceModelId, AnchorOrdinal),
+    /// Owning callable ID + anchor ordinal preserves exact source attribution across helper chains (`ADR-015 §2.1`).
+    Source(SourceModelId, CallableId, AnchorOrdinal),
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -768,7 +1514,8 @@ pub enum SummaryTarget {
     Return(AccessPath),
     ArgMut(u16, AccessPath),
     ReceiverMut(AccessPath),
-    Sink(SinkModelId, u8, AnchorOrdinal),
+    /// Owning callable ID + anchor ordinal prevents sibling helper `AnchorOrdinal(0)` collisions (`ADR-015 §2.1`).
+    Sink(SinkModelId, u8, CallableId, AnchorOrdinal),
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -854,8 +1601,8 @@ impl CallableSummary {
     /// Canonical content digest of this summary (strictly free of file line numbers!).
     pub fn semantic_digest(&self) -> ContentDigest {
         let canonical =
-            serde_json::to_vec(self).expect("CallableSummary serialization is infallible");
-        ContentDigest::hash("fouine.summary-val.v1", &[&canonical])
+            rmp_serde::to_vec(self).expect("CallableSummary serialization is infallible");
+        ContentDigest::hash("fouine.summary-val.v2", &[&canonical])
     }
 }
 
@@ -1044,6 +1791,7 @@ mod tests {
             receiver_local: None,
             params: vec![LocalId(0)],
             local_types: DetMap::new(),
+            local_type_refs: DetMap::new(),
             blocks: vec![BasicBlock {
                 id: BlockId(0),
                 statements: vec![FlowStmt::SourceAnchor {

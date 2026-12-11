@@ -7,9 +7,9 @@ use crate::{DetSet, RuleId};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SuppressionPolicy {
-    /// Default (`--require-justification=true`): missing reason does NOT suppress and emits `FM001`.
+    /// Default (`--require-justification=true`): missing reason does NOT suppress and emits `H-META-001`.
     RequireJustification,
-    /// `--require-justification=warn`: suppresses with empty justification and emits `FM001` warning.
+    /// `--require-justification=warn`: suppresses with empty justification and emits `H-META-001` warning.
     WarnMissingJustification,
 }
 
@@ -21,7 +21,7 @@ pub enum SuppressionKind {
     MigrationAlias,
 }
 
-/// A parsed, line-anchored in-source suppression directive (`ADR-010 §2`).
+/// A parsed, line-anchored in-source suppression directive (`ADR-010 §2`, `ADR-016 §5`).
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SuppressionRecord {
     /// 1-based line number of the directive itself.
@@ -46,7 +46,7 @@ pub struct SuppressionParseOutcome {
 }
 
 /// Multi-line string literal delimiter state carried across source lines so
-/// suppression directives inside embedded test fixtures or raw strings never trigger `FM001`.
+/// suppression directives inside embedded test fixtures or raw strings never trigger `H-META-001`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MultiLineString {
     None,
@@ -57,10 +57,24 @@ enum MultiLineString {
     Backtick,
 }
 
-/// Extract `#nosec`, `# nosec`, `fouine:disable`, and migration alias directives from normalized UTF-8 source.
+/// Fast byte-level pre-check deciding whether `text` may contain any native suppression or
+/// migration-alias directive before invoking `extract_suppressions`.
+pub fn contains_suppression_hint(text: &str) -> bool {
+    text.contains("nosec")
+        || text.contains("fouine:")
+        || text.contains("noopengrep")
+        || text.contains("nosemgrep")
+        || text.contains("eslint-disable-next-line")
+        || text.contains("kingfisher:ignore")
+        || text.contains("gitleaks:allow")
+        || text.contains("trivy:ignore")
+}
+
+/// Extract `#nosec`, `# nosec`, `fouine:disable`, `fouine:ignore`, and migration alias directives from normalized UTF-8 source.
 ///
-/// Foreign scanner IDs (`G204`, `B602`, etc.) on shared `#nosec` lines are silently ignored,
-/// while unknown `F*`-prefixed typos, bare `#nosec`, or missing `-- <reason>` justifications emit `FM001` notices.
+/// Foreign scanner IDs (`G204`, `B602`, `SEC-123`, etc.) on shared `#nosec` lines are silently ignored,
+/// while unknown `H-*`-prefixed typos, bare `#nosec`/`fouine:disable`/`fouine:ignore`, or missing `-- <reason>`
+/// justifications emit `H-META-001` notices (`ADR-016 §5`).
 pub fn extract_suppressions(
     source: &str,
     known_fouine_rules: Option<&DetSet<String>>,
@@ -103,8 +117,8 @@ pub fn extract_suppressions(
             continue;
         }
 
-        if let Some(rest) = strip_directive_prefix(comment_body, SuppressionKind::MigrationAlias) {
-            parse_migration_alias(line_no, target_line, rest, &mut outcome);
+        if let Some((allow_wildcard, rest)) = strip_migration_alias_prefix(comment_body) {
+            parse_migration_alias(line_no, target_line, allow_wildcard, rest, &mut outcome);
         }
     }
 
@@ -216,6 +230,22 @@ fn extract_comment_with_state<'a>(
                     let body = rest.split("*/").next().unwrap_or(rest).trim();
                     return Some((saw_code, body));
                 }
+                if bytes.get(i..i + 4) == Some(b"<!--") {
+                    let rest = &line[i + 4..];
+                    let body = rest.split("-->").next().unwrap_or(rest).trim();
+                    return Some((saw_code, body));
+                }
+                if b == b'-'
+                    && bytes.get(i + 1) == Some(&b'-')
+                    && (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b';' | b','))
+                    && bytes
+                        .get(i + 2)
+                        .is_none_or(|next| next.is_ascii_whitespace() || *next == b'#')
+                {
+                    return Some((saw_code, line[i + 2..].trim()));
+                }
 
                 saw_code = true;
                 if bytes.get(i..i + 3) == Some(b"\"\"\"") {
@@ -264,12 +294,16 @@ fn strip_directive_prefix(body: &str, kind: SuppressionKind) -> Option<&str> {
     let body = body.trim();
     match kind {
         SuppressionKind::FouineDisable => {
-            let rest = body.strip_prefix("fouine:disable")?;
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(':') {
-                Some(rest.trim_start_matches(':').trim())
-            } else {
-                None
+            for prefix in ["fouine:disable", "fouine:ignore"] {
+                if let Some(rest) = body.strip_prefix(prefix)
+                    && (rest.is_empty()
+                        || rest.starts_with(char::is_whitespace)
+                        || rest.starts_with(':'))
+                {
+                    return Some(rest.trim_start_matches(':').trim());
+                }
             }
+            None
         }
         SuppressionKind::Nosec => {
             let stripped = body.strip_prefix('#').map(str::trim_start).unwrap_or(body);
@@ -280,23 +314,30 @@ fn strip_directive_prefix(body: &str, kind: SuppressionKind) -> Option<&str> {
                 None
             }
         }
-        SuppressionKind::MigrationAlias => {
-            for prefix in [
-                "noopengrep:",
-                "nosemgrep:",
-                "eslint-disable-next-line",
-                "noopengrep",
-                "nosemgrep",
-            ] {
-                if let Some(rest) = body.strip_prefix(prefix)
-                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-                {
-                    return Some(rest.trim());
-                }
-            }
-            None
+        SuppressionKind::MigrationAlias => strip_migration_alias_prefix(body).map(|(_, rest)| rest),
+    }
+}
+
+fn strip_migration_alias_prefix(body: &str) -> Option<(bool, &str)> {
+    let body = body.trim();
+    for (prefix, allow_wildcard) in [
+        ("noopengrep:", false),
+        ("nosemgrep:", false),
+        ("eslint-disable-next-line", false),
+        ("noopengrep", false),
+        ("nosemgrep", false),
+        ("kingfisher:ignore", true),
+        ("gitleaks:allow", true),
+        ("trivy:ignore:", false),
+        ("trivy:ignore", false),
+    ] {
+        if let Some(rest) = body.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(':'))
+        {
+            return Some((allow_wildcard, rest.trim_start_matches(':').trim()));
         }
     }
+    None
 }
 
 fn parse_native_directive(
@@ -321,7 +362,7 @@ fn parse_native_directive(
     if raw_tokens.is_empty() {
         outcome.invalid_notices.push(InvalidSuppressionNotice {
             line: line_no,
-            message: "FM001: bare suppression directive without explicit rule ID(s)".into(),
+            message: "H-META-001: bare suppression directive without explicit rule ID(s)".into(),
         });
         return;
     }
@@ -334,7 +375,7 @@ fn parse_native_directive(
             outcome.invalid_notices.push(InvalidSuppressionNotice {
                 line: line_no,
                 message: format!(
-                    "FM001: CWE wildcard '{tok}' is not allowed in suppression directives; specify exact rule ID(s)"
+                    "H-META-001: CWE wildcard '{tok}' is not allowed in suppression directives; specify exact rule ID(s)"
                 ),
             });
             foreign_only = false;
@@ -342,7 +383,7 @@ fn parse_native_directive(
         }
 
         let is_known_custom = known_fouine_rules.is_some_and(|k| k.contains(tok));
-        if RuleId::is_fouine_prefixed(tok) || tok.contains('/') || is_known_custom {
+        if RuleId::is_hibou_official(tok) || tok.contains('/') || is_known_custom {
             foreign_only = false;
             if let Some(known) = known_fouine_rules
                 && !known.contains(tok)
@@ -350,27 +391,26 @@ fn parse_native_directive(
                 outcome.invalid_notices.push(InvalidSuppressionNotice {
                     line: line_no,
                     message: format!(
-                        "FM001: unknown fouine rule ID '{tok}' in suppression directive"
+                        "H-META-001: unknown rule ID '{tok}' in suppression directive"
                     ),
                 });
                 continue;
             }
             fouine_ids.push(RuleId::new(tok));
-        } else if kind == SuppressionKind::FouineDisable {
-            // Explicit `fouine:disable` can also target external OpenGrep rule IDs (e.g., `java.lang.sqli`).
-            foreign_only = false;
-            fouine_ids.push(RuleId::new(tok));
-        } else if tok.starts_with('F') && tok.len() >= 3 && tok.as_bytes()[1].is_ascii_uppercase() {
-            // Likely typo of a fouine `F*` rule ID on a `#nosec` line.
+        } else if RuleId::looks_like_hibou_typo(tok) {
             foreign_only = false;
             outcome.invalid_notices.push(InvalidSuppressionNotice {
                 line: line_no,
                 message: format!(
-                    "FM001: malformed fouine rule ID '{tok}' in suppression directive"
+                    "H-META-001: malformed Hibou rule ID '{tok}' in suppression directive"
                 ),
             });
+        } else if kind == SuppressionKind::FouineDisable {
+            // Explicit `fouine:disable` / `fouine:ignore` can also target external un-slashed OpenGrep IDs.
+            foreign_only = false;
+            fouine_ids.push(RuleId::new(tok));
         }
-        // Otherwise foreign scanner ID (e.g. `G204`, `B602`) — silently ignored!
+        // Otherwise foreign scanner ID (e.g. `G204`, `B602`, Jira `SEC-123`) — silently ignored!
     }
 
     if foreign_only || fouine_ids.is_empty() {
@@ -380,7 +420,7 @@ fn parse_native_directive(
     if justification.is_empty() {
         outcome.invalid_notices.push(InvalidSuppressionNotice {
             line: line_no,
-            message: "FM001: suppression directive missing mandatory justification after '--'"
+            message: "H-META-001: suppression directive missing mandatory justification after '--'"
                 .into(),
         });
         if policy == SuppressionPolicy::RequireJustification {
@@ -400,6 +440,7 @@ fn parse_native_directive(
 fn parse_migration_alias(
     line_no: u32,
     target_line: u32,
+    allow_wildcard: bool,
     rest: &str,
     outcome: &mut SuppressionParseOutcome,
 ) {
@@ -413,19 +454,28 @@ fn parse_migration_alias(
         (rest.trim(), "")
     };
 
-    let ids: Vec<RuleId> = ids_part
+    let mut ids: Vec<RuleId> = ids_part
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|tok| !tok.is_empty())
         .map(RuleId::new)
         .collect();
 
+    if ids.is_empty() && allow_wildcard {
+        ids.push(RuleId::new("*"));
+    }
+
     if !ids.is_empty() {
+        let justification = if reason.is_empty() && allow_wildcard {
+            "Inline secret suppression".to_string()
+        } else {
+            reason.to_string()
+        };
         outcome.records.push(SuppressionRecord {
             directive_line: line_no,
             target_line,
             kind: SuppressionKind::MigrationAlias,
             rule_ids: ids,
-            justification: reason.to_string(),
+            justification,
         });
     }
 }
@@ -435,92 +485,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_gosec_style_and_fouine_disable_with_justification() {
+    fn parses_gosec_style_and_fouine_disable_and_ignore_with_justification() {
         let src = "\
-// #nosec FJ089 -- table name comes from compile-time enum
+// #nosec H-JAVA-001 -- table name comes from compile-time enum
 stmt.executeQuery(sql);
-# nosec FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+# nosec H-K8S-001 -- eBPF node agent DaemonSet requires CAP_BPF
 privileged: true
-// fouine:disable FJ089 FJ090 -- allowlisted legacy report
+// fouine:disable H-JAVA-001 H-JAVA-002 -- allowlisted legacy report
 runQuery();
+-- fouine:ignore H-SEC-001 -- seeded test fixture token
+SELECT 'x';
+<!-- #nosec H-JAVA-001 -- XML mapper fragment reviewed -->
+<select/>
 ";
         let out = extract_suppressions(src, None, SuppressionPolicy::RequireJustification);
-        assert!(out.invalid_notices.is_empty());
-        assert_eq!(out.records.len(), 3);
+        assert!(out.invalid_notices.is_empty(), "{:?}", out.invalid_notices);
+        assert_eq!(out.records.len(), 5);
         assert_eq!(out.records[0].target_line, 2);
-        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("FJ089")]);
+        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("H-JAVA-001")]);
         assert_eq!(
             out.records[0].justification,
             "table name comes from compile-time enum"
         );
         assert_eq!(out.records[1].target_line, 4);
-        assert_eq!(out.records[1].rule_ids, vec![RuleId::new("FK001")]);
+        assert_eq!(out.records[1].rule_ids, vec![RuleId::new("H-K8S-001")]);
         assert_eq!(
             out.records[2].rule_ids,
-            vec![RuleId::new("FJ089"), RuleId::new("FJ090")]
+            vec![RuleId::new("H-JAVA-001"), RuleId::new("H-JAVA-002")]
         );
+        assert_eq!(out.records[3].target_line, 8);
+        assert_eq!(out.records[3].rule_ids, vec![RuleId::new("H-SEC-001")]);
+        assert_eq!(out.records[4].target_line, 10);
+        assert_eq!(out.records[4].rule_ids, vec![RuleId::new("H-JAVA-001")]);
     }
 
     #[test]
-    fn coexists_with_foreign_gosec_ids_and_flags_missing_justification() {
+    fn coexists_with_foreign_gosec_and_jira_ids_and_flags_missing_justification() {
         let src = "\
-// #nosec G204 FG004 -- fixed binary name
+// #nosec G204 SEC-123 H-GO-002 -- fixed binary name
 exec.Command(bin)
 // #nosec G204
 exec.Command(bin)
-// #nosec FJ089
+// #nosec H-JAVA-001
 stmt.executeQuery(sql);
 // #nosec
 bad();
+i--; // #nosec H-GO-002 -- decrement before inline comment
 ";
         let out = extract_suppressions(src, None, SuppressionPolicy::RequireJustification);
-        assert_eq!(out.records.len(), 1);
-        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("FG004")]);
+        assert_eq!(out.records.len(), 2);
+        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("H-GO-002")]);
+        assert_eq!(out.records[1].rule_ids, vec![RuleId::new("H-GO-002")]);
+        assert_eq!(out.records[1].target_line, 9);
         // Line 3 (G204 only) must produce zero errors and zero records.
-        // Line 5 (FJ089 missing reason) and Line 7 (bare #nosec) both emit FM001.
+        // Line 5 (H-JAVA-001 missing reason) and Line 7 (bare #nosec) both emit H-META-001.
         assert_eq!(out.invalid_notices.len(), 2);
         assert_eq!(out.invalid_notices[0].line, 5);
+        assert!(out.invalid_notices[0].message.starts_with("H-META-001:"));
         assert_eq!(out.invalid_notices[1].line, 7);
     }
 
     #[test]
-    fn flags_unknown_fouine_rule_id_typos() {
+    fn flags_unknown_and_malformed_hibou_rule_id_typos() {
         let mut known = DetSet::new();
-        known.insert("FJ089".into());
-        let src = "// #nosec FJ999 -- typo\nstmt.executeQuery(sql);\n";
+        known.insert("H-JAVA-001".into());
+        let src = "\
+// #nosec H-JAVA-999 -- unknown ordinal
+stmt.executeQuery(sql);
+// fouine:disable H-GO-1 -- unpadded typo
+bad();
+// #nosec H-GO-000 -- zero ordinal
+bad2();
+";
         let out = extract_suppressions(src, Some(&known), SuppressionPolicy::RequireJustification);
         assert!(out.records.is_empty());
-        assert_eq!(out.invalid_notices.len(), 1);
-        assert!(out.invalid_notices[0].message.contains("FJ999"));
+        assert_eq!(out.invalid_notices.len(), 3);
+        assert!(out.invalid_notices[0].message.contains("H-JAVA-999"));
+        assert!(out.invalid_notices[1].message.contains("H-GO-1"));
+        assert!(out.invalid_notices[2].message.contains("H-GO-000"));
     }
 
     #[test]
     fn ignores_directives_inside_multiline_strings_and_preserves_rust_lifetimes() {
         let src = r##"
 let fixture = "
-// #nosec FJ999
+// #nosec H-JAVA-999
 // #nosec
 ";
 let raw = r#"
-// #nosec FJ888
+// #nosec H-JAVA-888
 "#;
 let py = """
-# #nosec FP999
+# #nosec H-PY-999
 """;
 let backtick = `
-// #nosec FT999
+// #nosec H-TS-999
 `;
-fn keep<'a>(x: &'a str) { // #nosec FR089 -- validated constant query
+fn keep<'a>(x: &'a str) { // #nosec H-RUST-001 -- validated constant query
     run(x);
 }
 "##;
         let out = extract_suppressions(src, None, SuppressionPolicy::RequireJustification);
         assert!(
             out.invalid_notices.is_empty(),
-            "directives inside string literals must not trigger FM001: {:?}",
+            "directives inside string literals must not trigger H-META-001: {:?}",
             out.invalid_notices
         );
         assert_eq!(out.records.len(), 1);
-        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("FR089")]);
+        assert_eq!(out.records[0].rule_ids, vec![RuleId::new("H-RUST-001")]);
     }
 }

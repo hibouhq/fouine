@@ -13,36 +13,83 @@ sources:
       - .Param
       - .DefaultQuery
       - .PostForm
+      - .DefaultPostForm
       - .GetHeader
       - .QueryParam
-    call_equals: [chi.URLParam]
+      - .FormFile
+      - .PathValue
+      - .Cookie
+    call_equals: [chi.URLParam, mux.Vars]
   - category: http-input
     method_names: [Query]
     receiver_prefixes: [c]
   - category: env-or-cli
-    call_equals: [os.Getenv]
+    call_equals: [os.Getenv, os.LookupEnv, flag.String]
 
 sanitizers:
   - category: int-parse
-    call_equals: [strconv.Atoi, strconv.ParseInt, strconv.ParseUint]
+    call_equals: [strconv.Atoi, strconv.ParseInt, strconv.ParseUint, strconv.ParseFloat, strconv.ParseBool, uuid.Parse]
   - category: path-clean
-    call_equals: [filepath.Base, filepath.Clean]
+    call_equals: [filepath.Base, filepath.Clean, path.Base, path.Clean]
   - category: html-escape
-    call_equals: [html.EscapeString, url.QueryEscape]
+    call_equals: [html.EscapeString, url.QueryEscape, url.PathEscape, template.HTMLEscapeString, template.JSEscapeString]
+  - category: cmd-allowlist
+    call_equals: [shellescape.Quote]
+
+propagators:
+  - call_equals: [json.Unmarshal, xml.Unmarshal, yaml.Unmarshal, gob.Unmarshal]
+    from_arg: 0
+    to_arg: 1
+  - method_names: [Write, WriteString, WriteByte]
+    from_arg: 0
+    to_receiver: true
+  - call_equals:
+      - strings.TrimSpace
+      - strings.Trim
+      - strings.TrimPrefix
+      - strings.TrimSuffix
+      - strings.ToLower
+      - strings.ToUpper
+      - strings.Replace
+      - strings.ReplaceAll
+      - strings.Join
+      - strings.Clone
+      - io.ReadAll
+      - ioutil.ReadAll
+      - base64.StdEncoding.DecodeString
+      - url.QueryUnescape
+      - url.PathUnescape
+      - filepath.Join
+      - path.Join
+    from_arg: 0
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.Query, .Exec, .QueryRow, .QueryContext, .ExecContext, .QueryRowContext, .Raw]
+    call_suffixes: [.Query, .Exec, .QueryRow, .QueryContext, .ExecContext, .QueryRowContext, .Raw, .Select, .Get]
+    receiver_types: [sql.DB, sql.Tx, sql.Conn, sqlx.DB, sqlx.Tx, gorm.DB, pgx.Conn, pgxpool.Pool, Querier, DB]
   - category: cmd-exec
     scan_all_args: true
-    call_equals: [exec.Command, exec.CommandContext]
+    call_equals: [exec.Command, exec.CommandContext, syscall.Exec]
   - category: path-traversal
     arg_slot: 0
-    call_equals: [os.ReadFile, os.Open, os.OpenFile, os.Create, os.WriteFile, os.Remove, os.RemoveAll]
+    call_equals: [os.ReadFile, os.Open, os.OpenFile, os.Create, os.WriteFile, os.Remove, os.RemoveAll, ioutil.ReadFile, ioutil.WriteFile]
   - category: ssrf-http
     arg_slot: 0
-    call_equals: [http.Get, http.Post, http.Head]
+    call_equals: [http.Get, http.Post, http.Head, http.PostForm]
+  - category: ssrf-http
+    arg_slot: 1
+    call_equals: [http.NewRequest]
+  - category: ssrf-http
+    arg_slot: 2
+    call_equals: [http.NewRequestWithContext]
   - category: xss-html
     arg_slot: 0
-    call_equals: [template.HTML, template.JS, template.URL]
+    call_equals: [template.HTML, template.JS, template.URL, template.HTMLAttr, template.CSS]
+  - category: open-redirect
+    arg_slot: 2
+    call_equals: [http.Redirect]
+  - category: ssti-template
+    arg_slot: 0
+    call_suffixes: [.Parse]
+    receiver_types: [template.Template]

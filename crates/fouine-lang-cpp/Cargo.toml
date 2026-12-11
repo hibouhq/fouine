@@ -1,0 +1,15 @@
+[package]
+name = "fouine-lang-cpp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fouine-core.workspace = true
+fouine-ir.workspace = true
+tree-sitter.workspace = true
+tree-sitter-cpp.workspace = true
+
+[lints]
+workspace = true

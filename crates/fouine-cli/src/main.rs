@@ -17,7 +17,7 @@ use fouine_bench::{
 };
 use fouine_cache::{Fpack, LocalCas, RemoteAccess, RemoteCasClient, RemoteEndpoint};
 use fouine_core::{ContentDigest, DetSet, FuelLimits, RepoPath};
-use fouine_rules::{CompiledRulePack, UpgradeLevel, verify::evaluate_annotations};
+use fouine_rules::{CompiledRulePack, UpgradeLevel};
 use fouine_scheduler::{ResourceBudget, ResourceProfile, parse_memory_size};
 use fouine_taint::FindingSeverity;
 use fouine_worker::{
@@ -26,13 +26,13 @@ use fouine_worker::{
 };
 use rules_cmd::{
     ResolveOptions, cmd_rules_diff, cmd_rules_pull, cmd_rules_push, cmd_rules_show,
-    cmd_rules_upgrade, collect_yaml_rules, resolve_scan_setup,
+    cmd_rules_upgrade, collect_yaml_rules, load_retired_ids_from_dir, resolve_scan_setup,
 };
 
 #[derive(Parser)]
 #[command(
     name = "fouine",
-    version,
+    version = fouine_core::ENGINE_VERSION,
     about = "Fast, deterministic SAST and Infrastructure-as-Code scanner with shared Merkle cache"
 )]
 struct Cli {
@@ -99,7 +99,7 @@ struct ScanArgs {
     /// Repeatable glob exclusions (`--exclude=vendor/**`).
     #[arg(long = "exclude")]
     excludes: Vec<String>,
-    /// Repeatable rule IDs to disable (`--exclude-rule FJ327`).
+    /// Repeatable rule IDs to disable (`--exclude-rule H-JAVA-011`).
     #[arg(long = "exclude-rule")]
     exclude_rules: Vec<String>,
     /// Optional ISO `YYYY-MM-DD` date for deterministic `.fouine.yaml` `ignore[].expires` evaluation.
@@ -179,11 +179,18 @@ enum RulesAction {
         output: PathBuf,
         #[arg(long)]
         namespace: Option<String>,
-        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        #[arg(long, default_value = fouine_core::ENGINE_VERSION)]
         bundle_version: String,
+        /// Optional explicit minimum engine SemVer stamped into `.rpack` (auto-bumped on v2 models).
+        #[arg(long)]
+        min_engine_version: Option<String>,
     },
     /// Verify `// ruleid:` and `// ok:` annotated rule fixtures.
-    Verify { dir: PathBuf },
+    Verify {
+        dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        min_assertions: usize,
+    },
     /// Push a compiled `.rpack` to an OCI v2 registry (`ghcr.io`, GitLab, Codeberg, Forgejo, Artifactory) and update `:index`.
     Push {
         oci_ref: String,
@@ -461,7 +468,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 scip_index: scip,
                 force_spill: false,
                 debug_disable_prefilter,
-                engine_version: env!("CARGO_PKG_VERSION").to_string(),
+                engine_version: fouine_core::ENGINE_VERSION.to_string(),
                 base_commit_sha: None,
                 exclude_paths: resolved.exclude_paths,
                 ignores: resolved.ignores,
@@ -513,16 +520,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
-                println!(
-                    "[{cwe}] {} ({}) {}:{}:{}{} - {}",
-                    f.rule_id,
-                    f.rule_name,
-                    f.path,
-                    f.region.start_line,
-                    f.region.start_column,
-                    sup_tag,
-                    f.message
-                );
+                if f.rule_name == f.rule_id.as_str() {
+                    println!(
+                        "[{cwe}] {} {}:{}:{}{} - {}",
+                        f.rule_id,
+                        f.path,
+                        f.region.start_line,
+                        f.region.start_column,
+                        sup_tag,
+                        f.message
+                    );
+                } else {
+                    println!(
+                        "[{cwe}] {} ({}) {}:{}:{}{} - {}",
+                        f.rule_id,
+                        f.rule_name,
+                        f.path,
+                        f.region.start_line,
+                        f.region.start_column,
+                        sup_tag,
+                        f.message
+                    );
+                }
             }
             let elapsed = scan_started.elapsed();
             let elapsed_str = if elapsed.as_secs() >= 1 {
@@ -654,6 +673,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 output,
                 namespace,
                 bundle_version,
+                min_engine_version,
             } => {
                 let yaml_files = collect_yaml_rules(&dir)?;
                 let refs: Vec<(&str, &str)> = yaml_files
@@ -664,33 +684,79 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
-                let pack = CompiledRulePack::compile_yaml_documents_with_options(
+                let mut pack = CompiledRulePack::compile_yaml_documents_with_options(
                     &refs,
                     namespace.as_deref(),
                     false,
                 )?
                 .with_bundle_version(bundle_version)
                 .with_bundle_epoch(epoch);
+                let retired = load_retired_ids_from_dir(&dir)?;
+                fouine_rules::validate_pack_namespaces_with_retired(
+                    &pack,
+                    namespace.as_deref(),
+                    retired.as_ref(),
+                )?;
+                if let Some(min_v) = min_engine_version {
+                    pack = pack.with_min_engine_version(min_v);
+                }
                 fs::write(&output, pack.to_bytes()?)?;
-                println!(
-                    "compiled {} rules into {} (v{}, blake3:{})",
-                    pack.rules.len(),
-                    output.display(),
-                    pack.bundle_version,
-                    pack.rpack_digest.to_hex()
-                );
+                let total_rules = pack.rules.len() + pack.secret_rules.len();
+                if pack.secret_rules.is_empty() {
+                    println!(
+                        "compiled {} rules into {} (v{}, blake3:{})",
+                        total_rules,
+                        output.display(),
+                        pack.bundle_version,
+                        pack.rpack_digest.to_hex()
+                    );
+                } else {
+                    println!(
+                        "compiled {} rules ({} SAST/IaC/Meta, {} secret) into {} (v{}, blake3:{})",
+                        total_rules,
+                        pack.rules.len(),
+                        pack.secret_rules.len(),
+                        output.display(),
+                        pack.bundle_version,
+                        pack.rpack_digest.to_hex()
+                    );
+                }
                 Ok(ExitCode::SUCCESS)
             }
-            RulesAction::Verify { dir } => {
+            RulesAction::Verify {
+                dir,
+                min_assertions,
+            } => {
                 let yaml_files = collect_yaml_rules(&dir)?;
                 let refs: Vec<(&str, &str)> = yaml_files
                     .iter()
                     .map(|(n, s)| (n.as_str(), s.as_str()))
                     .collect();
                 let mut pack = CompiledRulePack::embedded_default();
+                let retired = load_retired_ids_from_dir(&dir)?;
+                let mut required_rule_ids = Vec::new();
                 if !refs.is_empty() {
                     let custom = CompiledRulePack::compile_yaml_documents(&refs)?;
+                    required_rule_ids = custom
+                        .rules
+                        .iter()
+                        .map(|r| r.id.as_str().to_string())
+                        .filter(|id| id != "H-META-001")
+                        .collect();
                     pack = pack.merge_rules(&custom);
+                    if dir.file_name().and_then(|s| s.to_str()) == Some("rules") {
+                        fouine_rules::validate_pack_namespaces_with_retired(
+                            &custom,
+                            None,
+                            retired.as_ref(),
+                        )?;
+                    }
+                }
+                let mut known_ids = pack.known_rule_ids();
+                if let Some(ref retired_set) = retired {
+                    for rid in retired_set {
+                        known_ids.remove(rid);
+                    }
                 }
                 let fixtures = load_workspace_files(&dir)?;
                 let out = scan_workspace_in_memory(&fixtures, &pack, &ScanConfig::default());
@@ -707,7 +773,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     })
                     .collect();
                 let fixture_vec: Vec<(RepoPath, String)> = fixtures.into_iter().collect();
-                let report = evaluate_annotations(&fixture_vec, &hits);
+                let report = fouine_rules::verify::evaluate_annotations_with_options(
+                    &fixture_vec,
+                    &hits,
+                    Some(&known_ids),
+                    (!required_rule_ids.is_empty()).then_some(required_rule_ids.as_slice()),
+                    min_assertions,
+                );
                 println!(
                     "verified {} rules ({} positive, {} negative assertions): {} failures",
                     report.rules_checked,

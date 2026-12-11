@@ -77,7 +77,7 @@ impl RemoteCasClient {
         bearer_token: Option<String>,
     ) -> Result<Self, CacheError> {
         let config = Agent::config_builder()
-            .user_agent(concat!("fouine/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("fouine/{}", fouine_core::ENGINE_VERSION))
             .build();
         let http = Agent::new_with_config(config);
         Ok(Self {

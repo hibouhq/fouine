@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) and
+Proposed (2026-12-07; amended 2026-12-10 by [ADR-015](015-frontend-lowering-precision-and-enterprise-sast-parity.md) — cross-boundary `AccessPath` preservation, `ClosureMake` sink composition, Go structural interfaces, and call-site SCIP overlays). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) and
 depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
 
 ## Context

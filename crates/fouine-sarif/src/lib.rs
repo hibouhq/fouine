@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn emits_complete_adr_010_sarif_with_cwes_codeflows_and_suppressions() {
         let finding = Finding {
-            rule_id: RuleId::new("FJ089"),
+            rule_id: RuleId::new("H-JAVA-001"),
             rule_name: "jdbc-sqli-concat".into(),
             cwe_ids: vec![89],
             severity: FindingSeverity::Error,

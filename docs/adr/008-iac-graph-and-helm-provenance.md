@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §3
+Proposed (2026-12-07; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md) §1.2 & §3 — `H-DOCKER-*` Bake/Compose cross-Dockerfile build graph and Rego rule namespace/ID extraction). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §3
 and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md) and
 [ADR-004](004-compositional-taint-summaries-and-symbol-resolution.md).
 
@@ -113,27 +113,42 @@ Using `hcl-rs` + `tree-sitter-hcl`:
   `covered` while the unvendored module sub-scope is honestly surfaced as an uninspected
   boundary.
 
-### 4. Multi-Stage Dockerfile / Containerfile DAG (`fouine-iac::dockerfile`)
+### 4. Multi-Stage & Cross-Dockerfile / Docker Bake Build DAG (`fouine-iac::dockerfile`, `H-DOCKER-*`)
 
-- Each `FROM <image> [AS <stage>]` lowers to a Stage node in `UnitFacts`.
-- `ARG` and `ENV` propagate through instructions in source order; `COPY --from=<stage>`
-  and `FROM <earlier-stage>` create cross-stage edges, catching:
+- **Intra-file stage DAG:** Each `FROM <image> [AS <stage>]` lowers to a Stage node in `UnitFacts`.
+  `ARG` and `ENV` propagate through instructions in source order; `COPY --from=<stage>`
+  and `FROM <earlier-stage>` create cross-stage edges.
+- **Cross-file Docker Bake & Compose build graph (`docker-bake.hcl`, `docker-bake.json`, `compose.yaml`):**
+  - Bake `target "<name>"` blocks (`dockerfile`, `target`, `contexts = { <alias> = "target:<upstream>" }`,
+    `args`, `secret`, `ssh`) and Compose `services.*.build` definitions link separate
+    `Dockerfile`s into a single Stage-2 cross-file build DAG under the same **`H-DOCKER-*`**
+    rule domain ([ADR-016 §1.2](016-rule-identity-naming-spec-and-unified-suppressions.md)).
+  - Inherited state (`USER root`, persisted `ARG`/`ENV` secrets, unpinned base digests,
+    dangerous `CAP_*` / `chmod 777` layers) propagates across `target:` context edges so a
+    `USER root` set in an upstream base `Dockerfile` that is never dropped in a downstream
+    service `Dockerfile` fires the canonical `H-DOCKER-*` rule with a multi-file SARIF
+    `codeFlow` (`base.Dockerfile` ──► `docker-bake.hcl` ──► `app.Dockerfile`).
+- **Core hazard classes detected across both single-file and Bake-linked builds:**
   - unpinned / mutable `:latest` tags without `@sha256:` digest;
-  - final runtime stage inheriting `USER root` (or failing to drop privileges after
-    `apt`/`apk`);
-  - secrets/tokens passed via `ARG`/`ENV` (persisted in image config history) vs safe
-    `RUN --mount=type=secret`;
+  - final runtime stage inheriting `USER root` (locally or from an upstream Bake `target:`
+    context) without dropping privileges;
+  - secrets/tokens passed via `ARG`/`ENV` (persisted in image config history across stages)
+    vs safe `RUN --mount=type=secret`;
   - `curl | sh` unverified downloads and `chmod 777` / `CAP_SYS_ADMIN` patterns.
 
-### 5. Optional Rego Policy Compatibility (`regorus`)
+### 5. Optional Rego Policy Compatibility (`regorus`) — [ADR-017](017-optional-regorus-opa-rego-policy-engine.md)
 
 For organizations migrating existing OPA/Rego policies (from Trivy, Conftest, or Gatekeeper),
-`fouine-iac` embeds Microsoft's pure-Rust `regorus` (`MIT`) behind an opt-in rule runner
-that feeds the normalized K8s/Terraform/Dockerfile JSON AST (plus `OriginSpan` lookup
+`fouine-rules` embeds Microsoft's pure-Rust `regorus` (`MIT`, `#![forbid(unsafe_code)]`)
+behind an opt-in rule runner (post-`v0.1.0`, see [ADR-017](017-optional-regorus-opa-rego-policy-engine.md))
+that feeds the normalized K8s/Terraform/Dockerfile/custom-config JSON AST (plus `OriginSpan` lookup
 table) into compiled Rego bundles. First-party `fouine-rules` use declarative `fouine/v1`
 YAML `GraphRule`s ([ADR-014 §2.3](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md))
 compiled over `ResourceNode`s so the default fast path pays zero JSON-serialization
-overhead while keeping 0 rules hardcoded in Rust.
+overhead while keeping 0 rules hardcoded in Rust. Custom Rego policies execute under
+`<owner>/` or `local/` namespaces (`<namespace>/<metadata.id>` from OPA `# METADATA` /
+`__rego__metadoc__`, or `<namespace>/<package>.<rule_head>` when unannotated), inheriting
+`# nosec` / `fouine:disable` and `trivy:ignore:` suppressions seamlessly ([ADR-016 §3, §5](016-rule-identity-naming-spec-and-unified-suppressions.md)).
 
 ## Consequences
 

@@ -7,7 +7,7 @@
 use fouine_core::{DetMap, RuleId};
 use fouine_taint::{Finding, FindingSeverity};
 
-use crate::{CompiledRule, CompiledRulePack};
+use crate::{CompiledRule, CompiledRulePack, secrets::CompiledSecretRule};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuleChangeKind {
@@ -139,6 +139,63 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
             _ => {}
         }
     }
+
+    let from_secrets: DetMap<&str, &CompiledSecretRule> = from
+        .secret_rules
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let to_secrets: DetMap<&str, &CompiledSecretRule> =
+        to.secret_rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut all_secret_ids: Vec<&str> = from_secrets
+        .keys()
+        .chain(to_secrets.keys())
+        .copied()
+        .collect();
+    all_secret_ids.sort_unstable();
+    all_secret_ids.dedup();
+    for id in all_secret_ids {
+        match (from_secrets.get(id), to_secrets.get(id)) {
+            (None, Some(r)) => entries.push(RuleDiffEntry {
+                id: RuleId::new(&r.id),
+                name: r.name.clone(),
+                cwe_ids: vec![r.cwe_id],
+                severity: r.severity,
+                kind: RuleChangeKind::Added,
+            }),
+            (Some(r), None) => entries.push(RuleDiffEntry {
+                id: RuleId::new(&r.id),
+                name: r.name.clone(),
+                cwe_ids: vec![r.cwe_id],
+                severity: r.severity,
+                kind: RuleChangeKind::Removed,
+            }),
+            (Some(old_r), Some(new_r)) if old_r != new_r => {
+                let logic_same = old_r.pattern == new_r.pattern
+                    && old_r.secret_group == new_r.secret_group
+                    && old_r.path_pattern == new_r.path_pattern
+                    && old_r.min_entropy_milli == new_r.min_entropy_milli
+                    && old_r.min_digits == new_r.min_digits
+                    && old_r.min_uppercase == new_r.min_uppercase
+                    && old_r.min_lowercase == new_r.min_lowercase
+                    && old_r.ignore_if_contains == new_r.ignore_if_contains
+                    && old_r.keywords == new_r.keywords;
+                entries.push(RuleDiffEntry {
+                    id: RuleId::new(&new_r.id),
+                    name: new_r.name.clone(),
+                    cwe_ids: vec![new_r.cwe_id],
+                    severity: new_r.severity,
+                    kind: if logic_same {
+                        RuleChangeKind::MetadataOnly
+                    } else {
+                        RuleChangeKind::LogicChanged
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
 
     let from_src: DetMap<String, String> = from.yaml_sources().into_iter().collect();
     let to_src: DetMap<String, String> = to.yaml_sources().into_iter().collect();

@@ -1,0 +1,60 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: php-core-laravel-symfony
+languages: [php]
+
+sources:
+  - category: http-input
+    member_prefixes:
+      - $_GET
+      - $_POST
+      - $_REQUEST
+      - $_COOKIE
+      - $_SERVER
+      - $_FILES
+    method_names: [input, query, post, header, cookie, getContent]
+  - category: env-or-cli
+    call_equals: [getenv]
+    member_prefixes: [$_ENV, $argv]
+
+sanitizers:
+  - category: int-parse
+    call_equals: [intval, floatval, filter_var]
+  - category: path-clean
+    call_equals: [basename, realpath]
+  - category: html-escape
+    call_equals: [htmlspecialchars, htmlentities, strip_tags, e]
+  - category: cmd-allowlist
+    call_equals: [escapeshellarg, escapeshellcmd]
+  - category: url-allowlist
+    call_equals: [urlencode, rawurlencode]
+
+propagators:
+  - call_equals: [trim, ltrim, rtrim, strtolower, strtoupper, substr, str_replace, sprintf]
+    from_arg: 0
+
+sinks:
+  - category: sql-exec
+    call_equals: [mysqli_query, pg_query, mysql_query]
+    scan_all_args: true
+  - category: sql-exec
+    method_names: [query, exec, unprepared, selectRaw, whereRaw]
+    arg_slot: 0
+  - category: cmd-exec
+    call_equals: [exec, shell_exec, system, passthru, proc_open, popen]
+    arg_slot: 0
+  - category: path-traversal
+    call_equals: [file_get_contents, file_put_contents, fopen, readfile, unlink, include, include_once, require, require_once]
+    arg_slot: 0
+  - category: xss-html
+    call_equals: [echo, print, printf]
+    scan_all_args: true
+  - category: deserialization
+    call_equals: [unserialize]
+    arg_slot: 0
+  - category: ssrf-http
+    call_equals: [curl_init, curl_setopt]
+    scan_all_args: true
+  - category: code-exec
+    call_equals: [eval, assert, preg_replace]
+    arg_slot: 0

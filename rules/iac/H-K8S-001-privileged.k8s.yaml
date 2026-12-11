@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pod
+spec:
+  containers:
+    - name: bad
+      image: ghcr.io/hibouhq/app:1.0.0
+      securityContext:
+        # ruleid: H-K8S-001
+        privileged: true

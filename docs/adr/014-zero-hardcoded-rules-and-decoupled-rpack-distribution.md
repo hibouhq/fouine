@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-08). Refines and amends [ADR-007](007-aot-rule-compiler-and-opengrep-compatibility.md) §1, §2, and §4,
+Proposed (2026-12-08; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)). Refines and amends [ADR-007](007-aot-rule-compiler-and-opengrep-compatibility.md) §1, §2, and §4,
 [ADR-008](008-iac-graph-and-helm-provenance.md) §5, [ADR-010](010-sarif-contract-and-hibou-presence-proofs.md) §1.2 & §2.4,
 [ADR-011](011-verification-fuzzing-and-soundness-proofs.md) Gate 1,
 and [ADR-013](013-licensing-supply-chain-and-roadmap.md) §2.
@@ -53,7 +53,7 @@ coupled architectural hazards in how security rules were wired:
        graph extraction, and multi-stage Dockerfile DAG extraction;
      - Parallel Tarjan SCC summary solving, `.fpack` CAS storage, `fouine lsp`,
        `fouine worker`, and SARIF 2.1.0 emission.
-   - *(Only parser-level directive diagnostics such as `FM001` `invalid-suppression` —
+   - *(Only parser-level directive diagnostics such as `H-META-001` `invalid-suppression` —
      malformed `#nosec` / `fouine:disable` syntax — belong to the engine itself.)*
 2. **`rules/**` (`Apache-2.0`) Is the Single Source of Truth for 100% of First-Party Content:**
    - Every first-party rule and framework taint model lives as human-readable YAML under
@@ -68,8 +68,9 @@ coupled architectural hazards in how security rules were wired:
        `SearchRule`s, `TaintRule`s connecting model categories to CWEs/severities/messages,
        and standalone OpenGrep `mode: taint` rules whose inline `pattern-*` clauses lower
        automatically into Stage 1 models);
-     - `rules/iac/*.yaml` — Kubernetes/Helm (`FK*`), Terraform (`FH*`), and Dockerfile
-       (`FD*`) declarative `GraphRule`s.
+     - `rules/iac/*.yaml` — Kubernetes/Helm (`H-K8S-*`), Terraform (`H-TF-*`), and Dockerfile
+       (`H-DOCKER-*`) declarative `GraphRule`s;
+     - `rules/secrets/*.yaml` — Secret detection packs (`H-SEC-*`).
    - **No Rust Rule SDK Escape Hatch (amends [ADR-007 §4.2](007-aot-rule-compiler-and-opengrep-compatibility.md)):**
      First-party rules **never** implement bespoke Rust `FlowRule` / `GraphRule` traits.
      Whenever a new class of rule requires structural expressiveness (e.g., IAM policy
@@ -108,9 +109,10 @@ fast paths** as `rules/**`:
      over `UnitFacts.resources` (`ResourceNode` + `ResourceEdge`), preserving dual-file
      `OriginSpan` provenance across Helm `values.yaml` and Terraform `module`/`var`/`locals`.
 4. **Acceptance & Gate 1 Invariant:**
-   - **Gate 1 ([ADR-011](011-verification-fuzzing-and-soundness-proofs.md))** scans
-     `crates/*` (excluding test modules) and fails CI if any security rule ID literal
-     (`F[JGRTPKHD][0-9]{3}`) is defined in Rust source code.
+   - **Gate 1 ([ADR-011](011-verification-fuzzing-and-soundness-proofs.md), amended by [ADR-016 §7](016-rule-identity-naming-spec-and-unified-suppressions.md))**
+     scans `crates/*` (excluding test modules) and fails CI if any security rule ID literal
+     matching `^H-[A-Z][A-Z0-9]{1,7}-\d{3,4}$` or matching any compiled rule ID in
+     `rules/**` (excluding `H-META-001`) appears in Rust source code.
    - **Parity Proof:** An external `--rules` directory defining a brand-new custom source
      annotation/method in File A and a custom sink in File B must detect the multi-file
      flow on a cold scan **and** reuse Stage 2 `CallableSummary` entries from `.fpack`
@@ -151,7 +153,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
      Artifactory, Harbor, or Nexus OCI registries):
      - **Patch (`1.2.1`):** Non-breaking false-positive fixes, sanitizer refinements,
        CWE/message/metadata fixes;
-     - **Minor (`1.3.0`):** New rules (`FJ*`, `FK*`, …) or new framework taint models;
+     - **Minor (`1.3.0`):** New rules (`H-JAVA-*`, `H-K8S-*`, …) or new framework taint models;
      - **Major (`2.0.0`):** Breaking rule removals/renames or a new `.rpack`
        `rpack_format_version` requiring a newer `fouine` engine.
    - **Standard OCI `@sha256:` Transport Digest vs. Internal `BLAKE3` CAS Keys:**
@@ -222,7 +224,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
 
    # Repo-level or path-scoped rule exclusions (Trivy-style, with mandatory reason & SARIF auditability)
    ignore:
-     - id: FJ327
+     - id: H-JAVA-012
        reason: "SHA-1 used only for non-cryptographic legacy cache keys"
        paths: ["src/legacy-cache/**"]   # optional glob filter; omit for repo-wide
        expires: "2027-06-01"            # optional ISO YYYY-MM-DD expiry
@@ -235,9 +237,9 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
        table (`< 2 ms`), so an internal SDK source in `acme-rules` (`@AcmeHttpParam` →
        `http-input`) automatically feeds all CWE taint rules in `hibouhq/fouine-rules`.
      - **Disjoint Rule ID Namespaces (Like Docker Images `ubuntu` vs. `acme/ubuntu`):**
-       - **Un-slashed IDs (`FJ089`, `FK001`, future `FC001`, `FKT001`, … — no `/`):**
-         Reserved 100% for official `hibouhq/fouine-rules`, so `fouine` can add new
-         languages and prefixes forever without ever overlapping a custom rule.
+       - **Un-slashed Official IDs (`H-JAVA-001`, `H-K8S-001`, `H-SEC-001` — no `/`):**
+         Reserved 100% for official `hibouhq/fouine-rules`, validated at compile time
+         against the closed `<DOMAIN>` registry and grammar in [ADR-016 §1–§2](016-rule-identity-naming-spec-and-unified-suppressions.md).
        - **Slashed IDs (`<namespace>/<id>`, e.g. `trailofbits/C001`, `acme/C001`,
          `local/check-tenant`):** Required for all external packs and repo-local rules.
      - **Forge-Agnostic OCI `<owner>/` Binding (Zero Central Registry Needed):**
@@ -373,7 +375,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
          `sanitizers` scope exclusively to in-repo `local/*` rules** and **never** silence
          findings from base or org `.rpack` rules (only trusted `.rpack` bundles can
          register cross-pack sanitizers).
-       - Because un-slashed IDs (`FJ089`, `FK001`) belong exclusively to official
+       - Because un-slashed `H-<DOMAIN>-<NNN>` IDs (`H-JAVA-001`, `H-K8S-001`) belong exclusively to official
          `fouine-rules` while in-repo rules use `<namespace>/<id>` (auto-prefixed to
          `local/<id>` if written without `/`), a PR in `.fouine/rules/` can **never**
          overwrite or silence a built-in rule.

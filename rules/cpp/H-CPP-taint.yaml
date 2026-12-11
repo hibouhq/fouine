@@ -1,0 +1,43 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-CPP-001
+    name: command-injection
+    languages: [cpp]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into system()/popen() OS command execution (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-CPP-002
+    name: sql-injection
+    languages: [cpp]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into native SQL query execution without binding (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: H-CPP-003
+    name: path-traversal
+    languages: [cpp]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into filesystem path open/unlink without validation (CWE-22).
+    sources: [http-input, env-or-cli]
+    sinks: [path-traversal]
+    sanitizers: [path-clean, int-parse]
+  - kind: TaintRule
+    id: H-CPP-004
+    name: buffer-overflow
+    languages: [cpp]
+    cwe: [CWE-120]
+    severity: ERROR
+    message: Untrusted input flows into unbounded C string copy/format function (CWE-120).
+    sources: [http-input, env-or-cli]
+    sinks: [buffer-overflow]
+    sanitizers: [int-parse]

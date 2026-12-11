@@ -24,8 +24,9 @@ pub mod verify;
 pub use config::{
     DEFAULT_OCI_REGISTRY, DEFAULT_OCI_REPO, DefaultRulesSpec, IgnoreEntry, OciPackRef,
     PackConfigEntry, RepoConfig, RulesConfig, ScanSettings, SemVer, UpgradeLevel, UpgradeSelection,
-    VersionCandidate, apply_repo_ignores, glob_matches, rewrite_config_pins,
-    select_upgrade_candidate, validate_pack_namespaces,
+    VersionCandidate, apply_repo_ignores, glob_matches, parse_retired_rules_yaml,
+    rewrite_config_pins, select_upgrade_candidate, validate_pack_namespaces,
+    validate_pack_namespaces_with_retired,
 };
 pub use cwe::{CweValidationError, normalize_cwe_string, validate_cwe_id};
 pub use diff::{
@@ -36,10 +37,15 @@ pub use graph_rule::{AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evalua
 pub use matcher::{CmpOp, CstMatch, PatToken, RuleClause, match_cst_clauses, tokenize_pattern};
 pub use prefilter::{LiteralFormula, PatternExpr, PrefilterIndex};
 pub use secrets::{
-    CompiledSecretRule, ImportReport, SecretFinding, SecretMatcher, compile_fouine_secret_rules,
+    CompiledSecretRule, ImportReport, SecretFinding, SecretMatcher, SecretScanOutput,
+    compile_fouine_secret_rules, compile_fouine_secret_rules_namespaced,
     compile_fouine_secret_rules_with_options, import_kingfisher_yaml,
+    import_kingfisher_yaml_with_existing, load_existing_secret_slug_map, normalize_secret_slug,
 };
-pub use verify::{RuleAnnotation, RuleTestFailure, RuleVerifyReport, parse_annotations};
+pub use verify::{
+    RuleAnnotation, RuleTestFailure, RuleVerifyReport, evaluate_annotations,
+    evaluate_annotations_with_known, parse_annotations,
+};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_rules_manifest.rs"));
 
@@ -49,8 +55,22 @@ fn default_min_engine_version() -> String {
     "0.1.0".into()
 }
 
+fn max_engine_version(a: &str, b: &str) -> String {
+    match (config::SemVer::parse(a), config::SemVer::parse(b)) {
+        (Some(va), Some(vb)) => {
+            if vb > va {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+        (None, Some(_)) => b.to_string(),
+        _ => a.to_string(),
+    }
+}
+
 fn default_bundle_version() -> String {
-    env!("CARGO_PKG_VERSION").into()
+    fouine_core::ENGINE_VERSION.into()
 }
 
 /// Compiled binary `.rpack` bundle (`ADR-007 §1`, `ADR-014`).
@@ -73,10 +93,14 @@ pub struct CompiledRulePack {
     pub yaml_sources_zstd: Vec<u8>,
     pub rpack_digest: ContentDigest,
     pub taint_model_pack_digest: ContentDigest,
+    #[serde(default, skip_serializing_if = "DetSet::is_empty")]
+    pub excluded_rule_ids: DetSet<String>,
     #[serde(skip)]
     prefilters: OnceLock<DetMap<LanguageId, PrefilterIndex>>,
     #[serde(skip)]
     secret_matcher: OnceLock<SecretMatcher>,
+    #[serde(skip)]
+    known_ids_cache: OnceLock<DetSet<String>>,
 }
 
 impl PartialEq for CompiledRulePack {
@@ -135,7 +159,10 @@ impl CompiledRulePack {
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .unwrap_or("SearchRule");
-                if kind == "TaintModelPack" {
+                if kind == "RetiredRules" {
+                    // Metadata ledger validated via `parse_retired_rules_yaml` (`ADR-016 §1.3`).
+                    continue;
+                } else if kind == "TaintModelPack" {
                     let model_set = taint_models::compile_taint_model_pack_doc(
                         file_label,
                         &value,
@@ -143,9 +170,10 @@ impl CompiledRulePack {
                     )?;
                     taint_models.merge_from(&model_set);
                 } else if kind == "SecretRulePack" || kind == "SecretRule" {
-                    secret_rules.extend(secrets::compile_fouine_secret_rules_with_options(
+                    secret_rules.extend(secrets::compile_fouine_secret_rules_namespaced(
                         file_label,
                         &value,
+                        namespace,
                         validate_secret_regex,
                     )?);
                 } else if kind == "RuleSet" {
@@ -250,8 +278,10 @@ impl CompiledRulePack {
             yaml_sources_zstd,
             rpack_digest,
             taint_model_pack_digest,
+            excluded_rule_ids: DetSet::new(),
             prefilters: OnceLock::new(),
             secret_matcher: OnceLock::new(),
+            known_ids_cache: OnceLock::new(),
         };
         let _ = pack.ensure_prefilters();
         let _ = pack.ensure_secret_matcher();
@@ -272,18 +302,64 @@ impl CompiledRulePack {
         self
     }
 
+    pub fn with_min_engine_version(mut self, min_ver: impl Into<String>) -> Self {
+        self.min_engine_version = min_ver.into();
+        self
+    }
+
+    /// Validates that this `.rpack`'s `min_engine_version` is supported by `engine_version`
+    /// (`ADR-014 §4.1`, `ADR-015 §3.5`), failing closed instead of silently ignoring newer packs.
+    pub fn check_engine_compatibility(&self, engine_version: &str) -> Result<(), RuleCompileError> {
+        let Some(min_ver) = config::SemVer::parse(&self.min_engine_version) else {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message: format!(
+                    "invalid `.rpack` min_engine_version `{}`",
+                    self.min_engine_version
+                ),
+            });
+        };
+        if fouine_core::is_dev_engine_version(engine_version) {
+            return Ok(());
+        }
+        let Some(cur_ver) = config::SemVer::parse(engine_version) else {
+            return Ok(());
+        };
+        if min_ver > cur_ver {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message: format!(
+                    "rulepack `{}` requires fouine engine >= {} (current engine is {})",
+                    self.bundle_version, self.min_engine_version, engine_version
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Strict multi-pack merge (`ADR-014 §4.2`): merges taint models across packs and rejects
     /// duplicate `rule.id` collisions across distinct `.rpack` layers with `E_RULE_DUPLICATE_ID`.
     pub fn merge_packs_strict(&self, extra: &Self) -> Result<Self, RuleCompileError> {
-        let existing: DetSet<&RuleId> = self.rules.iter().map(|r| &r.id).collect();
-        for r in &extra.rules {
-            if existing.contains(&r.id) {
+        let mut existing: DetSet<String> = self
+            .rules
+            .iter()
+            .map(|r| r.id.as_str().to_string())
+            .chain(self.secret_rules.iter().map(|r| r.id.clone()))
+            .collect();
+        for id in extra
+            .rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .chain(extra.secret_rules.iter().map(|r| r.id.as_str()))
+        {
+            if !existing.insert(id.to_string()) {
                 return Err(RuleCompileError {
                     code: DiagnosticCode::RuleDuplicateId,
                     source: extra.bundle_version.clone(),
                     message: format!(
-                        "duplicate rule ID `{}` across stacked rulepacks (use distinct <owner>/ namespaces)",
-                        r.id
+                        "duplicate rule ID `{id}` across stacked rulepacks (use distinct <owner>/ namespaces)"
                     ),
                 });
             }
@@ -315,27 +391,44 @@ impl CompiledRulePack {
             self.yaml_sources_zstd.clone(),
         );
         pack.bundle_version = self.bundle_version.clone();
+        pack.min_engine_version =
+            max_engine_version(&pack.min_engine_version, &self.min_engine_version);
+        let prev_known = self.known_rule_ids_ref();
+        let mut kept_excluded = self.excluded_rule_ids.clone();
+        for id in excluded {
+            if prev_known.contains(id) {
+                kept_excluded.insert(id.clone());
+            }
+        }
+        pack.excluded_rule_ids = kept_excluded;
         pack
     }
 
-    /// Returns the embedded YAML source file(s) mentioning `rule_id` (`fouine rules show <ID>`).
+    /// Returns the embedded YAML source file or matching rule stanza for `rule_id` (`fouine rules show <ID>`).
     pub fn find_rule_yaml(&self, rule_id: &str) -> Option<(String, String)> {
-        let needle_id = format!("id: {rule_id}");
-        let needle_quoted = format!("id: \"{rule_id}\"");
         for (path, yaml) in self.yaml_sources() {
-            if yaml.contains(&needle_id) || yaml.contains(&needle_quoted) {
-                return Some((path, yaml));
+            if let Some(extracted) = extract_rule_stanza_from_yaml(&yaml, rule_id) {
+                return Some((path, extracted));
             }
         }
         None
     }
 
-    /// Returns the baseline first-party rulepack compiled from `rules/**/*.yaml` (`ADR-014 §3`).
+    /// Returns the baseline first-party rulepack compiled from `rules/**/*.yaml` (`ADR-014 §3`, `ADR-016`).
     pub fn embedded_default() -> Self {
         EMBEDDED_DEFAULT_PACK
             .get_or_init(|| {
-                Self::compile_yaml_documents_internal(EMBEDDED_RULE_YAML_DOCS, None, false, false)
-                    .expect("first-party rules/**/*.yaml must compile cleanly")
+                let pack = Self::compile_yaml_documents_internal(
+                    EMBEDDED_RULE_YAML_DOCS,
+                    None,
+                    false,
+                    false,
+                )
+                .expect("first-party rules/**/*.yaml must compile cleanly");
+                validate_pack_namespaces(&pack, None).expect(
+                    "first-party rules/**/*.yaml must satisfy ADR-016 naming & domain invariants",
+                );
+                pack
             })
             .clone()
     }
@@ -355,11 +448,18 @@ impl CompiledRulePack {
     }
 
     pub fn known_rule_ids(&self) -> DetSet<String> {
-        self.rules
-            .iter()
-            .map(|r| r.id.as_str().to_string())
-            .chain(self.secret_rules.iter().map(|r| r.id.clone()))
-            .collect()
+        self.known_rule_ids_ref().clone()
+    }
+
+    pub fn known_rule_ids_ref(&self) -> &DetSet<String> {
+        self.known_ids_cache.get_or_init(|| {
+            self.rules
+                .iter()
+                .map(|r| r.id.as_str().to_string())
+                .chain(self.secret_rules.iter().map(|r| r.id.clone()))
+                .chain(self.excluded_rule_ids.iter().cloned())
+                .collect()
+        })
     }
 
     pub fn is_secret_rule(&self, rule_id: &str) -> bool {
@@ -375,11 +475,54 @@ impl CompiledRulePack {
         self.ensure_secret_matcher().scan_text(rel_path, text)
     }
 
-    pub fn scan_secrets_as_findings(&self, rel_path: &str, text: &str) -> Vec<fouine_taint::Finding> {
-        self.scan_secrets(rel_path, text)
+    pub fn scan_secrets_as_findings(
+        &self,
+        rel_path: &str,
+        text: &str,
+    ) -> Vec<fouine_taint::Finding> {
+        let out = self.ensure_secret_matcher().scan_text_with_suppressions(
+            rel_path,
+            text,
+            Some(self.known_rule_ids_ref()),
+        );
+        let mut findings: Vec<fouine_taint::Finding> = out
+            .findings
             .into_iter()
             .map(SecretFinding::into_taint_finding)
-            .collect()
+            .collect();
+        if !out.invalid_suppression_lines.is_empty()
+            && let Ok(repo_path) = fouine_core::RepoPath::new(rel_path)
+        {
+            for (line, msg) in out.invalid_suppression_lines {
+                let line = line.max(1);
+                let fp = fouine_taint::compute_match_based_id(
+                    &repo_path,
+                    "H-META-001",
+                    "<file>",
+                    &msg,
+                    line,
+                );
+                findings.push(fouine_taint::Finding {
+                    rule_id: RuleId::new("H-META-001"),
+                    rule_name: "invalid-suppression".into(),
+                    cwe_ids: vec![710],
+                    severity: FindingSeverity::Warning,
+                    message: msg,
+                    path: repo_path.clone(),
+                    region: fouine_core::SpanRegion {
+                        start_line: line,
+                        start_column: 1,
+                        end_line: line,
+                        end_column: 1,
+                    },
+                    match_based_id: fp,
+                    flow_hash: None,
+                    code_flow: Vec::new(),
+                    suppression: None,
+                });
+            }
+        }
+        findings
     }
 
     pub fn ast_rule_meta(&self) -> DetMap<String, (String, Vec<u32>, FindingSeverity)> {
@@ -418,6 +561,20 @@ impl CompiledRulePack {
         Ok(pack)
     }
 
+    /// Decodes a `FRPK` `.rpack` artifact and enforces `min_engine_version <= engine_version`.
+    pub fn from_bytes_for_engine(
+        bytes: &[u8],
+        engine_version: &str,
+    ) -> Result<Self, RuleCompileError> {
+        let pack = Self::from_bytes(bytes).map_err(|e| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: "<rpack>".into(),
+            message: format!("invalid `.rpack` payload: {e}"),
+        })?;
+        pack.check_engine_compatibility(engine_version)?;
+        Ok(pack)
+    }
+
     fn ensure_prefilters(&self) -> &DetMap<LanguageId, PrefilterIndex> {
         self.prefilters.get_or_init(|| {
             let mut map = DetMap::new();
@@ -427,6 +584,11 @@ impl CompiledRulePack {
                 LanguageId::Rust,
                 LanguageId::TypeScript,
                 LanguageId::Python,
+                LanguageId::CSharp,
+                LanguageId::Kotlin,
+                LanguageId::Php,
+                LanguageId::Cpp,
+                LanguageId::Ruby,
                 LanguageId::Helm,
                 LanguageId::Kubernetes,
                 LanguageId::Terraform,
@@ -438,7 +600,9 @@ impl CompiledRulePack {
                     .filter(|r| r.languages.contains(&lang))
                     .filter_map(|r| r.pattern_expr.clone().map(|expr| (r.id.clone(), expr)))
                     .collect();
-                map.insert(lang, PrefilterIndex::compile(&entries));
+                if !entries.is_empty() {
+                    map.insert(lang, PrefilterIndex::compile(&entries));
+                }
             }
             map
         })
@@ -638,7 +802,13 @@ impl CompiledRulePack {
         }
         let secret_rules: Vec<CompiledSecretRule> = secrets_by_id.into_values().collect();
 
-        Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd)
+        let mut merged =
+            Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd);
+        merged.min_engine_version = max_engine_version(
+            &merged.min_engine_version,
+            &max_engine_version(&self.min_engine_version, &extra.min_engine_version),
+        );
+        merged
     }
 
     /// Strictly additive merge for in-repo `.fouine/{models,rules}/` (`ADR-014 §4.6`):
@@ -651,10 +821,12 @@ impl CompiledRulePack {
             .iter()
             .map(|r| (r.id.clone(), r.clone()))
             .collect();
+        let base_secret_ids: DetSet<String> =
+            self.secret_rules.iter().map(|r| r.id.clone()).collect();
         let mut collision_notices = Vec::new();
 
         for r in &repo_local.rules {
-            if by_id.contains_key(&r.id) {
+            if by_id.contains_key(&r.id) || base_secret_ids.contains(r.id.as_str()) {
                 let mut renamed = r.clone();
                 let new_id = format!("local/{}", r.id.as_str());
                 collision_notices.push(format!(
@@ -670,6 +842,7 @@ impl CompiledRulePack {
         }
 
         let rules: Vec<CompiledRule> = by_id.into_values().collect();
+        let all_ast_ids: DetSet<String> = rules.iter().map(|r| r.id.as_str().to_string()).collect();
         let mut merged_models = self.taint_models.clone();
         merged_models.merge_from(&repo_local.taint_models);
 
@@ -687,9 +860,14 @@ impl CompiledRulePack {
             .map(|r| (r.id.clone(), r.clone()))
             .collect();
         for r in &repo_local.secret_rules {
-            if secrets_by_id.contains_key(&r.id) {
+            if secrets_by_id.contains_key(&r.id) || all_ast_ids.contains(r.id.as_str()) {
                 let mut renamed = r.clone();
                 let new_id = format!("local/{}", r.id);
+                collision_notices.push(format!(
+                    "in-repo secret rule `{}` collides with base pack `{}`; both ran (local evaluated as `{new_id}`) — remove or rename the local copy",
+                    r.id,
+                    self.bundle_version
+                ));
                 renamed.id = new_id.clone();
                 secrets_by_id.insert(new_id, renamed);
             } else {
@@ -701,6 +879,10 @@ impl CompiledRulePack {
         let mut merged =
             Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd);
         merged.bundle_version = self.bundle_version.clone();
+        merged.min_engine_version = max_engine_version(
+            &merged.min_engine_version,
+            &max_engine_version(&self.min_engine_version, &repo_local.min_engine_version),
+        );
         (merged, collision_notices)
     }
 }
@@ -811,6 +993,13 @@ fn compile_fouine_v1_rule(
             message: "missing rule `id`".into(),
         })?;
     let id = apply_namespace(raw_id, namespace);
+    if id.contains(':') {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleInvalidId,
+            source: file_label.into(),
+            message: format!("rule ID `{id}` must not contain `:` (ADR-016 §1.1)"),
+        });
+    }
     let name = val
         .get("name")
         .and_then(|v| v.as_str())
@@ -914,6 +1103,13 @@ fn compile_opengrep_rule(
             message: "missing rule `id`".into(),
         })?;
     let id = apply_namespace(raw_id, namespace);
+    if id.contains(':') {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleInvalidId,
+            source: file_label.into(),
+            message: format!("rule ID `{id}` must not contain `:` (ADR-016 §1.1)"),
+        });
+    }
     let message = val
         .get("message")
         .and_then(|v| v.as_str())
@@ -1208,6 +1404,11 @@ fn extract_languages(val: Option<&serde_json::Value>, kind: Option<&str>) -> Vec
                         LanguageId::TypeScript
                     }
                     "py" | "python" => LanguageId::Python,
+                    "cs" | "csharp" | "c#" => LanguageId::CSharp,
+                    "kt" | "kts" | "kotlin" => LanguageId::Kotlin,
+                    "php" => LanguageId::Php,
+                    "c" | "cc" | "cpp" | "cxx" | "c++" => LanguageId::Cpp,
+                    "rb" | "ruby" => LanguageId::Ruby,
                     "helm" => LanguageId::Helm,
                     "k8s" | "kubernetes" | "yaml" => LanguageId::Kubernetes,
                     "tf" | "terraform" | "hcl" => LanguageId::Terraform,
@@ -1324,4 +1525,82 @@ pub fn run_search_rules(
     }
     let _ = AhoCorasick::new::<_, &str>([]);
     matches
+}
+
+fn line_matches_rule_id(line: &str, rule_id: &str) -> bool {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("- ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let Some(val) = rest.strip_prefix("id:") else {
+        return false;
+    };
+    let val = val.trim();
+    let unquoted = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(val);
+    unquoted == rule_id
+}
+
+fn extract_rule_stanza_from_yaml(yaml: &str, rule_id: &str) -> Option<String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let match_idx = lines
+        .iter()
+        .position(|l| line_matches_rule_id(l, rule_id))?;
+
+    let rules_hdr_idx = lines[..match_idx]
+        .iter()
+        .rposition(|l| l.trim() == "rules:");
+    let Some(rules_idx) = rules_hdr_idx else {
+        return Some(yaml.to_string());
+    };
+
+    // Determine indentation of items inside `rules:`.
+    let item_prefix = lines[rules_idx + 1..].iter().find_map(|l| {
+        let trimmed = l.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        trimmed.starts_with("- ").then(|| {
+            let indent_len = l.len() - trimmed.len();
+            format!("{}- ", &l[..indent_len])
+        })
+    })?;
+
+    let start_idx = (rules_idx + 1..=match_idx)
+        .rev()
+        .find(|&i| lines[i].starts_with(&item_prefix))
+        .unwrap_or(match_idx);
+
+    let mut end_idx = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        if line.starts_with(&item_prefix) {
+            end_idx = i;
+            break;
+        }
+        if !line.trim().is_empty()
+            && !line.starts_with('#')
+            && !line.starts_with(char::is_whitespace)
+        {
+            end_idx = i;
+            break;
+        }
+    }
+    while end_idx > start_idx + 1 && lines[end_idx - 1].trim().is_empty() {
+        end_idx -= 1;
+    }
+
+    let mut out = String::new();
+    for line in &lines[..=rules_idx] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &lines[start_idx..end_idx] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
 }

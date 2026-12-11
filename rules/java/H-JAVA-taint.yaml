@@ -1,0 +1,93 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-JAVA-002
+    name: command-injection
+    languages: [java]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into OS command execution (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-JAVA-003
+    name: path-traversal
+    languages: [java]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into filesystem path access without canonicalization (CWE-22).
+    sources: [http-input, env-or-cli]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: H-JAVA-004
+    name: unsafe-deserialization
+    languages: [java]
+    cwe: [CWE-502]
+    severity: ERROR
+    message: Untrusted stream flows into ObjectInputStream deserialization (CWE-502).
+    sources: [http-input, env-or-cli]
+    sinks: [deserialization]
+    sanitizers: []
+  - kind: TaintRule
+    id: H-JAVA-005
+    name: ssrf
+    languages: [java]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound HTTP/URL connection (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [int-parse]
+  - kind: TaintRule
+    id: H-JAVA-006
+    name: reflected-xss
+    languages: [java]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input flows directly into HTTP response writer without HTML escaping (CWE-79).
+    sources: [http-input]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]
+  - kind: TaintRule
+    id: H-JAVA-007
+    name: jndi-ldap-injection
+    languages: [java]
+    cwe: [CWE-90, CWE-502]
+    severity: ERROR
+    message: Untrusted input flows into JNDI lookup enabling remote class loading or LDAP injection (CWE-90).
+    sources: [http-input, env-or-cli]
+    sinks: [jndi-lookup]
+    sanitizers: []
+  - kind: TaintRule
+    id: H-JAVA-008
+    name: xxe
+    languages: [java]
+    cwe: [CWE-611]
+    severity: ERROR
+    message: Unhardened XML parser factory reaches parser instantiation without disabling external entities/DTDs (CWE-611).
+    sources: [xxe-unhardened]
+    sinks: [xxe-parse]
+    sanitizers: [xxe-hardened]
+  - kind: TaintRule
+    id: H-JAVA-009
+    name: open-redirect
+    languages: [java]
+    cwe: [CWE-601]
+    severity: WARNING
+    message: Untrusted input flows into HTTP sendRedirect target without validation (CWE-601).
+    sources: [http-input]
+    sinks: [open-redirect]
+    sanitizers: [url-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-JAVA-010
+    name: template-injection
+    languages: [java]
+    cwe: [CWE-94]
+    severity: ERROR
+    message: Untrusted input flows into server-side template/expression evaluation (CWE-94).
+    sources: [http-input]
+    sinks: [ssti-template]
+    sanitizers: [int-parse]

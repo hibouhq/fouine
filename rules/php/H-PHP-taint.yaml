@@ -1,0 +1,63 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-PHP-001
+    name: sql-injection
+    languages: [php]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into PHP SQL query without prepared statements (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: H-PHP-002
+    name: command-injection
+    languages: [php]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into OS shell command invocation (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-PHP-003
+    name: path-traversal
+    languages: [php]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into file include/read operation without basename() sanitization (CWE-22).
+    sources: [http-input, env-or-cli]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: H-PHP-004
+    name: reflected-xss
+    languages: [php]
+    cwe: [CWE-79]
+    severity: ERROR
+    message: Untrusted input flows into unescaped HTML output (CWE-79).
+    sources: [http-input]
+    sinks: [xss-html]
+    sanitizers: [html-escape, int-parse]
+  - kind: TaintRule
+    id: H-PHP-005
+    name: unsafe-deserialization
+    languages: [php]
+    cwe: [CWE-502]
+    severity: ERROR
+    message: Untrusted input flows into PHP unserialize() enabling object injection (CWE-502).
+    sources: [http-input, env-or-cli]
+    sinks: [deserialization]
+    sanitizers: []
+  - kind: TaintRule
+    id: H-PHP-006
+    name: code-injection
+    languages: [php]
+    cwe: [CWE-94]
+    severity: ERROR
+    message: Untrusted input flows into dynamic PHP code evaluation (CWE-94).
+    sources: [http-input, env-or-cli]
+    sinks: [code-exec]
+    sanitizers: [int-parse]

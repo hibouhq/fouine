@@ -1,0 +1,93 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: csharp-core-and-aspnet
+languages: [csharp]
+
+param_sources:
+  - category: http-input
+    endpoint_annotations:
+      - ApiController
+      - HttpGet
+      - HttpPost
+      - HttpPut
+      - HttpDelete
+      - HttpPatch
+      - Route
+    param_annotations:
+      - FromQuery
+      - FromRoute
+      - FromBody
+      - FromHeader
+      - FromForm
+    unannotated_types_on_endpoint:
+      - string
+      - String
+
+sources:
+  - category: http-input
+    member_prefixes:
+      - Request.Query
+      - Request.Form
+      - Request.Headers
+      - Request.Cookies
+      - HttpContext.Request.Query
+      - HttpContext.Request.Form
+      - HttpContext.Request.Headers
+  - category: env-or-cli
+    call_equals:
+      - Environment.GetEnvironmentVariable
+      - Console.ReadLine
+
+sanitizers:
+  - category: int-parse
+    method_names: [Parse, TryParse, ToInt32, ToInt64, ToDouble, ToBoolean]
+    receiver_equals: [int, Int32, long, Int64, double, Double, Guid, Convert]
+  - category: path-clean
+    call_equals: [Path.GetFileName, Path.GetFileNameWithoutExtension]
+  - category: html-escape
+    method_names: [Encode, HtmlEncode]
+    receiver_equals: [HtmlEncoder, WebUtility, HttpUtility, AntiXssEncoder]
+  - category: url-allowlist
+    call_equals: [Uri.EscapeDataString, WebUtility.UrlEncode]
+
+propagators:
+  - method_names: [Trim, TrimStart, TrimEnd, ToLower, ToUpper, ToLowerInvariant, Substring, Replace, ToString]
+  - method_names: [Append, AppendLine, Add]
+    from_arg: 0
+    to_receiver: true
+  - call_equals: [string.Format, String.Format, string.Concat, String.Concat, string.Join, Path.Combine]
+    from_arg: 0
+
+sinks:
+  - category: sql-exec
+    method_names: [ExecuteReader, ExecuteNonQuery, ExecuteScalar, ExecuteSqlRaw, FromSqlRaw, FromSqlRawAsync]
+    arg_slot: 0
+  - category: sql-exec
+    constructor_type_suffixes: [SqlCommand, NpgsqlCommand, MySqlCommand, SqliteCommand, OleDbCommand]
+    arg_slot: 0
+  - category: cmd-exec
+    call_equals: [Process.Start]
+    scan_all_args: true
+  - category: cmd-exec
+    constructor_type_suffixes: [ProcessStartInfo]
+    arg_slot: 0
+  - category: path-traversal
+    call_equals: [File.ReadAllText, File.ReadAllBytes, File.WriteAllText, File.Open, File.OpenRead, File.Delete]
+    arg_slot: 0
+  - category: path-traversal
+    constructor_type_suffixes: [FileStream, StreamReader, StreamWriter]
+    arg_slot: 0
+  - category: ssrf-http
+    method_names: [GetAsync, GetStringAsync, GetStreamAsync, PostAsync, SendAsync]
+    arg_slot: 0
+  - category: deserialization
+    method_names: [Deserialize, UnsafeDeserialize]
+    receiver_types: [BinaryFormatter, SoapFormatter, NetDataContractSerializer, LosFormatter]
+    arg_slot: 0
+  - category: open-redirect
+    method_names: [Redirect]
+    arg_slot: 0
+  - category: xss-html
+    method_names: [WriteAsync, Write]
+    receiver_suffixes: [Response]
+    arg_slot: 0

@@ -11,9 +11,14 @@ use fouine_cache::{CacheManifest, LocalCas, StatEntry};
 use fouine_core::{ContentDigest, DetMap, FuelLimits, RepoPath, normalize_newlines};
 use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{AstFindingCandidate, ExtractionInput, LanguageFrontend, UnitFacts};
+use fouine_lang_cpp::CppFrontend;
+use fouine_lang_csharp::CSharpFrontend;
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
+use fouine_lang_kotlin::KotlinFrontend;
+use fouine_lang_php::PhpFrontend;
 use fouine_lang_python::PythonFrontend;
+use fouine_lang_ruby::RubyFrontend;
 use fouine_lang_rust::RustFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
 use fouine_rules::{CompiledRulePack, IgnoreEntry, apply_repo_ignores, glob_matches};
@@ -27,7 +32,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v1";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v5";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -58,7 +63,7 @@ impl Default for ScanConfig {
             scip_index: None,
             force_spill: false,
             debug_disable_prefilter: false,
-            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            engine_version: fouine_core::ENGINE_VERSION.to_string(),
             base_commit_sha: None,
             exclude_paths: Vec::new(),
             ignores: Vec::new(),
@@ -271,12 +276,11 @@ fn collect_single_file_path(
     let Ok(repo_path) = RepoPath::new(rel_str) else {
         return;
     };
-    if is_supported_file(&repo_path) {
-        if let Ok(meta) = fs::metadata(path)
-            && meta.len() <= 2 * 1024 * 1024
-        {
-            out.push((repo_path, path.to_path_buf()));
-        }
+    if is_supported_file(&repo_path)
+        && let Ok(meta) = fs::metadata(path)
+        && meta.len() <= 2 * 1024 * 1024
+    {
+        out.push((repo_path, path.to_path_buf()));
     }
 }
 
@@ -394,7 +398,16 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
                 | "ps1"
                 | "rb"
                 | "php"
+                | "phtml"
                 | "cs"
+                | "kt"
+                | "kts"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "h"
+                | "hpp"
                 | "sql"
         )
     )
@@ -407,6 +420,11 @@ fn frontend_for_path(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "rs" => Some(Box::new(RustFrontend)),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Box::new(TypeScriptFrontend)),
         "py" => Some(Box::new(PythonFrontend)),
+        "cs" => Some(Box::new(CSharpFrontend)),
+        "kt" | "kts" => Some(Box::new(KotlinFrontend)),
+        "php" | "phtml" => Some(Box::new(PhpFrontend)),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Box::new(CppFrontend)),
+        "rb" => Some(Box::new(RubyFrontend)),
         _ => None,
     }
 }
@@ -551,6 +569,15 @@ pub fn scan_workspace_in_memory(
     for (p, src) in normalized_files {
         findings.extend(pack.scan_secrets_as_findings(p.as_str(), src));
     }
+    findings.sort_by(|a, b| {
+        a.rule_id
+            .cmp(&b.rule_id)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.region.cmp(&b.region))
+            .then_with(|| a.code_flow.len().cmp(&b.code_flow.len()))
+            .then_with(|| a.match_based_id.cmp(&b.match_based_id))
+    });
+    findings.dedup_by(|a, b| a.rule_id == b.rule_id && a.path == b.path && a.region == b.region);
     apply_repo_ignores(
         &mut findings,
         &config.ignores,
@@ -911,8 +938,21 @@ fn extract_code_units(
             &[content_key.as_bytes(), path.as_str().as_bytes()],
         );
         if let Some(cas) = cas
-            && let Some(hit) = cas.get_unit_facts(unit_key)
+            && let Some(mut hit) = cas.get_unit_facts(unit_key)
         {
+            if fouine_core::contains_suppression_hint(src) {
+                let outcome = fouine_core::extract_suppressions(
+                    src,
+                    Some(&known_ids),
+                    fouine_core::SuppressionPolicy::RequireJustification,
+                );
+                hit.suppressions = outcome.records;
+                hit.invalid_suppression_lines = outcome
+                    .invalid_notices
+                    .into_iter()
+                    .map(|n| (n.line, n.message))
+                    .collect();
+            }
             cached_out.push(hit);
             continue;
         }
@@ -992,6 +1032,26 @@ fn ts_language_for_path(path: &RepoPath) -> Option<(fouine_ir::LanguageId, tree_
         "py" => Some((
             fouine_ir::LanguageId::Python,
             fouine_lang_python::tree_sitter_language(),
+        )),
+        "cs" => Some((
+            fouine_ir::LanguageId::CSharp,
+            fouine_lang_csharp::tree_sitter_language(),
+        )),
+        "kt" | "kts" => Some((
+            fouine_ir::LanguageId::Kotlin,
+            fouine_lang_kotlin::tree_sitter_language(),
+        )),
+        "php" | "phtml" => Some((
+            fouine_ir::LanguageId::Php,
+            fouine_lang_php::tree_sitter_language(),
+        )),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some((
+            fouine_ir::LanguageId::Cpp,
+            fouine_lang_cpp::tree_sitter_language(),
+        )),
+        "rb" => Some((
+            fouine_ir::LanguageId::Ruby,
+            fouine_lang_ruby::tree_sitter_language(),
         )),
         _ => None,
     }
@@ -1142,7 +1202,7 @@ pub fn engine_digest() -> ContentDigest {
         "fouine.engine.v1",
         &[
             ENGINE_IR_VERSION.as_bytes(),
-            env!("CARGO_PKG_VERSION").as_bytes(),
+            fouine_core::ENGINE_VERSION.as_bytes(),
         ],
     )
 }
@@ -1206,15 +1266,15 @@ func load(path string) ([]byte, error) {
         let fg295 = out
             .findings
             .iter()
-            .find(|f| f.rule_id.as_str() == "FG295")
-            .expect("FG295 finding");
-        assert_eq!(fg295.rule_name, "go-tls-skip-verify");
+            .find(|f| f.rule_id.as_str() == "H-GO-008")
+            .expect("H-GO-008 finding");
+        assert_eq!(fg295.rule_name, "tls-skip-verify");
         let ft095 = out
             .findings
             .iter()
-            .find(|f| f.rule_id.as_str() == "FT095")
-            .expect("FT095 finding");
-        assert_eq!(ft095.rule_name, "ts-dynamic-eval");
+            .find(|f| f.rule_id.as_str() == "H-TS-009")
+            .expect("H-TS-009 finding");
+        assert_eq!(ft095.rule_name, "dynamic-eval");
     }
 
     #[test]
@@ -1248,10 +1308,7 @@ func load(path string) ([]byte, error) {
             !paths.contains(&".claude/worktrees/wt1/dup.go"),
             "paths: {paths:?}"
         );
-        assert!(
-            !paths.contains(&"nested_repo/main.go"),
-            "paths: {paths:?}"
-        );
+        assert!(!paths.contains(&"nested_repo/main.go"), "paths: {paths:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1282,8 +1339,16 @@ func load(path string) ([]byte, error) {
         assert_eq!(cold.recomputed_units, 1);
         assert_eq!(cold.cached_units, 0);
         assert_eq!(cold.iac_units, 1);
-        assert!(cold.findings.iter().any(|f| f.rule_id.as_str() == "FG295"));
-        assert!(cold.findings.iter().any(|f| f.rule_id.as_str() == "FD002"));
+        assert!(
+            cold.findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-GO-008")
+        );
+        assert!(
+            cold.findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-DOCKER-002")
+        );
 
         // 2. Warm scan with 0 edits hits StatCache + WorkspaceSnapshot with bit-identical findings.
         let warm = scan_directory(&repo_dir, &pack, &cfg).unwrap();
@@ -1306,15 +1371,698 @@ func load(path string) ([]byte, error) {
             !after_fix
                 .findings
                 .iter()
-                .any(|f| f.rule_id.as_str() == "FG295")
+                .any(|f| f.rule_id.as_str() == "H-GO-008")
         );
         assert!(
             after_fix
                 .findings
                 .iter()
-                .any(|f| f.rule_id.as_str() == "FD002")
+                .any(|f| f.rule_id.as_str() == "H-DOCKER-002")
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adr015_p0_anf_chained_sinks_scan_all_args_and_go_multi_return() {
+        let pack = CompiledRulePack::embedded_default();
+        let cfg = ScanConfig::default();
+
+        // 1. Go: 3-file chained exec.Command().CombinedOutput(), non-constant shell arg before tainted arg,
+        //    chained db.Query().Scan(), chained http.Get().Body, and multi-value return slot 1.
+        let mut go_files = DetMap::new();
+        go_files.insert(
+            RepoPath::new("handler.go").unwrap(),
+            r#"package app
+import (
+    "database/sql"
+    "net/http"
+)
+func handle(db *sql.DB, w http.ResponseWriter, r *http.Request) {
+    cmd := r.FormValue("cmd")
+    runChainedShell(cmd)
+
+    shell := "/bin/sh"
+    runWithVarShell(shell, cmd)
+
+    q := r.URL.Query().Get("q")
+    runChainedSQL(db, q)
+
+    u := r.FormValue("url")
+    fetchBody(u)
+
+    _, second := splitReturn(cmd)
+    runChainedShell(second)
+}
+"#
+            .into(),
+        );
+        go_files.insert(
+            RepoPath::new("router.go").unwrap(),
+            r#"package app
+func splitReturn(raw string) (string, string) {
+    safe := "ok"
+    return safe, raw
+}
+"#
+            .into(),
+        );
+        go_files.insert(
+            RepoPath::new("sink.go").unwrap(),
+            r#"package app
+import (
+    "database/sql"
+    "net/http"
+    "os/exec"
+)
+func runChainedShell(script string) ([]byte, error) {
+    return exec.Command("sh", "-c", script).CombinedOutput()
+}
+func runWithVarShell(shell, script string) error {
+    return exec.Command(shell, "-c", script).Run()
+}
+func runChainedSQL(db *sql.DB, q string) error {
+    var out string
+    return db.Query("SELECT * FROM t WHERE k = '" + q + "'").Scan(&out)
+}
+func fetchBody(url string) any {
+    return http.Get(url).Body
+}
+"#
+            .into(),
+        );
+        let go_out = scan_workspace_in_memory(&go_files, &pack, &cfg);
+        let go_rules: Vec<(&str, u32)> = go_out
+            .findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.region.start_line))
+            .collect();
+        assert!(
+            go_out
+                .findings
+                .iter()
+                .filter(|f| f.rule_id.as_str() == "H-GO-002")
+                .count()
+                >= 2,
+            "expected H-GO-002 on both chained exec.Command().CombinedOutput() and var-shell exec.Command(shell, -c, script).Run(), got {go_rules:?}"
+        );
+        assert!(
+            go_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-GO-001"),
+            "expected H-GO-001 on chained db.Query(...).Scan(...), got {go_rules:?}"
+        );
+        assert!(
+            go_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-GO-004"),
+            "expected H-GO-004 on chained http.Get(...).Body, got {go_rules:?}"
+        );
+
+        // 2. Rust: both tainted binary `Command::new(cmd)` AND fluent builder `Command::new("sh").arg("-c").arg(cmd).arg(safe_flag).output()`
+        let mut rs_files = DetMap::new();
+        rs_files.insert(
+            RepoPath::new("src/main.rs").unwrap(),
+            r#"use std::process::Command;
+fn handler_bin(Query(cmd): Query<String>) {
+    let _ = Command::new(cmd).arg("-l").output();
+}
+fn handler_builder(Query(cmd): Query<String>) {
+    let safe_flag = "--verbose";
+    let _ = Command::new("sh").arg("-c").arg(cmd).arg(safe_flag).output();
+}
+"#
+            .into(),
+        );
+        let rs_out = scan_workspace_in_memory(&rs_files, &pack, &cfg);
+        assert!(
+            rs_out
+                .findings
+                .iter()
+                .filter(|f| f.rule_id.as_str() == "H-RUST-002")
+                .count()
+                >= 2,
+            "expected H-RUST-002 on both Command::new(cmd) and Command::new(\"sh\").arg(\"-c\").arg(cmd).arg(safe_flag).output(), got {:?}",
+            rs_out.findings
+        );
+
+        // 3. Java: chained Runtime.getRuntime().exec(cmd).waitFor(), plus SinkModel.receiver_suffixes
+        //    precision (`resp.getWriter().println(cmd)` fires H-JAVA-006, `System.out.println(cmd)` does NOT!)
+        let mut java_files = DetMap::new();
+        java_files.insert(
+            RepoPath::new("src/App.java").unwrap(),
+            r#"package demo;
+import javax.servlet.http.HttpServletResponse;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class App {
+    @GetMapping("/run")
+    public int run(@RequestParam String cmd, HttpServletResponse resp) throws Exception {
+        System.out.println(cmd);
+        resp.getWriter().println(cmd);
+        return Runtime.getRuntime().exec(cmd).waitFor();
+    }
+}
+"#
+            .into(),
+        );
+        let java_out = scan_workspace_in_memory(&java_files, &pack, &cfg);
+        assert!(
+            java_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-JAVA-002"),
+            "expected H-JAVA-002 on chained Runtime.getRuntime().exec(cmd).waitFor(), got {:?}",
+            java_out.findings
+        );
+        let fj079: Vec<u32> = java_out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-JAVA-006")
+            .map(|f| f.region.start_line)
+            .collect();
+        assert_eq!(
+            fj079,
+            vec![9],
+            "expected H-JAVA-006 ONLY on resp.getWriter().println(cmd) (line 9), NOT on System.out.println(cmd) (line 8): {:?}",
+            java_out.findings
+        );
+
+        // 4. TypeScript: chained db.query(sql).then(...)
+        let mut ts_files = DetMap::new();
+        ts_files.insert(
+            RepoPath::new("src/app.ts").unwrap(),
+            r#"function handler(req: any, db: any) {
+    const id = req.query.id;
+    return db.query("SELECT * FROM users WHERE id = " + id).then((r: any) => r);
+}
+"#
+            .into(),
+        );
+        let ts_out = scan_workspace_in_memory(&ts_files, &pack, &cfg);
+        assert!(
+            ts_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-TS-001"),
+            "expected H-TS-001 on chained db.query(sql).then(...), got {:?}",
+            ts_out.findings
+        );
+
+        // 5. Python: chained cursor.execute(sql).fetchall(), plus sanitized input must stay clean
+        let mut py_files = DetMap::new();
+        py_files.insert(
+            RepoPath::new("app.py").unwrap(),
+            r#"def handler(cursor):
+    name = request.args.get("name")
+    safe_id = int(request.args.get("id"))
+    cursor.execute("SELECT * FROM users WHERE id = " + safe_id)
+    return cursor.execute("SELECT * FROM users WHERE name = '" + name + "'").fetchall()
+"#
+            .into(),
+        );
+        let py_out = scan_workspace_in_memory(&py_files, &pack, &cfg);
+        let fp089_lines: Vec<u32> = py_out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-PY-001")
+            .map(|f| f.region.start_line)
+            .collect();
+        assert_eq!(
+            fp089_lines,
+            vec![5],
+            "expected H-PY-001 only on unsanitized chained execute().fetchall() (line 5), got {:?}",
+            py_out.findings
+        );
+    }
+
+    #[test]
+    fn adr015_p1_closures_field_isolation_negated_guards_and_sibling_sinks() {
+        let pack = CompiledRulePack::embedded_default();
+        let cfg = ScanConfig::default();
+
+        // 1. Go: goroutine closure sink, cross-file DTO field isolation (Dirty fires, Safe stays clean),
+        //    negated early-return guard (`if !allowlist(x) { return }` & 1-hop `ok := allowlist(x); if !ok { return }`),
+        //    sibling sink helpers (both having AnchorOrdinal(0)), and SourceHelper -> Caller -> SinkHelper attribution.
+        let mut go_files = DetMap::new();
+        go_files.insert(
+            RepoPath::new("pkg/dto.go").unwrap(),
+            r#"package pkg
+
+import (
+    "database/sql"
+    "net/http"
+)
+
+type FilterReq struct {
+    Dirty string
+    Safe  string
+}
+
+func ReadUntrusted(r *http.Request) string {
+    return r.URL.Query().Get("q")
+}
+
+func RunDirty(db *sql.DB, req FilterReq) {
+    db.Query("SELECT * FROM t WHERE a = '" + req.Dirty + "'")
+}
+
+func RunSafe(db *sql.DB, req FilterReq) {
+    db.Query("SELECT * FROM t WHERE a = '" + req.Safe + "'")
+}
+
+func SinkOne(db *sql.DB, q string) {
+    db.Query(q)
+}
+
+func SinkTwo(db *sql.DB, q string) {
+    db.Exec(q)
+}
+"#
+            .into(),
+        );
+        go_files.insert(
+            RepoPath::new("pkg/handler.go").unwrap(),
+            r#"package pkg
+
+import (
+    "database/sql"
+    "net/http"
+    "os/exec"
+)
+
+func GoroutineSink(r *http.Request) {
+    cmd := r.FormValue("cmd")
+    go func() {
+        exec.Command("sh", "-c", cmd).Run()
+    }()
+}
+
+func DtoFieldIsolation(db *sql.DB, r *http.Request) {
+    req := FilterReq{
+        Dirty: r.FormValue("dirty"),
+        Safe:  "constant",
+    }
+    RunDirty(db, req)
+    RunSafe(db, req)
+}
+
+func NegatedEarlyReturnGuard(db *sql.DB, r *http.Request) {
+    x := r.FormValue("x")
+    if !allowlist.Contains(x) {
+        return
+    }
+    db.Query("SELECT * FROM t WHERE x = '" + x + "'")
+}
+
+func OneHopNegatedGuard(db *sql.DB, r *http.Request) {
+    y := r.FormValue("y")
+    ok := allowlist.Contains(y)
+    if !ok {
+        return
+    }
+    db.Query("SELECT * FROM t WHERE y = '" + y + "'")
+}
+
+func SiblingSinksAndSourceHelper(db *sql.DB, r *http.Request) {
+    q := ReadUntrusted(r)
+    SinkOne(db, q)
+    SinkTwo(db, q)
+}
+"#
+            .into(),
+        );
+        let go_out = scan_workspace_in_memory(&go_files, &pack, &cfg);
+
+        // Goroutine closure must trigger H-GO-002 with multi-hop witness
+        let fg078: Vec<_> = go_out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-GO-002")
+            .collect();
+        assert_eq!(
+            fg078.len(),
+            1,
+            "expected H-GO-002 inside goroutine closure, got {:?}",
+            go_out.findings
+        );
+        assert!(
+            fg078[0].code_flow.len() >= 2,
+            "expected source->closure->sink code_flow, got {:?}",
+            fg078[0].code_flow
+        );
+
+        // H-GO-001 must fire ONLY on RunDirty (dto.go:18), SinkOne (dto.go:26), SinkTwo (dto.go:30).
+        // RunSafe (dto.go:22) and both negated guards (handler.go:30, 39) MUST NOT fire!
+        let fg089_locs: Vec<(&str, u32)> = go_out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-GO-001")
+            .map(|f| (f.path.as_str(), f.region.start_line))
+            .collect();
+        assert!(
+            fg089_locs.contains(&("pkg/dto.go", 18)),
+            "expected H-GO-001 on RunDirty (dto.go:18), got {fg089_locs:?}"
+        );
+        assert!(
+            !fg089_locs.contains(&("pkg/dto.go", 22)),
+            "RunSafe (dto.go:22) must NOT fire due to DTO field isolation, got {fg089_locs:?}"
+        );
+        assert!(
+            fg089_locs.contains(&("pkg/dto.go", 26)) && fg089_locs.contains(&("pkg/dto.go", 30)),
+            "both sibling helpers SinkOne (26) and SinkTwo (30) must fire without AnchorOrdinal(0) collision: {fg089_locs:?}"
+        );
+        assert!(
+            !fg089_locs.iter().any(|(p, _)| *p == "pkg/handler.go"),
+            "negated early-return guards in handler.go must suppress H-GO-001, got {fg089_locs:?}"
+        );
+        // SourceHelper -> Caller -> SinkOne must attribute source step to pkg/dto.go (ReadUntrusted)!
+        let sink_one_finding = go_out
+            .findings
+            .iter()
+            .find(|f| f.rule_id.as_str() == "H-GO-001" && f.region.start_line == 26)
+            .unwrap();
+        assert_eq!(
+            sink_one_finding.code_flow[0].path.as_str(),
+            "pkg/dto.go",
+            "expected source step attributed to ReadUntrusted in pkg/dto.go, got {:?}",
+            sink_one_finding.code_flow
+        );
+
+        // 2. TypeScript: higher-order Promise `.then(x => db.query(x))` callback sink
+        let mut ts_files = DetMap::new();
+        ts_files.insert(
+            RepoPath::new("src/promise.ts").unwrap(),
+            r#"function handler(req: any, db: any) {
+    const p = fetchUser(req.query.id);
+    p.then((val: any) => db.query("SELECT * FROM u WHERE id = " + val));
+}
+"#
+            .into(),
+        );
+        let ts_out = scan_workspace_in_memory(&ts_files, &pack, &cfg);
+        assert!(
+            ts_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-TS-001"),
+            "expected H-TS-001 through Promise .then(val => db.query(val)), got {:?}",
+            ts_out.findings
+        );
+
+        // 3. Rust: iterator `.iter().for_each(|x| { Command::new(x).output(); })` callback sink
+        let mut rs_files = DetMap::new();
+        rs_files.insert(
+            RepoPath::new("src/iter.rs").unwrap(),
+            r#"use std::process::Command;
+fn handle(Query(items): Query<Vec<String>>) {
+    items.iter().for_each(|x| {
+        Command::new("sh").arg("-c").arg(x).output();
+    });
+}
+"#
+            .into(),
+        );
+        let rs_out = scan_workspace_in_memory(&rs_files, &pack, &cfg);
+        assert!(
+            rs_out
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-RUST-002"),
+            "expected H-RUST-002 through Rust .iter().for_each closure, got {:?}",
+            rs_out.findings
+        );
+    }
+
+    #[test]
+    fn adr015_p2_structural_interfaces_receiver_types_4way_propagators_and_scalars() {
+        let mut pack = CompiledRulePack::embedded_default();
+        // Add custom in-place validator & receiver-hardening sanitizer models to verify P2 model primitives.
+        let go_models = pack
+            .taint_models
+            .by_language
+            .entry(fouine_ir::LanguageId::Go)
+            .or_default();
+        go_models.sanitizers.push(fouine_ir::SanitizerModel {
+            model_id: fouine_core::SanitizerModelId(0),
+            sanitizer_bits: 1u64 << 0,
+            call_equals: vec!["validateSqlInPlace".into()],
+            in_place_arg: Some(0),
+            ..Default::default()
+        });
+        go_models.sanitizers.push(fouine_ir::SanitizerModel {
+            model_id: fouine_core::SanitizerModelId(0),
+            sanitizer_bits: 1u64 << 0,
+            method_names: vec!["HardenReceiver".into()],
+            sanitize_on_receiver: true,
+            ..Default::default()
+        });
+        go_models.invalidate_index();
+
+        let cfg = ScanConfig::default();
+
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("srv/types.go").unwrap(),
+            r#"package srv
+
+import "database/sql"
+
+type CacheStore struct{}
+
+func (c *CacheStore) Query(k string) string {
+    return k
+}
+
+type Server struct {
+    db    *sql.DB
+    cache *CacheStore
+}
+
+type UserStore interface {
+    FindByFilter(filter string)
+}
+
+type SqlUserStore struct {
+    db *sql.DB
+}
+
+func (u *SqlUserStore) FindByFilter(filter string) {
+    u.db.Query("SELECT * FROM users WHERE f = '" + filter + "'")
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("srv/handlers.go").unwrap(),
+            r#"package srv
+
+import (
+    "bytes"
+    "database/sql"
+    "encoding/json"
+    "net/http"
+    myexec "os/exec"
+)
+
+func (s *Server) CrossFileReceiverFilter(r *http.Request) {
+    q := r.FormValue("q")
+    s.cache.Query(q)
+    s.db.Query("SELECT * FROM t WHERE q = '" + q + "'")
+}
+
+func InterfaceDispatch(store UserStore, anyVal any, r *http.Request) {
+    q := r.FormValue("q")
+    store.FindByFilter(q)
+    _ = anyVal
+}
+
+func AliasedImportAndFourWayProp(db *sql.DB, r *http.Request) {
+    raw := r.FormValue("raw")
+    var dst string
+    json.Unmarshal(raw, &dst)
+    myexec.Command("sh", "-c", dst).Run()
+
+    var buf bytes.Buffer
+    buf.WriteString(raw)
+    db.Query(buf.String())
+}
+
+func InPlaceSanitizerAndScalar(db *sql.DB, r *http.Request, count int64, err error) {
+    x := r.FormValue("x")
+    validateSqlInPlace(x)
+    db.Query("SELECT * FROM t WHERE x = '" + x + "'")
+
+    db.Query("SELECT * FROM t WHERE n = " + string(count))
+    _ = err
+}
+
+func ErrorNotAutoSanitized(db *sql.DB, r *http.Request) {
+    raw := r.FormValue("err")
+    err := wrapErr(raw)
+    db.Query("SELECT * FROM t WHERE e = '" + err + "'")
+}
+
+func wrapErr(msg string) error {
+    return msg
+}
+"#
+            .into(),
+        );
+
+        let out = scan_workspace_in_memory(&files, &pack, &cfg);
+        let fg089_locs: Vec<(&str, u32)> = out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-GO-001")
+            .map(|f| (f.path.as_str(), f.region.start_line))
+            .collect();
+        let fg078_locs: Vec<(&str, u32)> = out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id.as_str() == "H-GO-002")
+            .map(|f| (f.path.as_str(), f.region.start_line))
+            .collect();
+
+        // Cross-file receiver_types: s.db.Query (line 14) fires; s.cache.Query (line 13) filtered out!
+        assert!(
+            fg089_locs.contains(&("srv/handlers.go", 14)),
+            "expected H-GO-001 on s.db.Query (line 14), got {fg089_locs:?}"
+        );
+        assert!(
+            !fg089_locs.contains(&("srv/handlers.go", 13)),
+            "s.cache.Query (line 13) must be filtered out by cross-file *CacheStore receiver type: {fg089_locs:?}"
+        );
+
+        // Go implicit structural interface dispatch: UserStore.FindByFilter -> SqlUserStore.FindByFilter (types.go:25)!
+        assert!(
+            fg089_locs.contains(&("srv/types.go", 25)),
+            "expected H-GO-001 via Go implicit structural interface UserStore -> SqlUserStore (types.go:25), got {fg089_locs:?}"
+        );
+
+        // Import alias `myexec.Command` + 4-way `json.Unmarshal(raw, &dst)` -> H-GO-002 at line 27!
+        assert!(
+            fg078_locs.contains(&("srv/handlers.go", 27)),
+            "expected H-GO-002 via import alias + json.Unmarshal 4-way propagator (line 27), got {fg078_locs:?}"
+        );
+
+        // 4-way `buf.WriteString(raw)` (`Arg -> Recv`) -> H-GO-001 at line 31!
+        assert!(
+            fg089_locs.contains(&("srv/handlers.go", 31)),
+            "expected H-GO-001 via buf.WriteString Arg->Recv propagator (line 31), got {fg089_locs:?}"
+        );
+
+        // In-place void validator `validateSqlInPlace(x)` (line 37) and scalar `int64` (line 39) stay clean!
+        assert!(
+            !fg089_locs.contains(&("srv/handlers.go", 37)),
+            "validateSqlInPlace(x) must sanitize x in-place (line 37): {fg089_locs:?}"
+        );
+        assert!(
+            !fg089_locs.contains(&("srv/handlers.go", 39)),
+            "strict non-carrier scalar int64 must not trigger SQLi (line 39): {fg089_locs:?}"
+        );
+
+        // `error` return type must NEVER be auto-sanitized (line 46 fires)!
+        assert!(
+            fg089_locs.contains(&("srv/handlers.go", 46)),
+            "`error` must NOT be auto-sanitized (line 46): {fg089_locs:?}"
+        );
+    }
+
+    #[test]
+    fn warm_unit_cache_refreshes_suppressions_across_pack_overlays_and_exclude_rule() {
+        let base = CompiledRulePack::embedded_default();
+        let cas_dir = std::env::temp_dir().join(format!(
+            "fouine-warm-suppressions-overlay-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cas_dir);
+        let cfg = ScanConfig {
+            cache_dir: Some(cas_dir.clone()),
+            ..Default::default()
+        };
+
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("app.go").unwrap(),
+            r#"package main
+import "crypto/tls"
+func f() *tls.Config {
+    // #nosec acme/custom-cst -- reviewed custom rule
+    badCall()
+    // #nosec H-GO-008 -- local dev only
+    return &tls.Config{InsecureSkipVerify: true}
+}
+"#
+            .into(),
+        );
+
+        // 1. Cold scan without `acme/custom-cst` loaded -> emits `H-META-001` for `acme/custom-cst`.
+        let out1 = scan_workspace_in_memory(&files, &base, &cfg);
+        assert!(
+            out1.findings.iter().any(
+                |f| f.rule_id.as_str() == "H-META-001" && f.message.contains("acme/custom-cst")
+            ),
+            "expected H-META-001 before overlay loaded: {:?}",
+            out1.findings
+        );
+
+        // 2. Overlay custom CST rule (keeps `taint_model_pack_digest` unchanged -> Stage 1 CAS hit)
+        //    and confirm `H-META-001` disappears and `acme/custom-cst` is suppressed cleanly!
+        let custom_yaml = r#"rules:
+  - id: custom-cst
+    languages: [go]
+    severity: WARNING
+    message: Custom dangerous call
+    metadata: { cwe: CWE-78 }
+    pattern: badCall()
+"#;
+        let overlay = CompiledRulePack::compile_yaml_documents_with_options(
+            &[("acme.yaml", custom_yaml)],
+            Some("acme"),
+            false,
+        )
+        .unwrap();
+        let merged = base.merge_rules(&overlay);
+        let out2 = scan_workspace_in_memory(&files, &merged, &cfg);
+        assert_eq!(out2.cached_units, 1, "must hit cached Stage-1 UnitFacts");
+        assert!(
+            !out2
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-META-001"),
+            "overlay known ID must refresh stale cached H-META-001: {:?}",
+            out2.findings
+        );
+        let custom_hit = out2
+            .findings
+            .iter()
+            .find(|f| f.rule_id.as_str() == "acme/custom-cst")
+            .expect("custom-cst finding");
+        assert!(custom_hit.suppression.is_some());
+
+        // 3. Excluding an active rule (`H-GO-008`) must NOT trigger false `H-META-001` on `#nosec H-GO-008`.
+        let excluded_pack =
+            merged.exclude_rules(&fouine_core::DetSet::from(["H-GO-008".to_string()]));
+        let out3 = scan_workspace_in_memory(&files, &excluded_pack, &cfg);
+        assert!(
+            !out3
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-META-001"),
+            "excluded H-GO-008 must remain valid in known rule IDs: {:?}",
+            out3.findings
+        );
+        assert!(
+            !out3
+                .findings
+                .iter()
+                .any(|f| f.rule_id.as_str() == "H-GO-008"),
+            "H-GO-008 should not run when excluded"
+        );
+
+        let _ = fs::remove_dir_all(&cas_dir);
     }
 }

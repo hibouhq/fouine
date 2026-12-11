@@ -198,7 +198,7 @@ impl OciRulepackClient {
 
     pub fn with_credentials(username: Option<String>, secret_token: Option<String>) -> Self {
         let config = Agent::config_builder()
-            .user_agent(concat!("fouine/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("fouine/{}", fouine_core::ENGINE_VERSION))
             .http_status_as_error(false)
             .build();
         Self {

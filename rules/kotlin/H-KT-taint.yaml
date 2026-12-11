@@ -1,0 +1,63 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: H-KT-001
+    name: sql-injection
+    languages: [kotlin]
+    cwe: [CWE-89]
+    severity: ERROR
+    message: Untrusted input flows into SQL query execution without parameterization (CWE-89).
+    sources: [http-input, env-or-cli]
+    sinks: [sql-exec]
+    sanitizers: [sql-param, int-parse]
+  - kind: TaintRule
+    id: H-KT-002
+    name: command-injection
+    languages: [kotlin]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted input flows into OS process execution (CWE-78).
+    sources: [http-input, env-or-cli]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-KT-003
+    name: path-traversal
+    languages: [kotlin]
+    cwe: [CWE-22]
+    severity: ERROR
+    message: Untrusted input flows into file path access without sanitization (CWE-22).
+    sources: [http-input, env-or-cli]
+    sinks: [path-traversal]
+    sanitizers: [path-clean]
+  - kind: TaintRule
+    id: H-KT-004
+    name: ssrf
+    languages: [kotlin]
+    cwe: [CWE-918]
+    severity: ERROR
+    message: Untrusted input flows into outbound URL connection (CWE-918).
+    sources: [http-input]
+    sinks: [ssrf-http]
+    sanitizers: [url-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-KT-005
+    name: open-redirect
+    languages: [kotlin]
+    cwe: [CWE-601]
+    severity: WARNING
+    message: Untrusted input flows into HTTP redirect without allowlist validation (CWE-601).
+    sources: [http-input]
+    sinks: [open-redirect]
+    sanitizers: [url-allowlist, int-parse]
+  - kind: TaintRule
+    id: H-KT-006
+    name: unsafe-deserialization
+    languages: [kotlin]
+    cwe: [CWE-502]
+    severity: ERROR
+    message: Untrusted input flows into Java/Kotlin ObjectInputStream deserialization (CWE-502).
+    sources: [http-input, env-or-cli]
+    sinks: [deserialization]
+    sanitizers: []

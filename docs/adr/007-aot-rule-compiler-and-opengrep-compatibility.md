@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
+Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md), 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
 and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
 
 ## Context
@@ -112,7 +112,7 @@ identified by `BLAKE3` digest:
      ```yaml
      apiVersion: fouine.hibou.dev/v1
      kind: GraphRule
-     id: FK012
+     id: H-K8S-012
      name: pod-bound-to-secret-reader-clusterrole
      cwe: [CWE-250, CWE-269]
      severity: HIGH
@@ -123,10 +123,14 @@ identified by `BLAKE3` digest:
          - edge(pod -> ServiceAccount -> RoleBinding|ClusterRoleBinding -> Role|ClusterRole) as role
          - role.grants(resources: ["secrets"], verbs: ["get", "list", "watch", "*"])
      ```
-   - **Compact Domain-Prefixed Rule IDs:** First-party rules use stable short codes
-     (`FJ*` Java, `FG*` Go, `FR*` Rust, `FT*` JS/TS, `FP*` Python, `FK*` K8s/Helm, `FH*`
-     Terraform/HCL, `FD*` Dockerfile, `FM*` Meta) paired with a descriptive `name` slug,
-     keeping `// #nosec FJ089 -- reason` comments compact and readable ([ADR-010](010-sarif-contract-and-hibou-presence-proofs.md)).
+   - **Unified Hibou Domain-Prefixed Rule IDs (`H-<DOMAIN>-<NNN>`):** First-party rules use
+     compact monotonic codes (`H-JAVA-001..`, `H-GO-001..`, `H-RUST-001..`, `H-TS-001..`,
+     `H-PY-001..`, `H-CS-001..`, `H-KT-001..`, `H-PHP-001..`, `H-CPP-001..`, `H-RB-001..`,
+     `H-K8S-001..`, `H-TF-001..`, `H-DOCKER-001..`, `H-SEC-001..`, `H-META-001..`) paired
+     with a domain-free kebab-case `name` slug (`sql-injection`, `privileged-container`),
+     never encoding CWE numbers or mode letters into IDs — keeping `#nosec H-JAVA-001 -- reason`
+     compact and readable ([ADR-010](010-sarif-contract-and-hibou-presence-proofs.md),
+     [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)).
 2. **No Hardcoded Rust Rules (Amended by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)):**
    - First-party security rules **never** bypass the YAML compiler via bespoke Rust
      `FlowRule` / `GraphRule` implementations. When a rule class needs richer semantics

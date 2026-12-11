@@ -1,0 +1,95 @@
+rules:
+  - id: H-JAVA-013
+    name: weak-cipher
+    languages: [java]
+    severity: ERROR
+    message: Weak or ECB-mode symmetric cipher algorithm in Cipher.getInstance (CWE-327).
+    metadata:
+      cwe: CWE-327
+    patterns:
+      - pattern: Cipher.getInstance($ALG)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: "(?i)(DES|RC2|RC4|Blowfish|/ECB/)"
+  - id: H-JAVA-014
+    name: tls-skip-verify
+    languages: [java]
+    severity: ERROR
+    message: TLS hostname verification disabled via ALLOW_ALL_HOSTNAME_VERIFIER or NoopHostnameVerifier (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: NoopHostnameVerifier.INSTANCE
+      - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+  - id: H-JAVA-015
+    name: jackson-default-typing
+    languages: [java]
+    severity: ERROR
+    message: Jackson enableDefaultTyping() enables polymorphic gadget deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: $MAPPER.enableDefaultTyping(...)
+  - id: H-JAVA-016
+    name: xstream-unsafe-deser
+    languages: [java]
+    severity: WARNING
+    message: XStream instantiation without explicit allowlist type permissions enables RCE deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: new XStream()
+  - id: H-JAVA-017
+    name: spel-expression-parser
+    languages: [java]
+    severity: WARNING
+    message: Spring SpelExpressionParser evaluates arbitrary expressions and can enable RCE if fed untrusted input (CWE-917).
+    metadata:
+      cwe: CWE-917
+    pattern: new SpelExpressionParser()
+  - id: H-JAVA-018
+    name: spring-csrf-disabled
+    languages: [java]
+    severity: WARNING
+    message: Spring Security CSRF protection explicitly disabled (CWE-352).
+    metadata:
+      cwe: CWE-352
+    pattern: $HTTP.csrf().disable()
+  - id: H-JAVA-019
+    name: spring-cors-wildcard
+    languages: [java]
+    severity: WARNING
+    message: Spring CORS allows wildcard '*' origin (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: $REG.allowedOrigins("*")
+  - id: H-JAVA-020
+    name: jwt-unverified
+    languages: [java]
+    severity: ERROR
+    message: JWT parsed with parseClaimsJwt() without verifying cryptographic signature (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: $PARSER.parseClaimsJwt($TOK)
+  - id: H-JAVA-021
+    name: cookie-insecure
+    languages: [java]
+    severity: WARNING
+    message: Cookie explicitly configured with setSecure(false) allowing transmission over cleartext HTTP (CWE-614).
+    metadata:
+      cwe: CWE-614
+    pattern: $COOKIE.setSecure(false)
+  - id: H-JAVA-022
+    name: cookie-not-httponly
+    languages: [java]
+    severity: WARNING
+    message: Cookie explicitly configured with setHttpOnly(false) exposing it to client-side scripts (CWE-1004).
+    metadata:
+      cwe: CWE-1004
+    pattern: $COOKIE.setHttpOnly(false)
+  - id: H-JAVA-023
+    name: script-engine-eval
+    languages: [java]
+    severity: ERROR
+    message: Dynamic script execution via ScriptEngine.eval() (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern: $ENGINE.eval($CODE)

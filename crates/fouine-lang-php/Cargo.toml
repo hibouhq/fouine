@@ -1,0 +1,15 @@
+[package]
+name = "fouine-lang-php"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fouine-core.workspace = true
+fouine-ir.workspace = true
+tree-sitter.workspace = true
+tree-sitter-php.workspace = true
+
+[lints]
+workspace = true

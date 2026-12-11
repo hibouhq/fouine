@@ -38,24 +38,53 @@ sources:
     method_names:
       - getParameter
       - getParameterValues
+      - getParameterMap
       - getHeader
+      - getHeaders
       - getQueryString
       - getInputStream
+      - getReader
       - getRequestURI
+      - getRequestURL
       - getPathInfo
       - getCookies
+      - getRemoteHost
+      - getServletPath
   - category: env-or-cli
     method_names: [getenv, getProperty]
     receiver_suffixes: [System]
+  # Cross-function typestate source (`ADR-015 §3.6`): unhardened XML parser factories
+  - category: xxe-unhardened
+    call_equals:
+      - DocumentBuilderFactory.newInstance
+      - XMLInputFactory.newInstance
+      - XMLInputFactory.newFactory
+      - SAXParserFactory.newInstance
+      - TransformerFactory.newInstance
+      - SchemaFactory.newInstance
 
 sanitizers:
   - category: int-parse
-    method_names: [parseInt, parseLong, valueOf]
-    receiver_equals: [Integer, Long, UUID]
+    method_names: [parseInt, parseLong, parseDouble, parseFloat, valueOf, fromString]
+    receiver_equals: [Integer, Long, Double, Float, Boolean, UUID, BigDecimal, BigInteger]
   - category: path-clean
-    method_names: [getName, getFileName]
+    method_names: [getName, getFileName, normalize]
   - category: html-escape
-    method_names: [encodeForHTML, escapeHtml4, htmlEscape]
+    method_names: [encodeForHTML, encodeForHTMLAttribute, escapeHtml4, escapeHtml, htmlEscape, clean]
+  - category: url-allowlist
+    method_names: [encodeForURL, escapeUrl]
+  # Cross-function typestate hardening (`ADR-015 §3.6`): sanitizes factory receiver in-place
+  - category: xxe-hardened
+    method_names: [setFeature, setProperty, setAttribute]
+    sanitize_on_receiver: true
+
+propagators:
+  - method_names: [trim, toLowerCase, toUpperCase, substring, replace, replaceAll, concat, strip, toString]
+  - method_names: [add, put, set, append]
+    from_arg: 0
+    to_receiver: true
+  - call_equals: [String.format, String.join, String.valueOf, Objects.toString, URI.create, Paths.get, Path.of]
+    from_arg: 0
 
 sinks:
   - category: sql-exec
@@ -64,10 +93,16 @@ sinks:
       - executeQuery
       - executeUpdate
       - execute
+      - executeLargeUpdate
+      - addBatch
       - createNativeQuery
       - createQuery
+      - createSQLQuery
       - queryForObject
       - queryForList
+      - queryForMap
+      - queryForRowSet
+      - batchUpdate
     xml_mybatis_dollar_interpolation: true
   - category: cmd-exec
     arg_slot: 0
@@ -75,19 +110,35 @@ sinks:
     constructor_type_suffixes: [ProcessBuilder]
   - category: path-traversal
     arg_slot: 0
-    method_names: [readString, readAllBytes, newInputStream, writeString]
-    constructor_type_suffixes: [File, FileInputStream, FileOutputStream, FileReader]
+    method_names: [readString, readAllBytes, readAllLines, newInputStream, newOutputStream, newBufferedReader, writeString, delete, deleteIfExists, copy, move]
+    constructor_type_suffixes: [File, FileInputStream, FileOutputStream, FileReader, FileWriter, RandomAccessFile]
   - category: deserialization
     sink_on_receiver: true
-    method_names: [readObject, readUnshared, fromXML]
+    method_names: [readObject, readUnshared, fromXML, readValue]
   - category: ssrf-http
     arg_slot: 0
-    method_names: [openConnection, openStream, getForObject, getForEntity, exchange]
-    constructor_type_suffixes: [URL]
+    method_names: [openConnection, openStream, getForObject, getForEntity, postForObject, postForEntity, exchange, sendAsync]
+    constructor_type_suffixes: [URL, HttpGet, HttpPost, HttpPut, HttpDelete]
   - category: xss-html
     arg_slot: 0
-    method_names: [println, write]
-    receiver_suffixes: [Writer, PrintWriter]
+    method_names: [println, write, print]
+    receiver_suffixes: [Writer, PrintWriter, JspWriter, ServletOutputStream]
   - category: jndi-lookup
     arg_slot: 0
-    method_names: [lookup]
+    method_names: [lookup, search]
+  - category: open-redirect
+    arg_slot: 0
+    method_names: [sendRedirect]
+  - category: ssti-template
+    arg_slot: 0
+    method_names: [evaluate, parseExpression]
+  # Cross-function typestate sink (`ADR-015 §3.6`)
+  - category: xxe-parse
+    sink_on_receiver: true
+    method_names:
+      - newDocumentBuilder
+      - createXMLStreamReader
+      - createXMLEventReader
+      - newSAXParser
+      - newTransformer
+      - newSchema

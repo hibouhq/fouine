@@ -202,8 +202,8 @@ pub fn stitch_findings(
 
         for ((origin, target), cond) in &summary.edges {
             let (
-                SummaryOrigin::Source(src_model, src_anc),
-                SummaryTarget::Sink(sink_model, _, sink_anc),
+                SummaryOrigin::Source(src_model, src_cid, src_anc),
+                SummaryTarget::Sink(sink_model, _, sink_cid, sink_anc),
             ) = (origin, target)
             else {
                 continue;
@@ -230,8 +230,10 @@ pub fn stitch_findings(
                         *cid,
                         callable_path,
                         &ir.qualified_name,
+                        *src_cid,
                         *src_anc,
                         *sink_model,
+                        *sink_cid,
                         *sink_anc,
                         cond,
                         graph,
@@ -377,9 +379,9 @@ pub fn stitch_findings(
                 end_line: *line,
                 end_column: 1,
             };
-            let fp = compute_match_based_id(&unit.path, "FM001", "<file>", msg, *line);
+            let fp = compute_match_based_id(&unit.path, "H-META-001", "<file>", msg, *line);
             findings.push(Finding {
-                rule_id: RuleId::new("FM001"),
+                rule_id: RuleId::new("H-META-001"),
                 rule_name: "invalid-suppression".into(),
                 cwe_ids: vec![710],
                 severity: FindingSeverity::Warning,
@@ -457,8 +459,10 @@ fn reconstruct_witness(
     root_cid: CallableId,
     root_path: &RepoPath,
     root_qname: &str,
+    src_cid: CallableId,
     src_anc: AnchorOrdinal,
     sink_model: SinkModelId,
+    sink_cid: CallableId,
     sink_anc: AnchorOrdinal,
     cond: &fouine_ir::FlowCondition,
     graph: &SymbolGraph,
@@ -495,7 +499,8 @@ fn reconstruct_witness(
 
     let mut steps = Vec::new();
 
-    let (src_path, src_qname, src_reg, src_tok) = lookup_anchor(root_cid, src_anc)
+    let (src_path, src_qname, src_reg, src_tok) = lookup_anchor(src_cid, src_anc)
+        .or_else(|| lookup_anchor(root_cid, src_anc))
         .or_else(|| {
             cond.via_callee
                 .and_then(|callee| lookup_anchor(callee, src_anc))
@@ -524,47 +529,61 @@ fn reconstruct_witness(
     let mut next_callee = cond.via_callee;
     let mut depth = 0u32;
 
-    let mut final_sink = lookup_anchor(root_cid, sink_anc);
-
-    while let Some(callee_cid) = next_callee {
-        if depth >= 32 || !visited.insert(callee_cid) {
-            break;
-        }
-        if let Some(call_anc) = next_call
-            && let Some((c_path, c_qname, c_reg, _)) = lookup_anchor(cur_cid, call_anc)
+    if root_cid == sink_cid && src_cid != root_cid {
+        // Source came from an upstream helper returned into `root_cid`, which directly invokes the sink.
+        if let Some(call_anc) = cond.via_call
+            && let Some((c_path, c_qname, c_reg, _)) = lookup_anchor(root_cid, call_anc)
         {
             steps.push(CodeFlowStep {
                 path: c_path,
                 region: c_reg,
-                message: format!("Calls downstream helper from {c_qname}"),
-                nesting_level: depth,
-                kind: CodeFlowStepKind::Call,
+                message: format!("Receives tainted value in {c_qname}"),
+                nesting_level: 0,
+                kind: CodeFlowStepKind::Return,
             });
         }
-        depth += 1;
+    } else {
+        while let Some(callee_cid) = next_callee {
+            if cur_cid == sink_cid || depth >= 32 || !visited.insert(callee_cid) {
+                break;
+            }
+            if let Some(call_anc) = next_call
+                && let Some((c_path, c_qname, c_reg, _)) = lookup_anchor(cur_cid, call_anc)
+            {
+                steps.push(CodeFlowStep {
+                    path: c_path,
+                    region: c_reg,
+                    message: format!("Calls downstream helper from {c_qname}"),
+                    nesting_level: depth,
+                    kind: CodeFlowStepKind::Call,
+                });
+            }
+            depth += 1;
 
-        let mut deeper = (None, None);
-        if let Some(csum) = summaries.get(&callee_cid) {
-            for ((_, target), edge_cond) in &csum.edges {
-                if matches!(target, SummaryTarget::Sink(m, _, a) if *m == sink_model && *a == sink_anc)
-                    && edge_cond.via_callee.is_some()
-                {
-                    deeper = (edge_cond.via_call, edge_cond.via_callee);
-                    break;
+            let mut deeper = (None, None);
+            if callee_cid != sink_cid
+                && let Some(csum) = summaries.get(&callee_cid)
+            {
+                for ((_, target), edge_cond) in &csum.edges {
+                    if matches!(
+                        target,
+                        SummaryTarget::Sink(m, _, sc, a)
+                            if *m == sink_model && *sc == sink_cid && *a == sink_anc
+                    ) && edge_cond.via_callee.is_some()
+                    {
+                        deeper = (edge_cond.via_call, edge_cond.via_callee);
+                        break;
+                    }
                 }
             }
+            cur_cid = callee_cid;
+            next_call = deeper.0;
+            next_callee = deeper.1;
         }
-        // Only treat `callee_cid` as owning `sink_anc` when it is the leaf sink callable.
-        if deeper.1.is_none()
-            && let Some(found_sink) = lookup_anchor(callee_cid, sink_anc)
-        {
-            final_sink = Some(found_sink);
-        }
-        cur_cid = callee_cid;
-        next_call = deeper.0;
-        next_callee = deeper.1;
     }
 
+    let final_sink =
+        lookup_anchor(sink_cid, sink_anc).or_else(|| lookup_anchor(root_cid, sink_anc));
     let (sink_path, sink_qname, sink_reg, sink_tok) = final_sink.unwrap_or_else(|| {
         (
             root_path.clone(),

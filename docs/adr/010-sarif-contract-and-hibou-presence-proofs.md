@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §8
+Proposed (2026-12-07; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §8
 and aligns directly with [Hibou ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md),
 [ADR-034](https://github.com/hibouhq/hibou/blob/main/docs/adr/034-absence-is-not-resolution.md),
 [ADR-035](https://github.com/hibouhq/hibou/blob/main/docs/adr/035-bundled-scanners-and-coverage-policy.md), and
@@ -41,18 +41,23 @@ and `internal/presence` contract with **zero quirks**.
      `tool.driver.properties.engineBlake3`, composite `rulepackBlake3`, and ordered
      `rulepacks[]` (`{ ref, version, sha256, blake3 }` for each loaded pack — see
      [ADR-014 §4.2](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)).
-   - **Domain-prefixed compact `ruleId` + human `rule.name` slug:**
-     Every first-party `fouine` rule pairs a short, grep- and comment-friendly `rule.id`
-     with a descriptive kebab-case `rule.name` (matching the `gosec` / `ruff` pattern, and
-     **never** collapsing distinct rules onto a CWE number):
-     - `FJ001..` (Java), `FG001..` (Go), `FR001..` (Rust), `FT001..` (JS/TS), `FP001..`
-       (Python, Tier-2);
-     - `FK001..` (Kubernetes & Helm), `FH001..` (Terraform / HCL2), `FD001..` (Dockerfile);
-     - `FM001..` (Meta diagnostics, e.g., `FM001` `invalid-suppression`).
-     *(Un-slashed IDs belong exclusively to official `fouine-rules`; custom org packs,
-     repo-local `.fouine/rules/`, and imported OpenGrep packs use `<namespace>/<id>`
-     such as `acme/C001` or `local/check-tenant` so official ID growth can never collide
-     with custom rules — see [ADR-014 §4.2](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md).
+   - **Domain-prefixed Hibou `ruleId` (`H-<DOMAIN>-<NNN>`) + canonical `rule.name` slug ([ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)):**
+     Every first-party official rule pairs a compact, table- and comment-friendly `rule.id`
+     matching `^H-[A-Z][A-Z0-9]{1,7}-(?:00[1-9]|0[1-9][0-9]|[1-9][0-9]{2,3})$` with a
+     domain-free kebab-case `rule.name` slug (**never** encoding CWE numbers or mode
+     letters in `rule.id`, and allocating ordinals monotonically per closed domain):
+     - **Code:** `H-JAVA-001..`, `H-GO-001..`, `H-RUST-001..`, `H-TS-001..`, `H-PY-001..`,
+       `H-CS-001..`, `H-KT-001..`, `H-PHP-001..`, `H-CPP-001..`, `H-RB-001..`;
+     - **IaC:** `H-K8S-001..` (Kubernetes & Helm), `H-TF-001..` (Terraform / HCL2),
+       `H-DOCKER-001..` (Dockerfile);
+     - **Secrets & Engine Meta:** `H-SEC-001..` (`hibou-pat` & normalized credential catalog),
+       `H-META-001..` (Meta diagnostics, e.g., `H-META-001` `invalid-suppression`).
+     See [ADR-016 §1–§2](016-rule-identity-naming-spec-and-unified-suppressions.md) for the
+     normative closed domain registry, canonical slug vocabulary, and retirement rules.
+     *(Un-slashed `H-<DOMAIN>-<NNN>` IDs belong exclusively to official `hibouhq/fouine-rules`;
+     custom org packs, repo-local `.fouine/rules/`, and imported OpenGrep packs use
+     `<namespace>/<id>` such as `acme/C001` or `local/check-tenant` so official ID growth can
+     never collide with custom rules — see [ADR-014 §4.2](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md).
      Both `tool.driver.rules[].id` and `results[].ruleId` emit the exact full string
      `"acme/C001"` so `hibou/internal/sarif/parser.go` `ruleIDMatches` and
      `hibou/internal/lsp/directives.go` `safeRuleID` resolve CWEs and `#nosec` quick-fixes
@@ -69,44 +74,46 @@ and `internal/presence` contract with **zero quirks**.
      2. **SARIF Tags (`rule.properties.tags[]`):** Anchored `"external/cwe/cwe-89"` and
         `"CWE-89"` tags for GitHub Code Scanning and third-party SARIF tools;
      3. **Developer Surfaces (CLI, JSON, `fouine lsp`):** Displays `[CWE-89]` alongside
-        severity, compact ID (`FJ089`), and slug (`jdbc-sqli-concat`) in terminal output
-        and IDE hovers with a direct MITRE reference link.
+        severity, compact ID (`H-JAVA-001`), and slug (`sql-injection`) in terminal output
+        and IDE hovers with a direct MITRE reference link ([ADR-016 §6](016-rule-identity-naming-spec-and-unified-suppressions.md)).
 3. **Repo-Relative Forward-Slash Paths:** Every `artifactLocation.uri` is normalized
    repo-relative (`src/main/java/com/acme/Dao.java`, `uriBaseId: "%SRCROOT%"`), never
    `file:///` absolute paths or source-root-stripped paths.
 
 ### 2. `gosec`-Style In-Source Suppressions (`#nosec` + `fouine:disable`) with Mandatory Justification ([Hibou ADR-026](https://github.com/hibouhq/hibou/blob/main/docs/adr/026-in-source-suppression-directives.md))
 
-1. **Dual Canonical Native Directives** (placed on the finding line or immediately
-   preceding comment line, mirroring `gosec`'s exact two native forms):
-   - **Primary (`#nosec` / `nosec`):**
+1. **Unified In-Source Directives Across SAST, IaC & Secrets (`#nosec` + `fouine:disable` / `fouine:ignore`):**
+   Placed on the finding line or immediately preceding comment line (parsed uniformly by
+   `fouine-core::suppression` across SAST, IaC, and Secrets — see [ADR-016 §5](016-rule-identity-naming-spec-and-unified-suppressions.md)):
+   - **Primary (`#nosec` / `nosec`, `gosec`-style):**
      ```go
-     // #nosec FJ089 -- table name comes from internal compile-time enum
-     // #nosec G204 FG004 -- fixed program names, arguments built by caller
+     // #nosec H-JAVA-001 -- table name comes from internal compile-time enum
+     // #nosec G204 H-GO-002 -- fixed program names, arguments built by caller
      ```
      ```yaml
-     # nosec FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+     # nosec H-K8S-001 -- eBPF node agent DaemonSet requires CAP_BPF
      ```
-     *(In `#`-comment languages such as YAML, Helm, HCL, Dockerfile, and Python, both
+     *(In `#`-comment languages such as YAML, Helm, HCL, Dockerfile, Python, and Ruby, both
      `# nosec <ID…> -- <reason>` and `# #nosec <ID…> -- <reason>` are accepted so authors
      never have to write a redundant double `#`.)*
-   - **Explicit Tool-Scoped Form (`fouine:disable`):**
+   - **Explicit Tool-Scoped Forms (`fouine:disable` and accepted synonym `fouine:ignore`):**
      ```java
-     // fouine:disable FJ089 FJ090 -- legacy report query validated by allowlist enum
+     // fouine:disable H-JAVA-001 H-JAVA-002 -- legacy report query validated by allowlist enum
      ```
      ```yaml
-     # fouine:disable FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+     # fouine:disable H-K8S-001 -- eBPF node agent DaemonSet requires CAP_BPF
      ```
-     Used when another `#nosec`-consuming tool on the same line requires separate scoping.
-   - **Grammar:** `(?:(?:#\s*)?nosec|fouine:disable)\s+<rule_id_ws_list>\s+--\s+<non_empty_justification>`
+     Used when another `#nosec`-consuming tool on the same line requires separate scoping;
+     `fouine:ignore <ID…> -- <reason>` is parsed identically (requiring explicit rule IDs).
+   - **Grammar:** `(?:(?:#\s*)?nosec|fouine:(?:disable|ignore))\s+<rule_id_ws_list>\s+--\s+<non_empty_justification>`
    - **Seamless Co-existence with `gosec` / `bandit`:** Whitespace-separated rule IDs
      from other scanners (`G204`, `B602`) on a shared `#nosec` line are silently ignored
-     by `fouine`, while unknown **`F*`-prefixed** typos (e.g., `FJ999`), bare `#nosec`
-     without rule IDs, or CWE wildcards emit `FM001` (`invalid-suppression`) naming the
-     exact rule ID(s) that fired on that line.
+     by `fouine`, while unknown **`H-`-prefixed** typos (e.g., `H-JAVA-999`, `H-GO-1`),
+     bare `#nosec` without rule IDs, or CWE wildcards emit `H-META-001` (`invalid-suppression`)
+     naming the exact rule ID(s) that fired on that line.
    - **Mandatory justification:** Under default policy (`--require-justification=true`),
      a directive missing `-- <reason>` **does not suppress** a `fouine` finding and emits
-     `FM001` explaining why; under `--require-justification=warn`, it suppresses with an
+     `H-META-001` explaining why; under `--require-justification=warn`, it suppresses with an
      empty justification.
 2. **Migration Compatibility Aliases (Opt-In / Configurable):**
    - Recognizes `// eslint-disable-next-line <id> -- <reason>` and `// noopengrep: <id>` /

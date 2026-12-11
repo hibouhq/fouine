@@ -1,0 +1,101 @@
+rules:
+  - id: H-TS-010
+    name: new-function-eval
+    languages: [ts]
+    severity: ERROR
+    message: Dynamic code execution via new Function() (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern: new Function(...)
+  - id: H-TS-011
+    name: tls-skip-verify
+    languages: [ts]
+    severity: ERROR
+    message: "TLS certificate verification disabled via rejectUnauthorized: false (CWE-295)."
+    metadata:
+      cwe: CWE-295
+    pattern: "rejectUnauthorized: false"
+  - id: H-TS-012
+    name: node-tls-reject-unauthorized-zero
+    languages: [ts]
+    severity: ERROR
+    message: Global Node.js TLS certificate verification disabled via NODE_TLS_REJECT_UNAUTHORIZED = "0" (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+  - id: H-TS-013
+    name: react-unsafe-html
+    languages: [ts]
+    severity: WARNING
+    message: React dangerouslySetInnerHTML bypasses DOM XSS auto-escaping (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern: "dangerouslySetInnerHTML"
+  - id: H-TS-014
+    name: document-write-xss
+    languages: [ts]
+    severity: WARNING
+    message: Direct DOM injection via document.write() (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern: document.write($X)
+  - id: H-TS-015
+    name: weak-hash
+    languages: [ts]
+    severity: WARNING
+    message: Weak cryptographic hash algorithm (MD5/SHA-1) in crypto.createHash (CWE-328).
+    metadata:
+      cwe: CWE-328
+    patterns:
+      - pattern: crypto.createHash($ALG)
+      - metavariable-regex:
+          metavariable: $ALG
+          regex: "(?i)^(md5|sha1|sha-1)$"
+  - id: H-TS-016
+    name: weak-cipher
+    languages: [ts]
+    severity: ERROR
+    message: Deprecated crypto.createCipher() derives weak keys without IV/salt; use createCipheriv() (CWE-327).
+    metadata:
+      cwe: CWE-327
+    pattern: crypto.createCipher($ALG, $KEY)
+  - id: H-TS-017
+    name: jwt-unverified
+    languages: [ts]
+    severity: WARNING
+    message: jwt.decode() parses JWT payload without verifying cryptographic signature; use jwt.verify() (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: jwt.decode($TOK)
+  - id: H-TS-018
+    name: jwt-none-alg
+    languages: [ts]
+    severity: ERROR
+    message: JWT verification permits unsigned 'none' algorithm (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern: 'algorithms: ["none"]'
+  - id: H-TS-019
+    name: child-process-shell-true
+    languages: [ts]
+    severity: ERROR
+    message: "child_process spawn/execFile invoked with shell: true enabling command injection (CWE-78)."
+    metadata:
+      cwe: CWE-78
+    pattern: "shell: true"
+  - id: H-TS-020
+    name: cors-wildcard
+    languages: [ts]
+    severity: WARNING
+    message: Permissive CORS origin "*" allows arbitrary cross-origin requests (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: 'cors({ origin: "*" })'
+  - id: H-TS-021
+    name: cookie-insecure
+    languages: [ts]
+    severity: WARNING
+    message: "Session/auth cookie explicitly sets httpOnly: false (CWE-614)."
+    metadata:
+      cwe: CWE-614
+    pattern: "httpOnly: false"

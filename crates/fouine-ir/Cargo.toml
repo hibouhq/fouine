@@ -6,9 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 fouine-core.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

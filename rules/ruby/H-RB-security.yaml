@@ -1,0 +1,33 @@
+rules:
+  - id: H-RB-001
+    name: code-injection
+    languages: [ruby]
+    severity: ERROR
+    message: Dynamic Ruby eval() invocation can lead to arbitrary code execution (CWE-94).
+    metadata:
+      cwe: CWE-94
+    pattern: eval(...)
+  - id: H-RB-002
+    name: unsafe-yaml-load
+    languages: [ruby]
+    severity: ERROR
+    message: YAML.load() deserializes arbitrary Ruby objects; use YAML.safe_load() instead (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: YAML.load(...)
+  - id: H-RB-003
+    name: marshal-unsafe-load
+    languages: [ruby]
+    severity: ERROR
+    message: Marshal.load() executes arbitrary object deserialization gadgets (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: Marshal.load(...)
+  - id: H-RB-004
+    name: open-uri-command-pipe
+    languages: [ruby]
+    severity: WARNING
+    message: Kernel.open() with untrusted input executes shell commands when prefixed with '|'; use File.open (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern: Kernel.open(...)

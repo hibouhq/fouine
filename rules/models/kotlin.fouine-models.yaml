@@ -1,0 +1,75 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: kotlin-core-spring-ktor
+languages: [kotlin]
+
+param_sources:
+  - category: http-input
+    endpoint_annotations:
+      - RestController
+      - Controller
+      - GetMapping
+      - PostMapping
+      - PutMapping
+      - DeleteMapping
+      - RequestMapping
+    param_annotations:
+      - RequestParam
+      - PathVariable
+      - RequestBody
+      - RequestHeader
+      - CookieValue
+    unannotated_types_on_endpoint:
+      - String
+
+sources:
+  - category: http-input
+    method_names: [getParameter, getHeader, getQueryString, getCookies]
+    member_prefixes: [call.parameters, call.request.queryParameters, call.request.headers]
+  - category: env-or-cli
+    call_equals: [System.getenv, System.getProperty, readLine, readln]
+
+sanitizers:
+  - category: int-parse
+    method_names: [toInt, toIntOrNull, toLong, toLongOrNull, toDouble, toBoolean]
+  - category: path-clean
+    call_equals: [Paths.get]
+    method_names: [getFileName, normalize]
+  - category: html-escape
+    method_names: [escapeHtml, escapeHtml4, htmlEscape, encodeForHTML]
+
+propagators:
+  - method_names: [trim, lowercase, uppercase, substring, replace, toString]
+  - method_names: [append, add, put]
+    from_arg: 0
+    to_receiver: true
+  - call_equals: [String.format]
+    from_arg: 0
+
+sinks:
+  - category: sql-exec
+    method_names: [executeQuery, executeUpdate, createNativeQuery, queryForList, queryForObject]
+    arg_slot: 0
+  - category: sql-exec
+    method_names: [execute]
+    receiver_types: [Statement, PreparedStatement, CallableStatement, JdbcTemplate]
+    arg_slot: 0
+  - category: cmd-exec
+    method_names: [exec]
+    arg_slot: 0
+  - category: cmd-exec
+    call_equals: [ProcessBuilder]
+    scan_all_args: true
+  - category: path-traversal
+    call_equals: [File, Files.readString, Files.readAllBytes, Files.writeString, Files.newInputStream]
+    arg_slot: 0
+  - category: ssrf-http
+    call_equals: [URL]
+    method_names: [openConnection, openStream]
+    arg_slot: 0
+  - category: open-redirect
+    method_names: [sendRedirect, respondRedirect]
+    arg_slot: 0
+  - category: deserialization
+    method_names: [readObject, readUnshared]
+    arg_slot: 0

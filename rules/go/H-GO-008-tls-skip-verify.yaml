@@ -1,0 +1,9 @@
+rules:
+  - id: H-GO-008
+    name: tls-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: TLS certificate verification disabled via InsecureSkipVerify (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: "InsecureSkipVerify: true"

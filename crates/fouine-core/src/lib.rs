@@ -10,11 +10,19 @@ pub mod suppression;
 pub use fuel::{DiagnosticCode, FuelCounter, FuelLimits, SkipReason};
 pub use suppression::{
     SuppressionKind, SuppressionParseOutcome, SuppressionPolicy, SuppressionRecord,
-    extract_suppressions,
+    contains_suppression_hint, extract_suppressions,
 };
 
 pub type DetMap<K, V> = std::collections::BTreeMap<K, V>;
 pub type DetSet<T> = std::collections::BTreeSet<T>;
+
+/// Compile-time engine version (`FOUINE_VERSION` in tagged CI releases, `"0.0.0-dev"` locally).
+pub const ENGINE_VERSION: &str = env!("FOUINE_ENGINE_VERSION");
+
+/// Returns `true` for untagged local development builds (`"0.0.0-dev"`).
+pub fn is_dev_engine_version(version: &str) -> bool {
+    version.trim() == "0.0.0-dev"
+}
 
 macro_rules! u32_id_type {
     ($name:ident) => {
@@ -101,7 +109,13 @@ impl SymbolId {
     }
 }
 
-/// Compact prefixed rule identifier (e.g. `FJ089`, `FK001`, `FM001`) or external OpenGrep ID.
+/// Canonical closed domain registry for official `H-<DOMAIN>-<NNN>` rule IDs (`ADR-016 §1.2`).
+pub const OFFICIAL_DOMAINS: &[&str] = &[
+    "JAVA", "GO", "RUST", "TS", "PY", "CS", "KT", "PHP", "CPP", "RB", "K8S", "TF", "DOCKER", "SEC",
+    "META",
+];
+
+/// Compact Hibou rule identifier (e.g. `H-JAVA-001`, `H-K8S-001`, `H-SEC-001`, `H-META-001`) or external `<owner>/<id>`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RuleId(pub String);
@@ -115,16 +129,49 @@ impl RuleId {
         &self.0
     }
 
-    /// Returns true if this ID uses fouine's compact domain-prefixed scheme (`F[JGRTPKHDM]\d{3,}`).
-    pub fn is_fouine_prefixed(id: &str) -> bool {
-        let bytes = id.as_bytes();
-        if bytes.len() < 4 || bytes[0] != b'F' {
-            return false;
+    /// Splits a well-formed official `H-<DOMAIN>-<NNN>` ID into `(domain, ordinal)` (`ADR-016 §1.1`).
+    ///
+    /// Matches `^H-[A-Z][A-Z0-9]{1,7}-(?:00[1-9]|0[1-9][0-9]|[1-9][0-9]{2,3})$`.
+    pub fn parse_hibou_official(id: &str) -> Option<(&str, &str)> {
+        let rest = id.strip_prefix("H-")?;
+        let (domain, ordinal) = rest.split_once('-')?;
+        if !(2..=8).contains(&domain.len()) {
+            return None;
         }
-        matches!(
-            bytes[1],
-            b'J' | b'G' | b'R' | b'T' | b'P' | b'K' | b'H' | b'D' | b'M'
-        ) && bytes[2..].iter().all(|b| b.is_ascii_digit())
+        let dbytes = domain.as_bytes();
+        if !dbytes[0].is_ascii_uppercase()
+            || !dbytes
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return None;
+        }
+        let obytes = ordinal.as_bytes();
+        if !(3..=4).contains(&obytes.len()) || !obytes.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if obytes.len() == 3 && ordinal == "000" {
+            return None;
+        }
+        if obytes.len() == 4 && obytes[0] == b'0' {
+            return None;
+        }
+        Some((domain, ordinal))
+    }
+
+    /// Returns true if this ID matches the official `H-<DOMAIN>-<NNN>` grammar (`ADR-016 §1.1`).
+    pub fn is_hibou_official(id: &str) -> bool {
+        Self::parse_hibou_official(id).is_some()
+    }
+
+    /// Returns the uppercase `<DOMAIN>` segment if `id` is a valid `H-<DOMAIN>-<NNN>` ID.
+    pub fn hibou_domain(id: &str) -> Option<&str> {
+        Self::parse_hibou_official(id).map(|(domain, _)| domain)
+    }
+
+    /// Returns true if a token looks like a malformed attempt at a `H-*` Hibou rule ID (`H-GO-1`, `H-JVA-001`).
+    pub fn looks_like_hibou_typo(tok: &str) -> bool {
+        tok.starts_with("H-") && tok.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
     }
 }
 
@@ -230,7 +277,29 @@ impl std::error::Error for RepoPathError {}
 #[serde(transparent)]
 pub struct ContentDigest([u8; 32]);
 
+pub struct DigestHasher {
+    hasher: blake3::Hasher,
+}
+
+impl DigestHasher {
+    pub fn update_part(&mut self, part: &[u8]) {
+        self.hasher.update(&(part.len() as u64).to_be_bytes());
+        self.hasher.update(part);
+    }
+
+    pub fn finalize(self) -> ContentDigest {
+        ContentDigest(*self.hasher.finalize().as_bytes())
+    }
+}
+
 impl ContentDigest {
+    pub fn hasher(domain: &str) -> DigestHasher {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(domain.len() as u64).to_be_bytes());
+        hasher.update(domain.as_bytes());
+        DigestHasher { hasher }
+    }
+
     pub fn hash(domain: &str, parts: &[&[u8]]) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&(domain.len() as u64).to_be_bytes());

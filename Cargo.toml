@@ -7,9 +7,14 @@ members = [
     "crates/fouine-core",
     "crates/fouine-iac",
     "crates/fouine-ir",
+    "crates/fouine-lang-cpp",
+    "crates/fouine-lang-csharp",
     "crates/fouine-lang-go",
     "crates/fouine-lang-java",
+    "crates/fouine-lang-kotlin",
+    "crates/fouine-lang-php",
     "crates/fouine-lang-python",
+    "crates/fouine-lang-ruby",
     "crates/fouine-lang-rust",
     "crates/fouine-lang-ts",
     "crates/fouine-lsp",
@@ -23,7 +28,7 @@ default-members = ["crates/fouine-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.0-dev"
 edition = "2024"
 rust-version = "1.85"
 license = "MPL-2.0"
@@ -43,9 +48,14 @@ serde_json = "1"
 serde-saphyr = "3.0"
 sha2 = { version = "0.11", default-features = false }
 tree-sitter = "0.24"
+tree-sitter-c-sharp = "=0.23.1"
+tree-sitter-cpp = "0.23"
 tree-sitter-go = "0.23"
 tree-sitter-java = "0.23"
+tree-sitter-kotlin-ng = "1.1"
+tree-sitter-php = "0.23"
 tree-sitter-python = "0.23"
+tree-sitter-ruby = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
 ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
@@ -59,6 +69,11 @@ fouine-lang-go = { path = "crates/fouine-lang-go" }
 fouine-lang-rust = { path = "crates/fouine-lang-rust" }
 fouine-lang-ts = { path = "crates/fouine-lang-ts" }
 fouine-lang-python = { path = "crates/fouine-lang-python" }
+fouine-lang-csharp = { path = "crates/fouine-lang-csharp" }
+fouine-lang-kotlin = { path = "crates/fouine-lang-kotlin" }
+fouine-lang-php = { path = "crates/fouine-lang-php" }
+fouine-lang-cpp = { path = "crates/fouine-lang-cpp" }
+fouine-lang-ruby = { path = "crates/fouine-lang-ruby" }
 fouine-iac = { path = "crates/fouine-iac" }
 fouine-cache = { path = "crates/fouine-cache" }
 fouine-sarif = { path = "crates/fouine-sarif" }

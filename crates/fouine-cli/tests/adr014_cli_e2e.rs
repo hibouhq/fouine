@@ -41,7 +41,7 @@ fn fouine_yaml_ignores_expiry_repo_rules_and_managed_multi_target_e2e() {
     fs::create_dir_all(ws.join("ignored")).unwrap();
     fs::create_dir_all(ws.join(".fouine/rules")).unwrap();
 
-    // Vulnerable SQLi in mod_a (FJ089) + custom rule trigger in mod_b + excluded file in ignored/
+    // Vulnerable SQLi in mod_a (H-JAVA-001) + custom rule trigger in mod_b + excluded file in ignored/
     fs::write(
         ws.join("mod_a/App.java"),
         r#"@RestController
@@ -78,7 +78,7 @@ public class Skip {
     .unwrap();
 
     // Additive repo-local rule under `.fouine/rules/` (un-slashed ID auto-prefixed to `local/CORP01`)
-    // plus a colliding rule that cannot overwrite official `FJ089`.
+    // plus a colliding rule that cannot overwrite official `H-JAVA-001`.
     fs::write(
         ws.join(".fouine/rules/corp.yaml"),
         r#"rules:
@@ -93,7 +93,7 @@ public class Skip {
     )
     .unwrap();
 
-    // Repo `.fouine.yaml` excluding `ignored/**` and ignoring FJ089 until 2026-12-31
+    // Repo `.fouine.yaml` excluding `ignored/**` and ignoring H-JAVA-001 until 2026-12-31
     fs::write(
         ws.join(".fouine.yaml"),
         r#"apiVersion: fouine.hibou.dev/v1
@@ -107,7 +107,7 @@ scan:
     - "ignored/**"
 
 ignore:
-  - id: FJ089
+  - id: H-JAVA-001
     reason: "temporarily accepted while migrating to PreparedStatement"
     paths: ["mod_a/**"]
     expires: "2026-12-31"
@@ -115,7 +115,7 @@ ignore:
     )
     .unwrap();
 
-    // 1. Standalone scan BEFORE expiry: FJ089 is externally suppressed, `local/CORP01` fires, `ignored/` skipped!
+    // 1. Standalone scan BEFORE expiry: H-JAVA-001 is externally suppressed, `local/CORP01` fires, `ignored/` skipped!
     let sarif_standalone = ws.join("standalone.sarif");
     let out1 = Command::new(fouine_bin())
         .args([
@@ -147,8 +147,8 @@ ignore:
     );
     let fj089_1 = results1
         .iter()
-        .find(|r| r["ruleId"] == "FJ089")
-        .expect("FJ089 emitted in SARIF even when ignored");
+        .find(|r| r["ruleId"] == "H-JAVA-001")
+        .expect("H-JAVA-001 emitted in SARIF even when ignored");
     assert_eq!(fj089_1["suppressions"][0]["kind"], "external");
     assert_eq!(
         fj089_1["suppressions"][0]["justification"],
@@ -163,7 +163,7 @@ ignore:
         "ignored/**"
     );
 
-    // 2. Standalone scan AFTER expiry (`2027-01-01`): FJ089 suppression expires automatically!
+    // 2. Standalone scan AFTER expiry (`2027-01-01`): H-JAVA-001 suppression expires automatically!
     let sarif_expired = ws.join("expired.sarif");
     let out2 = Command::new(fouine_bin())
         .args([
@@ -183,15 +183,15 @@ ignore:
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["ruleId"] == "FJ089")
+        .find(|r| r["ruleId"] == "H-JAVA-001")
         .unwrap();
     assert!(
         fj089_2.get("suppressions").is_none(),
-        "expired ignore entry must no longer suppress FJ089"
+        "expired ignore entry must no longer suppress H-JAVA-001"
     );
 
     // 3. Hibou `--managed` mode with multi-target `-- mod_a mod_b` + `--exclude=ignored/**`:
-    //    ignores `.fouine.yaml`'s `ignore:` (FJ089 stays active!) and emits `fouine.info.managed_config_ignored` at level `note`!
+    //    ignores `.fouine.yaml`'s `ignore:` (H-JAVA-001 stays active!) and emits `fouine.info.managed_config_ignored` at level `note`!
     let sarif_managed = ws.join("managed.sarif");
     let out3 = Command::new(fouine_bin())
         .current_dir(&ws)
@@ -220,7 +220,7 @@ ignore:
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["ruleId"] == "FJ089")
+        .find(|r| r["ruleId"] == "H-JAVA-001")
         .unwrap();
     assert!(
         fj089_3.get("suppressions").is_none(),
@@ -567,14 +567,14 @@ fn oci_push_upgrade_major_minor_pull_diff_impact_and_show_e2e() {
     );
     assert!(!scan_2_out.contains("acme/R001"), "R001 removed in v2.0.0");
 
-    // 4. `fouine rules show FJ089` prints exact YAML source from embedded default.rpack!
+    // 4. `fouine rules show H-JAVA-001` prints exact YAML source from embedded default.rpack!
     let show = Command::new(fouine_bin())
-        .args(["rules", "show", "FJ089"])
+        .args(["rules", "show", "H-JAVA-001"])
         .output()
         .unwrap();
     assert!(show.status.success());
     let show_out = String::from_utf8_lossy(&show.stdout);
-    assert!(show_out.contains("jdbc-sqli-concat") && show_out.contains("CWE-89"));
+    assert!(show_out.contains("sql-injection") && show_out.contains("CWE-89"));
 
     // 5. Namespace anti-spoofing check: pushing acme/R002 under `mallory/evil` must fail pull!
     let push_evil = Command::new(fouine_bin())

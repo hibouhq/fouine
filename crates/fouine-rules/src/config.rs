@@ -8,7 +8,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use fouine_core::DiagnosticCode;
+use fouine_core::{DetSet, DiagnosticCode, OFFICIAL_DOMAINS, RuleId};
+use fouine_ir::LanguageId;
 use fouine_taint::{Finding, FindingSeverity, InSourceSuppression};
 
 use crate::{CompiledRulePack, RuleCompileError};
@@ -270,43 +271,385 @@ impl OciPackRef {
     }
 }
 
-/// Validates Docker-Hub-style rule ID namespaces (`ADR-014 §4.2`):
-/// - `expected_ns == None` (official `hibouhq/fouine-rules`): all rule IDs must be un-slashed.
-/// - `expected_ns == Some(ns)` (external GitHub/GitLab/Codeberg/Forgejo/Artifactory pack):
-///   every rule ID must start with `<ns>/` (preventing cross-owner namespace spoofing!).
+fn self_domain_prefixes(domain: &str) -> &'static [&'static str] {
+    match domain {
+        "JAVA" => &["java-"],
+        "GO" => &["go-"],
+        "RUST" => &["rust-", "rs-"],
+        "TS" => &["ts-", "js-", "typescript-", "javascript-"],
+        "PY" => &["py-", "python-"],
+        "CS" => &["cs-", "csharp-"],
+        "KT" => &["kt-", "kotlin-"],
+        "PHP" => &["php-"],
+        "CPP" => &["cpp-", "c-"],
+        "RB" => &["rb-", "ruby-"],
+        "K8S" => &["k8s-", "kubernetes-", "helm-"],
+        "TF" => &["tf-", "terraform-", "hcl-"],
+        "DOCKER" => &["docker-", "dockerfile-"],
+        "SEC" => &["sec-", "secret-", "secrets-"],
+        "META" => &["meta-"],
+        _ => &[],
+    }
+}
+
+fn language_matches_domain(domain: &str, langs: &[LanguageId]) -> bool {
+    if langs.is_empty() {
+        return false;
+    }
+    match domain {
+        "JAVA" => langs == [LanguageId::Java],
+        "GO" => langs == [LanguageId::Go],
+        "RUST" => langs == [LanguageId::Rust],
+        "TS" => langs == [LanguageId::TypeScript],
+        "PY" => langs == [LanguageId::Python],
+        "CS" => langs == [LanguageId::CSharp],
+        "KT" => langs == [LanguageId::Kotlin],
+        "PHP" => langs == [LanguageId::Php],
+        "CPP" => langs == [LanguageId::Cpp],
+        "RB" => langs == [LanguageId::Ruby],
+        "K8S" => langs
+            .iter()
+            .all(|l| matches!(l, LanguageId::Kubernetes | LanguageId::Helm)),
+        "TF" => langs == [LanguageId::Terraform],
+        "DOCKER" => langs == [LanguageId::Dockerfile],
+        "META" => !langs.contains(&LanguageId::Unknown),
+        _ => false,
+    }
+}
+
+fn is_valid_kebab_slug(name: &str) -> bool {
+    if !(3..=64).contains(&name.len()) {
+        return false;
+    }
+    let b = name.as_bytes();
+    if !b[0].is_ascii_lowercase() && !b[0].is_ascii_digit() {
+        return false;
+    }
+    if !b[b.len() - 1].is_ascii_lowercase() && !b[b.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    !name.contains("--")
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn is_valid_external_id(id: &str) -> bool {
+    let Some((owner, rest)) = id.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || rest.is_empty() || id.contains(':') {
+        return false;
+    }
+    let owner_ok = owner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let rest_ok = rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    owner_ok && rest_ok
+}
+
+fn validate_official_name(
+    domain: &str,
+    name: &str,
+    id: &str,
+    source: &str,
+) -> Result<(), RuleCompileError> {
+    if !is_valid_kebab_slug(name) {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleInvalidName,
+            source: source.to_string(),
+            message: format!(
+                "official rule `{id}` has invalid name `{name}`: must be 3..=64 char lowercase kebab-case"
+            ),
+        });
+    }
+    if self_domain_prefixes(domain)
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleInvalidName,
+            source: source.to_string(),
+            message: format!(
+                "official rule `{id}` name `{name}` must not repeat its own `{domain}` domain prefix"
+            ),
+        });
+    }
+    if domain == "SEC"
+        && (name.starts_with("betterleaks-")
+            || name.starts_with("kingfisher-")
+            || name.starts_with("veles-"))
+    {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleInvalidName,
+            source: source.to_string(),
+            message: format!(
+                "official secret rule `{id}` name `{name}` must not leak upstream vendor prefixes"
+            ),
+        });
+    }
+    for tok in name.split('-') {
+        let is_cwe_tok = tok == "cwe"
+            || (tok.starts_with("cwe")
+                && tok.len() > 3
+                && tok[3..].bytes().all(|b| b.is_ascii_digit()));
+        if is_cwe_tok
+            || matches!(
+                tok,
+                "cst"
+                    | "taint"
+                    | "typestate"
+                    | "ast"
+                    | "flowir"
+                    | "searchrule"
+                    | "taintrule"
+                    | "graphrule"
+            )
+        {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleInvalidName,
+                source: source.to_string(),
+                message: format!(
+                    "official rule `{id}` name `{name}` must not embed CWE or engine-mode token `{tok}`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates rule IDs, namespaces, domain bindings, and naming rules (`ADR-014 §4.2`, `ADR-016 §1–§3, §7`):
+/// - `expected_ns == None` (official `hibouhq/fouine-rules`): enforces `H-<DOMAIN>-<NNN>` grammar,
+///   active `<DOMAIN>` registry, domain<->language parity, and kebab-case domain-free `name` slugs across
+///   both `pack.rules` and `pack.secret_rules`.
+/// - `expected_ns == Some(ns)` (external OCI pack): enforces `<ns>/` anti-spoofing prefix and valid characters
+///   with zero `:`.
 pub fn validate_pack_namespaces(
     pack: &CompiledRulePack,
     expected_ns: Option<&str>,
 ) -> Result<(), RuleCompileError> {
-    for rule in &pack.rules {
-        let id = rule.id.as_str();
-        match expected_ns {
-            None => {
-                if id.contains('/') {
+    validate_pack_namespaces_with_retired(pack, expected_ns, None)
+}
+
+/// Same as `validate_pack_namespaces`, additionally rejecting any `id` present in `retired_ids`.
+pub fn validate_pack_namespaces_with_retired(
+    pack: &CompiledRulePack,
+    expected_ns: Option<&str>,
+    retired_ids: Option<&DetSet<String>>,
+) -> Result<(), RuleCompileError> {
+    let mut seen_ids: DetSet<&str> = DetSet::new();
+    let mut seen_names: DetSet<(&str, &str)> = DetSet::new();
+
+    match expected_ns {
+        None => {
+            for rule in &pack.rules {
+                let id = rule.id.as_str();
+                if retired_ids.is_some_and(|r| r.contains(id)) {
                     return Err(RuleCompileError {
-                        code: DiagnosticCode::RuleNamespaceMismatch,
+                        code: DiagnosticCode::RuleRetiredId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("official rule `{id}` reuses a retired rule ID"),
+                    });
+                }
+                if !seen_ids.insert(id) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDuplicateId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("duplicate official rule ID `{id}`"),
+                    });
+                }
+                let Some(domain) = RuleId::hibou_domain(id) else {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidId,
                         source: pack.bundle_version.clone(),
                         message: format!(
-                            "official rulepack rule `{id}` must not contain a namespace slash"
+                            "official rule `{id}` must match `H-<DOMAIN>-<NNN>` (3-4 digits, non-zero)"
+                        ),
+                    });
+                };
+                if !OFFICIAL_DOMAINS.contains(&domain) || domain == "SEC" {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidId,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "official rule `{id}` uses unregistered or mismatched domain `{domain}`"
+                        ),
+                    });
+                }
+                if !language_matches_domain(domain, &rule.languages) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDomainMismatch,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "official rule `{id}` domain `{domain}` does not match languages {:?}",
+                            rule.languages
+                        ),
+                    });
+                }
+                validate_official_name(domain, &rule.name, id, &pack.bundle_version)?;
+                if rule.message.trim().is_empty() {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidName,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "official secret rule `{id}` must declare a non-empty `message` prose description"
+                        ),
+                    });
+                }
+                if !seen_names.insert((domain, rule.name.as_str())) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDuplicateName,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "duplicate official rule name `{}` in domain `{domain}`",
+                            rule.name
                         ),
                     });
                 }
             }
-            Some(ns) => {
-                let prefix = format!("{ns}/");
+            for rule in &pack.secret_rules {
+                let id = rule.id.as_str();
+                if retired_ids.is_some_and(|r| r.contains(id)) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleRetiredId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("official secret rule `{id}` reuses a retired rule ID"),
+                    });
+                }
+                if !seen_ids.insert(id) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDuplicateId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("duplicate official secret rule ID `{id}`"),
+                    });
+                }
+                let Some(domain) = RuleId::hibou_domain(id) else {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("official secret rule `{id}` must match `H-SEC-<NNN>`"),
+                    });
+                };
+                if domain != "SEC" {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDomainMismatch,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "secret rule `{id}` must use domain `SEC`, got `{domain}`"
+                        ),
+                    });
+                }
+                validate_official_name(domain, &rule.name, id, &pack.bundle_version)?;
+                if rule.message.trim().is_empty() {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidName,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "official secret rule `{id}` must declare a non-empty `message` prose description"
+                        ),
+                    });
+                }
+                if !seen_names.insert((domain, rule.name.as_str())) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDuplicateName,
+                        source: pack.bundle_version.clone(),
+                        message: format!(
+                            "duplicate official secret rule name `{}` in domain `SEC`",
+                            rule.name
+                        ),
+                    });
+                }
+            }
+        }
+        Some(ns) => {
+            let prefix = format!("{ns}/");
+            for id in pack
+                .rules
+                .iter()
+                .map(|r| r.id.as_str())
+                .chain(pack.secret_rules.iter().map(|r| r.id.as_str()))
+            {
+                if !seen_ids.insert(id) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleDuplicateId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("duplicate external rule ID `{id}`"),
+                    });
+                }
                 if !id.starts_with(&prefix) {
                     return Err(RuleCompileError {
                         code: DiagnosticCode::RuleNamespaceMismatch,
                         source: pack.bundle_version.clone(),
                         message: format!(
-                            "external rule `{id}` violates expected owner namespace `{ns}/` (anti-spoofing check; use `as:` alias for bucketed private registries)"
+                            "external rule `{id}` does not match expected owner namespace `{ns}/` (anti-spoofing check; use `as:` alias for bucketed private registries)"
                         ),
+                    });
+                }
+                if !is_valid_external_id(id) {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleInvalidId,
+                        source: pack.bundle_version.clone(),
+                        message: format!("external rule `{id}` contains invalid characters or ':'"),
                     });
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Parses an optional post-GA `RETIRED.yaml` (`kind: RetiredRules`) manifest (`ADR-016 §1.3, §7`).
+pub fn parse_retired_rules_yaml(
+    source_label: &str,
+    raw: &str,
+) -> Result<DetSet<String>, RuleCompileError> {
+    let val: serde_json::Value = serde_saphyr::from_str(raw).map_err(|e| RuleCompileError {
+        code: DiagnosticCode::RuleUnsupportedOp,
+        source: source_label.to_string(),
+        message: format!("invalid RETIRED.yaml YAML: {e}"),
+    })?;
+    if let Some(kind) = val.get("kind").and_then(|v| v.as_str())
+        && kind != "RetiredRules"
+    {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: source_label.to_string(),
+            message: format!("expected `kind: RetiredRules`, got `{kind}`"),
+        });
+    }
+    let list = val
+        .get("retired")
+        .or_else(|| val.get("rules"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: source_label.to_string(),
+            message: "RetiredRules must contain a `retired: [...]` or `rules: [...]` list".into(),
+        })?;
+    let mut out = DetSet::new();
+    for entry in list {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleInvalidId,
+                source: source_label.to_string(),
+                message: "RetiredRules entry missing non-empty string `id`".into(),
+            });
+        };
+        if !out.insert(id.to_string()) {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleDuplicateId,
+                source: source_label.to_string(),
+                message: format!("duplicate retired rule ID `{id}` in RETIRED.yaml"),
+            });
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -708,7 +1051,7 @@ scan:
     - "vendor/**"
     - "**/testdata/**"
 ignore:
-  - id: FJ327
+  - id: H-JAVA-011
     reason: "non-crypto legacy cache key"
     paths: ["src/legacy/**"]
     expires: "2027-06-01"
@@ -722,7 +1065,7 @@ ignore:
         assert!(!glob_matches("src/legacy/**", "src/main/App.java"));
         assert!(glob_matches("**/testdata/**", "a/b/testdata/x.go"));
 
-        let missing_reason = "apiVersion: fouine.hibou.dev/v1\nkind: Config\nignore:\n  - id: FJ327\n    reason: \"   \"\n";
+        let missing_reason = "apiVersion: fouine.hibou.dev/v1\nkind: Config\nignore:\n  - id: H-JAVA-011\n    reason: \"   \"\n";
         assert!(RepoConfig::parse_yaml(missing_reason).is_err());
     }
 
@@ -792,6 +1135,114 @@ ignore:
         assert_eq!(
             art.expected_namespace(Some("acme")).as_deref(),
             Some("acme")
+        );
+    }
+
+    #[test]
+    fn adr016_official_rule_validators_enforce_id_domain_name_and_allow_cross_domain_terms() {
+        let ok_pack = CompiledRulePack::compile_yaml_documents(&[
+            (
+                "ok.yaml",
+                r#"
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: SearchRule
+    id: H-JAVA-001
+    name: regex-dos
+    languages: [java]
+    cwe: [CWE-1333]
+    severity: WARNING
+    message: ReDoS risk.
+    pattern: Pattern.compile($P)
+  - kind: SearchRule
+    id: H-JAVA-002
+    name: static-iv
+    languages: [java]
+    cwe: [CWE-329]
+    severity: WARNING
+    message: Static IV risk.
+    pattern: new IvParameterSpec($IV)
+"#,
+            ),
+            (
+                "sec.yaml",
+                r#"
+apiVersion: fouine.hibou.dev/v1
+kind: SecretRulePack
+rules:
+  - id: H-SEC-001
+    name: docker-swarm-join-token
+    message: Docker Swarm join token exposed.
+    pattern: "SWMTKN-1-[a-z0-9]+"
+    keywords: ["SWMTKN-1-"]
+  - id: H-SEC-002
+    name: meta-model-api-key
+    message: Meta AI model API key exposed.
+    pattern: "LLM\\|[0-9]{15}\\|[A-Za-z0-9_-]+"
+    keywords: ["LLM|"]
+"#,
+            ),
+        ])
+        .unwrap();
+        assert!(validate_pack_namespaces(&ok_pack, None).is_ok());
+
+        for (bad_yaml, expected_code) in [
+            (
+                "rules:\n  - id: H-JAVA-000\n    name: sql-injection\n    languages: [java]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n",
+                DiagnosticCode::RuleInvalidId,
+            ),
+            (
+                "rules:\n  - id: H-JAVA-001\n    name: sql-injection\n    languages: [go]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n",
+                DiagnosticCode::RuleDomainMismatch,
+            ),
+            (
+                "rules:\n  - id: H-JAVA-001\n    name: java-sql-injection\n    languages: [java]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+            (
+                "rules:\n  - id: H-JAVA-001\n    name: xxe-typestate\n    languages: [java]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-611 }\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+            (
+                "rules:\n  - id: H-JAVA-001\n    name: cwe89-sqli\n    languages: [java]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+            (
+                "apiVersion: fouine.hibou.dev/v1\nkind: SecretRulePack\nrules:\n  - id: H-SEC-001\n    name: empty-msg-token\n    pattern: \"tok_[a-z0-9]{12}\"\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+        ] {
+            let p = CompiledRulePack::compile_yaml_documents(&[("bad.yaml", bad_yaml)]).unwrap();
+            let err = validate_pack_namespaces(&p, None).unwrap_err();
+            assert_eq!(err.code, expected_code, "unexpected error: {:?}", err);
+        }
+
+        let retired = parse_retired_rules_yaml(
+            "RETIRED.yaml",
+            "apiVersion: fouine.hibou.dev/v1\nkind: RetiredRules\nretired:\n  - id: H-JAVA-001\n    retired_in: rules/v2.0.0\n",
+        )
+        .unwrap();
+        let reuse_pack = CompiledRulePack::compile_yaml_documents(&[(
+            "reuse.yaml",
+            "rules:\n  - id: H-JAVA-001\n    name: sql-injection\n    languages: [java]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n",
+        )])
+        .unwrap();
+        assert_eq!(
+            validate_pack_namespaces_with_retired(&reuse_pack, None, Some(&retired))
+                .unwrap_err()
+                .code,
+            DiagnosticCode::RuleRetiredId
+        );
+
+        let dup_name = CompiledRulePack::compile_yaml_documents(&[(
+            "dup.yaml",
+            "rules:\n  - id: H-GO-001\n    name: sql-injection\n    languages: [go]\n    message: m\n    pattern: foo()\n    metadata: { cwe: CWE-89 }\n  - id: H-GO-002\n    name: sql-injection\n    languages: [go]\n    message: m\n    pattern: bar()\n    metadata: { cwe: CWE-89 }\n",
+        )])
+        .unwrap();
+        assert_eq!(
+            validate_pack_namespaces(&dup_name, None).unwrap_err().code,
+            DiagnosticCode::RuleDuplicateName
         );
     }
 }

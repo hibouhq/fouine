@@ -14,11 +14,16 @@ param_sources:
       - "web::Path"
       - "web::Json"
       - "web::Form"
+      - "Query<"
+      - "Path<"
+      - "Json<"
+      - "Form<"
 
 sources:
   - category: env-or-cli
     call_suffixes:
       - "env::var"
+      - "env::var_os"
       - "env::args"
 
 sanitizers:
@@ -29,19 +34,39 @@ sanitizers:
       - [".parse", "usize"]
       - [".parse", "i32"]
       - [".parse", "u32"]
+      - [".parse", "isize"]
+      - [".parse", "f64"]
   - category: path-clean
     call_suffixes: [".file_name"]
+  - category: html-escape
+    call_suffixes: ["html_escape::encode_text", "ammonia::clean"]
+
+propagators:
+  - method_names: [to_lowercase, to_uppercase, trim_start, trim_end, replace]
+  - method_names: [arg, args, env]
+    from_arg: 0
+  - method_names: [push_str, push, write_all, write_str]
+    from_arg: 0
+    to_receiver: true
+  - call_equals: [PathBuf::from, Path::new, String::from, serde_json::from_str]
+    from_arg: 0
 
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [raw_sql, execute_unprepared, "diesel::sql_query"]
+    call_suffixes: [raw_sql, execute_unprepared, "diesel::sql_query", "sqlx::query", "sqlx::raw_sql", "Statement::from_string"]
   - category: cmd-exec
     arg_slot: 0
     call_suffixes: ["Command::new"]
+  - category: cmd-exec
+    sink_on_receiver: true
+    method_names: [output, spawn, status]
   - category: path-traversal
     arg_slot: 0
-    call_suffixes: ["fs::read", "fs::read_to_string", "fs::write", "File::open", "File::create"]
+    call_suffixes: ["fs::read", "fs::read_to_string", "fs::write", "fs::remove_file", "fs::remove_dir_all", "File::open", "File::create"]
   - category: ssrf-http
     arg_slot: 0
-    call_suffixes: ["reqwest::get"]
+    call_suffixes: ["reqwest::get", "reqwest::Client::get", "reqwest::Client::post"]
+  - category: open-redirect
+    arg_slot: 0
+    call_suffixes: ["Redirect::to", "Redirect::temporary", "Redirect::permanent"]

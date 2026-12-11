@@ -3,22 +3,16 @@
 use tree_sitter::{Node, Parser};
 
 use fouine_core::{
-    AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, FileId, LocalId, RepoPath,
+    AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, DetSet, FileId, LocalId, RepoPath,
     SkipReason, SuppressionPolicy, SymbolId, extract_suppressions,
 };
 use fouine_ir::{
-    BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, ImportScope, LanguageFrontend,
-    LanguageId, LanguageTaintModels, Operand, Place, SourceSpan, SpanTable, SymbolDecl, SymbolKind,
-    Terminator, UnitFacts,
+    BasicBlock, CallableIr, ExtractionInput, FlowStmt, GuardKind, GuardPolarity, ImportScope,
+    LanguageFrontend, LanguageId, LanguageTaintModels, LocalTypeRef, Operand, Place, Projection,
+    SourceSpan, SpanTable, SymbolDecl, SymbolKind, Terminator, UnitFacts,
 };
 
-static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels {
-    param_sources: Vec::new(),
-    expr_sources: Vec::new(),
-    sanitizers: Vec::new(),
-    propagators: Vec::new(),
-    sinks: Vec::new(),
-};
+static EMPTY_MODELS: LanguageTaintModels = LanguageTaintModels::empty();
 
 pub struct TypeScriptFrontend;
 
@@ -100,6 +94,7 @@ impl LanguageFrontend for TypeScriptFrontend {
             .trim_end_matches(".jsx")
             .trim_end_matches(".js")
             .replace('/', ".");
+        facts.imports.package_or_module = Some(mod_name.clone());
         let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
         walk_ts_nodes(
             tree.root_node(),
@@ -140,6 +135,56 @@ fn span_of(node: Node<'_>) -> SourceSpan {
     SourceSpan::new(node.start_byte() as u32, node.end_byte() as u32)
 }
 
+fn collect_referenced_identifiers<'a>(root: Node<'_>, src: &'a str) -> DetSet<&'a str> {
+    let mut out = DetSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" {
+            out.insert(text_of(n, src));
+        } else if n.named_child_count() > 0 {
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+    out
+}
+
+fn clean_ts_type(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches(':').trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn extract_ts_params(node: Node<'_>, src: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    if let Some(params) = node.child_by_field_name("parameters") {
+        let mut c = params.walk();
+        for ch in params.named_children(&mut c) {
+            let pname = ch
+                .child_by_field_name("pattern")
+                .map(|p| text_of(p, src))
+                .unwrap_or_else(|| text_of(ch, src).split(':').next().unwrap_or("").trim());
+            let pty = ch
+                .child_by_field_name("type")
+                .and_then(|t| clean_ts_type(text_of(t, src)));
+            if !pname.is_empty() {
+                out.push((pname.to_string(), pty));
+            }
+        }
+    } else if let Some(single) = node.child_by_field_name("parameter") {
+        let pname = text_of(single, src).trim();
+        if !pname.is_empty() {
+            out.push((pname.to_string(), None));
+        }
+    }
+    out
+}
+
 fn walk_ts_nodes(
     node: Node<'_>,
     src: &str,
@@ -151,6 +196,67 @@ fn walk_ts_nodes(
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         match ch.kind() {
+            "import_statement" => {
+                if let Some(source) = ch.child_by_field_name("source") {
+                    let mod_path = text_of(source, src)
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string();
+                    if !mod_path.is_empty() {
+                        let key = mod_path.rsplit('/').next().unwrap_or(&mod_path).to_string();
+                        facts.imports.explicit_imports.insert(key, mod_path);
+                    }
+                }
+            }
+            "interface_declaration" => {
+                let iname = ch
+                    .child_by_field_name("name")
+                    .map(|n| text_of(n, src).trim().to_string())
+                    .unwrap_or_default();
+                if !iname.is_empty() {
+                    let mut interface_methods = Vec::new();
+                    let mut field_types = DetMap::new();
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        let mut bc = body.walk();
+                        for member in body.named_children(&mut bc) {
+                            if member.kind() == "method_signature" {
+                                let mname = member
+                                    .child_by_field_name("name")
+                                    .map(|n| text_of(n, src).trim().to_string())
+                                    .unwrap_or_default();
+                                let arity = u16::try_from(extract_ts_params(member, src).len())
+                                    .unwrap_or(u16::MAX);
+                                if !mname.is_empty() {
+                                    interface_methods.push((mname, arity));
+                                }
+                            } else if member.kind() == "property_signature"
+                                && let (Some(n), Some(t)) = (
+                                    member.child_by_field_name("name"),
+                                    member.child_by_field_name("type"),
+                                )
+                                && let Some(ty) = clean_ts_type(text_of(t, src))
+                            {
+                                field_types.insert(text_of(n, src).trim().to_string(), ty);
+                            }
+                        }
+                    }
+                    let qname = format!("{owner}.{iname}");
+                    facts.declarations.push(SymbolDecl {
+                        id: SymbolId::new(path, &qname),
+                        qualified_name: qname,
+                        simple_name: iname,
+                        kind: SymbolKind::Interface,
+                        super_types: Vec::new(),
+                        annotations: Vec::new(),
+                        callable_id: None,
+                        arity: None,
+                        field_types,
+                        return_type: None,
+                        interface_methods,
+                    });
+                }
+            }
             "function_declaration" | "method_definition" => {
                 extract_ts_func(ch, src, path, owner, None, models, facts);
             }
@@ -179,8 +285,37 @@ fn walk_ts_nodes(
                     .child_by_field_name("name")
                     .map(|n| text_of(n, src))
                     .unwrap_or("AnonClass");
+                let cqname = format!("{owner}.{cname}");
+                let mut field_types = DetMap::new();
                 if let Some(body) = ch.child_by_field_name("body") {
-                    walk_ts_nodes(body, src, path, &format!("{owner}.{cname}"), models, facts);
+                    let mut bc = body.walk();
+                    for member in body.named_children(&mut bc) {
+                        if member.kind() == "public_field_definition"
+                            && let (Some(n), Some(t)) = (
+                                member.child_by_field_name("name"),
+                                member.child_by_field_name("type"),
+                            )
+                            && let Some(ty) = clean_ts_type(text_of(t, src))
+                        {
+                            field_types.insert(text_of(n, src).trim().to_string(), ty);
+                        }
+                    }
+                }
+                facts.declarations.push(SymbolDecl {
+                    id: SymbolId::new(path, &cqname),
+                    qualified_name: cqname.clone(),
+                    simple_name: cname.to_string(),
+                    kind: SymbolKind::Class,
+                    super_types: Vec::new(),
+                    annotations: Vec::new(),
+                    callable_id: None,
+                    arity: None,
+                    field_types,
+                    return_type: None,
+                    interface_methods: Vec::new(),
+                });
+                if let Some(body) = ch.child_by_field_name("body") {
+                    walk_ts_nodes(body, src, path, &cqname, models, facts);
                 }
             }
             _ => {}
@@ -190,13 +325,21 @@ fn walk_ts_nodes(
 
 struct TsLowerer<'a> {
     src: &'a str,
+    path: &'a RepoPath,
+    qname: String,
     cid: CallableId,
     models: &'a LanguageTaintModels,
+    imports: &'a ImportScope,
     spans: &'a mut SpanTable,
+    child_callables: Vec<(CallableId, CallableIr)>,
+    next_closure: u32,
     next_local: u32,
     next_anchor: u32,
     next_block: u32,
     locals: DetMap<String, LocalId>,
+    local_types: DetMap<LocalId, String>,
+    local_type_refs: DetMap<LocalId, LocalTypeRef>,
+    guard_bools: DetMap<LocalId, (Place, GuardKind)>,
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
 }
@@ -249,6 +392,189 @@ impl<'a> TsLowerer<'a> {
             .is_some_and(|b| matches!(b.terminator, Terminator::Return { .. }))
     }
 
+    fn detect_direct_guard_call(&mut self, node: Node<'_>) -> Option<(Place, GuardKind)> {
+        if node.kind() != "call_expression" {
+            return None;
+        }
+        let raw = text_of(node, self.src);
+        let lower = raw.to_ascii_lowercase();
+        let is_guard = lower.contains("allowlist")
+            || lower.contains("whitelist")
+            || raw.contains(".includes(")
+            || raw.contains(".has(")
+            || lower.contains("isallowed")
+            || lower.contains("isvalid")
+            || lower.contains("validate");
+        if !is_guard {
+            return None;
+        }
+        if let Some(an) = node.child_by_field_name("arguments") {
+            let mut c = an.walk();
+            for ch in an.named_children(&mut c) {
+                if let Operand::Place(p) = self.lower_expr(ch) {
+                    return Some((p, GuardKind::Allowlist));
+                }
+            }
+        }
+        None
+    }
+
+    fn analyze_guard_expr(&mut self, cond_node: Node<'_>) -> (Place, GuardKind, GuardPolarity) {
+        let mut cur = cond_node;
+        let mut polarity = GuardPolarity::Positive;
+        loop {
+            match cur.kind() {
+                "parenthesized_expression" => {
+                    if let Some(inner) = cur.named_child(0) {
+                        cur = inner;
+                    } else {
+                        break;
+                    }
+                }
+                "unary_expression" => {
+                    let op = cur
+                        .child_by_field_name("operator")
+                        .map(|o| text_of(o, self.src))
+                        .unwrap_or("");
+                    if op == "!"
+                        && let Some(inner) = cur.child_by_field_name("argument")
+                    {
+                        polarity = match polarity {
+                            GuardPolarity::Positive => GuardPolarity::Negative,
+                            GuardPolarity::Negative => GuardPolarity::Positive,
+                        };
+                        cur = inner;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if cur.kind() == "identifier"
+            && let Some(&loc) = self.locals.get(text_of(cur, self.src))
+            && let Some((place, kind)) = self.guard_bools.get(&loc).cloned()
+        {
+            return (place, kind, polarity);
+        }
+
+        if let Some((place, kind)) = self.detect_direct_guard_call(cur) {
+            return (place, kind, polarity);
+        }
+
+        let _ = self.lower_expr(cur);
+        (Place::local(LocalId(0)), GuardKind::Unknown, polarity)
+    }
+
+    fn lower_closure(&mut self, node: Node<'_>) -> Operand {
+        let closure_idx = self.next_closure;
+        self.next_closure += 1;
+        let child_qname = format!("{}$closure{closure_idx}", self.qname);
+
+        let explicit_params = extract_ts_params(node, self.src);
+        let explicit_names: DetSet<String> =
+            explicit_params.iter().map(|(n, _)| n.clone()).collect();
+
+        let body_idents = node
+            .child_by_field_name("body")
+            .map(|b| collect_referenced_identifiers(b, self.src))
+            .unwrap_or_default();
+        let mut capture_entries: Vec<(String, LocalId, Option<String>)> = Vec::new();
+        for (name, &outer_loc) in &self.locals {
+            if !explicit_names.contains(name) && body_idents.contains(name.as_str()) {
+                capture_entries.push((
+                    name.clone(),
+                    outer_loc,
+                    self.local_types.get(&outer_loc).cloned(),
+                ));
+            }
+        }
+
+        let total_arity =
+            u16::try_from(explicit_params.len() + capture_entries.len()).unwrap_or(u16::MAX);
+        let child_cid = CallableId::new(self.path, &child_qname, total_arity);
+
+        let mut child_lowerer = TsLowerer {
+            src: self.src,
+            path: self.path,
+            qname: child_qname.clone(),
+            cid: child_cid,
+            models: self.models,
+            imports: self.imports,
+            spans: self.spans,
+            child_callables: Vec::new(),
+            next_closure: 0,
+            next_local: 0,
+            next_anchor: 0,
+            next_block: 1,
+            locals: DetMap::new(),
+            local_types: DetMap::new(),
+            local_type_refs: DetMap::new(),
+            guard_bools: DetMap::new(),
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                statements: Vec::new(),
+                terminator: Terminator::Unreachable,
+            }],
+            cur_bb: BlockId(0),
+        };
+
+        let mut child_param_locals = Vec::new();
+        for (pname, pty) in explicit_params {
+            let loc = child_lowerer.alloc_local(Some(&pname));
+            if let Some(ty) = pty {
+                child_lowerer.local_types.insert(loc, ty);
+            }
+            child_param_locals.push(loc);
+        }
+
+        let mut captures = Vec::new();
+        for (cname, outer_loc, outer_ty) in capture_entries {
+            let cap_loc = child_lowerer.alloc_local(Some(&cname));
+            if let Some(ty) = outer_ty {
+                child_lowerer.local_types.insert(cap_loc, ty);
+            }
+            child_param_locals.push(cap_loc);
+            captures.push((cap_loc, Place::local(outer_loc)));
+        }
+
+        let mut tail_val = None;
+        if let Some(body) = node.child_by_field_name("body") {
+            if body.kind() == "statement_block" {
+                child_lowerer.walk_stmt(body);
+            } else if let Operand::Place(p) = child_lowerer.lower_expr(body) {
+                tail_val = Some(p);
+            }
+        }
+        let final_bb = child_lowerer.cur_bb;
+        if !child_lowerer.is_return_term(final_bb) {
+            child_lowerer.set_term(final_bb, Terminator::Return { value: tail_val });
+        }
+
+        let child_ir = CallableIr {
+            qualified_name: child_qname.clone(),
+            receiver_local: None,
+            params: child_param_locals,
+            local_types: child_lowerer.local_types,
+            local_type_refs: child_lowerer.local_type_refs,
+            blocks: child_lowerer.blocks,
+        };
+        let mut nested = child_lowerer.child_callables;
+        self.child_callables.push((child_cid, child_ir));
+        self.child_callables.append(&mut nested);
+
+        let dst = self.alloc_local(None);
+        let anchor = self.alloc_anchor(node, format!("closure:{child_qname}"));
+        self.push_stmt(FlowStmt::ClosureMake {
+            dst,
+            callee: child_cid,
+            captures,
+            anchor,
+        });
+        Operand::Place(Place::local(dst))
+    }
+
     fn walk_stmt(&mut self, node: Node<'_>) {
         match node.kind() {
             "statement_block" => {
@@ -266,31 +592,54 @@ impl<'a> TsLowerer<'a> {
                             ch.child_by_field_name("value"),
                         )
                     {
-                        let op = self.lower_expr(val_node);
+                        let guard_info = self.detect_direct_guard_call(val_node);
+                        let op = if guard_info.is_some() {
+                            Operand::Constant(String::new())
+                        } else {
+                            self.lower_expr(val_node)
+                        };
+                        let declared_ty = ch
+                            .child_by_field_name("type")
+                            .and_then(|t| clean_ts_type(text_of(t, self.src)));
                         if name_node.kind() == "object_pattern" {
                             // Destructuring `const { id, name } = req.query`
                             let mut pc = name_node.walk();
                             for prop in name_node.named_children(&mut pc) {
-                                let vname = text_of(prop, self.src)
-                                    .rsplit(':')
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim();
+                                let raw_prop = text_of(prop, self.src);
+                                let (key_name, vname) = match raw_prop.split_once(':') {
+                                    Some((k, v)) => (k.trim(), v.trim()),
+                                    None => (raw_prop.trim(), raw_prop.trim()),
+                                };
                                 if !vname.is_empty() {
                                     let loc = self.alloc_local(Some(vname));
-                                    self.push_stmt(FlowStmt::Assign {
-                                        dst: Place::local(loc),
-                                        src: op.clone(),
-                                    });
+                                    if let Operand::Place(base_p) = &op {
+                                        self.push_stmt(FlowStmt::Project {
+                                            dst: Place::local(loc),
+                                            base: base_p.clone(),
+                                            projection: Projection::Field(key_name.to_string()),
+                                        });
+                                    } else {
+                                        self.push_stmt(FlowStmt::Assign {
+                                            dst: Place::local(loc),
+                                            src: op.clone(),
+                                        });
+                                    }
                                 }
                             }
                         } else {
                             let vname = text_of(name_node, self.src);
                             let loc = self.alloc_local(Some(vname));
-                            self.push_stmt(FlowStmt::Assign {
-                                dst: Place::local(loc),
-                                src: op,
-                            });
+                            if let Some(ty) = declared_ty {
+                                self.local_types.insert(loc, ty);
+                            }
+                            if let Some((guarded_p, gkind)) = guard_info {
+                                self.guard_bools.insert(loc, (guarded_p, gkind));
+                            } else {
+                                self.push_stmt(FlowStmt::Assign {
+                                    dst: Place::local(loc),
+                                    src: op,
+                                });
+                            }
                         }
                     }
                 }
@@ -310,24 +659,14 @@ impl<'a> TsLowerer<'a> {
                 self.set_term(self.cur_bb, Terminator::Return { value: ret });
             }
             "if_statement" => {
-                let cond_text = node
+                let (guarded_place, guard, polarity) = node
                     .child_by_field_name("condition")
-                    .map(|c| text_of(c, self.src))
-                    .unwrap_or("");
-                let guarded_local = self
-                    .locals
-                    .iter()
-                    .find(|(name, _)| cond_text.contains(name.as_str()))
-                    .map(|(_, &l)| l)
-                    .unwrap_or(LocalId(0));
-                let guard = if cond_text.contains("allowlist")
-                    || cond_text.contains("ALLOWLIST")
-                    || cond_text.contains("includes(")
-                {
-                    GuardKind::Allowlist
-                } else {
-                    GuardKind::Unknown
-                };
+                    .map(|c| self.analyze_guard_expr(c))
+                    .unwrap_or((
+                        Place::local(LocalId(0)),
+                        GuardKind::Unknown,
+                        GuardPolarity::Positive,
+                    ));
 
                 let entry_bb = self.cur_bb;
                 let then_bb = self.alloc_block();
@@ -336,8 +675,9 @@ impl<'a> TsLowerer<'a> {
                 self.set_term(
                     entry_bb,
                     Terminator::Branch {
-                        place: Place::local(guarded_local),
+                        place: guarded_place,
                         guard,
+                        polarity,
                         true_block: then_bb,
                         false_block: else_bb,
                     },
@@ -353,10 +693,10 @@ impl<'a> TsLowerer<'a> {
                 }
 
                 self.cur_bb = else_bb;
-                if let Some(alt) = node.child_by_field_name("alternative") {
-                    if let Some(body) = alt.named_child(0) {
-                        self.walk_stmt(body);
-                    }
+                if let Some(alt) = node.child_by_field_name("alternative")
+                    && let Some(body) = alt.named_child(0)
+                {
+                    self.walk_stmt(body);
                 }
                 let end_else = self.cur_bb;
                 if !self.is_return_term(end_else) {
@@ -364,6 +704,11 @@ impl<'a> TsLowerer<'a> {
                 }
 
                 self.cur_bb = join_bb;
+            }
+            "try_statement" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.walk_stmt(body);
+                }
             }
             _ => {}
         }
@@ -378,11 +723,52 @@ impl<'a> TsLowerer<'a> {
                     .map(|&l| Operand::Place(Place::local(l)))
                     .unwrap_or_else(|| Operand::Constant(name.to_string()))
             }
-            "string" | "number" => Operand::Constant(text_of(node, self.src).to_string()),
-            "await_expression" | "parenthesized_expression" => node
+            "string" | "number" | "true" | "false" | "null" | "undefined" => {
+                Operand::Constant(text_of(node, self.src).to_string())
+            }
+            "await_expression" | "parenthesized_expression" | "as_expression" => node
                 .named_child(0)
                 .map(|c| self.lower_expr(c))
                 .unwrap_or_else(|| Operand::Constant(String::new())),
+            "arrow_function" | "function_expression" => self.lower_closure(node),
+            "object" => {
+                let dst = self.alloc_local(None);
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "pair" {
+                        let key = ch
+                            .child_by_field_name("key")
+                            .map(|k| {
+                                text_of(k, self.src)
+                                    .trim()
+                                    .trim_matches('"')
+                                    .trim_matches('\'')
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        if let Some(val) = ch.child_by_field_name("value")
+                            && let Operand::Place(p) = self.lower_expr(val)
+                            && !key.is_empty()
+                        {
+                            self.push_stmt(FlowStmt::StoreField {
+                                base: Place::local(dst),
+                                projection: Projection::Field(key),
+                                src: p,
+                            });
+                        }
+                    } else if ch.kind() == "shorthand_property_identifier" {
+                        let key = text_of(ch, self.src).trim();
+                        if let Some(&loc) = self.locals.get(key) {
+                            self.push_stmt(FlowStmt::StoreField {
+                                base: Place::local(dst),
+                                projection: Projection::Field(key.to_string()),
+                                src: Place::local(loc),
+                            });
+                        }
+                    }
+                }
+                Operand::Place(Place::local(dst))
+            }
             "member_expression" => {
                 let raw = text_of(node, self.src);
                 let matched_sources = self.models.match_member_sources(raw);
@@ -399,8 +785,28 @@ impl<'a> TsLowerer<'a> {
                     }
                     return Operand::Place(Place::local(dst));
                 }
-                if let Some(obj) = node.child_by_field_name("object") {
-                    return self.lower_expr(obj);
+                let base = node
+                    .child_by_field_name("object")
+                    .map(|o| self.lower_expr(o));
+                let prop = node
+                    .child_by_field_name("property")
+                    .map(|p| text_of(p, self.src))
+                    .unwrap_or("");
+                if let Some(Operand::Place(p)) = base {
+                    let dst = self.alloc_local(None);
+                    self.local_type_refs.insert(
+                        dst,
+                        LocalTypeRef::FieldOf {
+                            base_local: p.local,
+                            field: prop.to_string(),
+                        },
+                    );
+                    self.push_stmt(FlowStmt::Project {
+                        dst: Place::local(dst),
+                        base: p,
+                        projection: Projection::Field(prop.to_string()),
+                    });
+                    return Operand::Place(Place::local(dst));
                 }
                 Operand::Constant(raw.to_string())
             }
@@ -431,10 +837,8 @@ impl<'a> TsLowerer<'a> {
                 Operand::Place(Place::local(dst))
             }
             "assignment_expression" => {
-                let lhs = node
-                    .child_by_field_name("left")
-                    .map(|l| text_of(l, self.src))
-                    .unwrap_or("");
+                let lhs_node = node.child_by_field_name("left");
+                let lhs = lhs_node.map(|l| text_of(l, self.src)).unwrap_or("");
                 let rhs = node
                     .child_by_field_name("right")
                     .map(|r| self.lower_expr(r))
@@ -450,8 +854,34 @@ impl<'a> TsLowerer<'a> {
                             model_id: sink.model_id,
                             arg_slot: 0,
                             anchor: anc,
+                            receiver_local: None,
+                            expected_receiver_types: Vec::new(),
                         });
                     }
+                } else if let Some(ln) = lhs_node
+                    && ln.kind() == "member_expression"
+                    && let (Some(obj), Some(prop)) = (
+                        ln.child_by_field_name("object"),
+                        ln.child_by_field_name("property"),
+                    )
+                    && let Operand::Place(base_p) = self.lower_expr(obj)
+                {
+                    let src_p = match &rhs {
+                        Operand::Place(p) => p.clone(),
+                        Operand::Constant(_) => {
+                            let tmp = self.alloc_local(None);
+                            self.push_stmt(FlowStmt::Assign {
+                                dst: Place::local(tmp),
+                                src: rhs.clone(),
+                            });
+                            Place::local(tmp)
+                        }
+                    };
+                    self.push_stmt(FlowStmt::StoreField {
+                        base: base_p,
+                        projection: Projection::Field(text_of(prop, self.src).to_string()),
+                        src: src_p,
+                    });
                 } else if let Some(&loc) = self.locals.get(lhs) {
                     self.push_stmt(FlowStmt::Assign {
                         dst: Place::local(loc),
@@ -461,10 +891,31 @@ impl<'a> TsLowerer<'a> {
                 rhs
             }
             "call_expression" => {
-                let func_text = node
-                    .child_by_field_name("function")
-                    .map(|f| text_of(f, self.src))
-                    .unwrap_or("");
+                let func_node = node.child_by_field_name("function");
+                let func_text = func_node.map(|f| text_of(f, self.src)).unwrap_or("");
+                // ANF receiver-first lowering (`ADR-015 §1.1`).
+                let recv_place = func_node.and_then(|fn_node| {
+                    let recv_op = if fn_node.kind() == "member_expression" {
+                        fn_node
+                            .child_by_field_name("object")
+                            .map(|o| self.lower_expr(o))
+                    } else if matches!(
+                        fn_node.kind(),
+                        "call_expression"
+                            | "parenthesized_expression"
+                            | "await_expression"
+                            | "arrow_function"
+                            | "function_expression"
+                    ) {
+                        Some(self.lower_expr(fn_node))
+                    } else {
+                        None
+                    };
+                    match recv_op {
+                        Some(Operand::Place(p)) => Some(p),
+                        _ => None,
+                    }
+                });
                 let mut args = Vec::new();
                 if let Some(an) = node.child_by_field_name("arguments") {
                     let mut c = an.walk();
@@ -473,91 +924,67 @@ impl<'a> TsLowerer<'a> {
                     }
                 }
                 let dst = self.alloc_local(None);
-                let (recv_text, method_name) =
-                    func_text.rsplit_once('.').unwrap_or(("", func_text));
+                let (recv_text, method_name) = if let Some(fn_node) = func_node
+                    && fn_node.kind() == "member_expression"
+                {
+                    (
+                        fn_node
+                            .child_by_field_name("object")
+                            .map(|o| text_of(o, self.src))
+                            .unwrap_or(""),
+                        fn_node
+                            .child_by_field_name("property")
+                            .map(|p| text_of(p, self.src))
+                            .unwrap_or(func_text),
+                    )
+                } else {
+                    ("", func_text)
+                };
 
-                // 1. Data-driven Sources
-                let matched_sources =
-                    self.models
-                        .match_call_sources(func_text, recv_text, method_name);
-                if !matched_sources.is_empty() {
-                    for (model_id, label_bits) in matched_sources {
-                        let anc = self.alloc_anchor(node, func_text);
-                        self.push_stmt(FlowStmt::SourceAnchor {
-                            place: Place::local(dst),
-                            model_id,
-                            label_bits,
-                            anchor: anc,
-                        });
+                let recv_type_hint = recv_place
+                    .as_ref()
+                    .and_then(|rp| self.local_types.get(&rp.local).cloned());
+
+                let models = self.models;
+                let imports = self.imports;
+                let emission = models.emit_call_models_with_imports(
+                    func_text,
+                    recv_text,
+                    method_name,
+                    recv_place.as_ref(),
+                    recv_type_hint.as_deref(),
+                    Some(imports),
+                    &args,
+                    dst,
+                    |tok| self.alloc_anchor(node, tok),
+                );
+                if emission.matched_any() {
+                    for stmt in emission.statements {
+                        self.push_stmt(stmt);
                     }
                     return Operand::Place(Place::local(dst));
                 }
 
-                // 2. Data-driven Sanitizers
-                let matched_sans =
-                    self.models
-                        .match_call_sanitizers(func_text, recv_text, method_name);
-                if !matched_sans.is_empty()
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    self.push_stmt(FlowStmt::Assign {
-                        dst: Place::local(dst),
-                        src: Operand::Place(p.clone()),
+                if let Some(rp) = recv_place {
+                    let anc = self.alloc_anchor(node, format!("{method_name}/{}", args.len()));
+                    self.push_stmt(FlowStmt::CallVirtual {
+                        dst: Some(Place::local(dst)),
+                        receiver: rp,
+                        receiver_type_hint: recv_type_hint,
+                        method: method_name.to_string(),
+                        arity: u16::try_from(args.len()).unwrap_or(u16::MAX),
+                        args,
+                        anchor: anc,
                     });
-                    for (san_id, san_bits) in matched_sans {
-                        let anc = self.alloc_anchor(node, func_text);
-                        self.push_stmt(FlowStmt::SanitizerAnchor {
-                            place: Place::local(dst),
-                            model_id: san_id,
-                            sanitizer_bits: san_bits,
-                            exact: true,
-                            anchor: anc,
-                        });
-                    }
-                    return Operand::Place(Place::local(dst));
+                } else {
+                    let anc = self.alloc_anchor(node, format!("{func_text}/{}", args.len()));
+                    self.push_stmt(FlowStmt::CallStatic {
+                        dst: Some(Place::local(dst)),
+                        target: func_text.to_string(),
+                        args,
+                        anchor: anc,
+                    });
                 }
-
-                // 3. Data-driven Propagators
-                let matched_props = self.models.match_call_propagators(func_text, method_name);
-                if !matched_props.is_empty()
-                    && let Some(Operand::Place(p)) = args.first()
-                {
-                    for (prop_id, _) in matched_props {
-                        let anc = self.alloc_anchor(node, func_text);
-                        self.push_stmt(FlowStmt::PropagatorAnchor {
-                            src: p.clone(),
-                            dst: Place::local(dst),
-                            model_id: prop_id,
-                            anchor: anc,
-                        });
-                    }
-                    return Operand::Place(Place::local(dst));
-                }
-
-                // 4. Data-driven Sinks
-                let matched_sinks = self.models.match_call_sinks(func_text, method_name);
-                if !matched_sinks.is_empty() {
-                    for sink in matched_sinks {
-                        if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
-                            let anc = self.alloc_anchor(node, func_text);
-                            self.push_stmt(FlowStmt::SinkAnchor {
-                                place: p.clone(),
-                                model_id: sink.model_id,
-                                arg_slot: sink.arg_slot,
-                                anchor: anc,
-                            });
-                        }
-                    }
-                    return Operand::Place(Place::local(dst));
-                }
-
-                let anc = self.alloc_anchor(node, format!("{func_text}/{}", args.len()));
-                self.push_stmt(FlowStmt::CallStatic {
-                    dst: Some(Place::local(dst)),
-                    target: func_text.to_string(),
-                    args,
-                    anchor: anc,
-                });
                 Operand::Place(Place::local(dst))
             }
             _ => Operand::Constant(text_of(node, self.src).to_string()),
@@ -580,31 +1007,31 @@ fn extract_ts_func(
         .unwrap_or("anon");
     let qname = format!("{owner}.{name}");
 
-    let mut param_names = Vec::new();
-    if let Some(params) = node.child_by_field_name("parameters") {
-        let mut c = params.walk();
-        for ch in params.named_children(&mut c) {
-            let pname = ch
-                .child_by_field_name("pattern")
-                .map(|p| text_of(p, src))
-                .unwrap_or_else(|| text_of(ch, src).split(':').next().unwrap_or("").trim());
-            if !pname.is_empty() {
-                param_names.push(pname.to_string());
-            }
-        }
-    }
+    let params_info = extract_ts_params(node, src);
+    let return_type = node
+        .child_by_field_name("return_type")
+        .and_then(|r| clean_ts_type(text_of(r, src)));
 
-    let arity = u16::try_from(param_names.len()).unwrap_or(u16::MAX);
+    let arity = u16::try_from(params_info.len()).unwrap_or(u16::MAX);
     let cid = CallableId::new(path, &qname, arity);
+    let imports_snapshot = facts.imports.clone();
     let mut lowerer = TsLowerer {
         src,
+        path,
+        qname: qname.clone(),
         cid,
         models,
+        imports: &imports_snapshot,
         spans: &mut facts.spans,
+        child_callables: Vec::new(),
+        next_closure: 0,
         next_local: 0,
         next_anchor: 0,
         next_block: 1,
         locals: DetMap::new(),
+        local_types: DetMap::new(),
+        local_type_refs: DetMap::new(),
+        guard_bools: DetMap::new(),
         blocks: vec![BasicBlock {
             id: BlockId(0),
             statements: Vec::new(),
@@ -613,18 +1040,29 @@ fn extract_ts_func(
         cur_bb: BlockId(0),
     };
 
-    let param_locals: Vec<LocalId> = param_names
-        .iter()
-        .map(|p| lowerer.alloc_local(Some(p)))
-        .collect();
+    let mut param_locals = Vec::with_capacity(params_info.len());
+    for (pname, pty) in params_info {
+        let loc = lowerer.alloc_local(Some(&pname));
+        if let Some(ty) = pty {
+            lowerer.local_types.insert(loc, ty);
+        }
+        param_locals.push(loc);
+    }
 
+    let mut tail_val = None;
     if let Some(body) = node.child_by_field_name("body") {
-        lowerer.walk_stmt(body);
+        if body.kind() == "statement_block" {
+            lowerer.walk_stmt(body);
+        } else if let Operand::Place(p) = lowerer.lower_expr(body) {
+            tail_val = Some(p);
+        }
     }
     let final_bb = lowerer.cur_bb;
     if !lowerer.is_return_term(final_bb) {
-        lowerer.set_term(final_bb, Terminator::Return { value: None });
+        lowerer.set_term(final_bb, Terminator::Return { value: tail_val });
     }
+
+    let child_callables = lowerer.child_callables;
 
     facts.declarations.push(SymbolDecl {
         id: SymbolId::new(path, &qname),
@@ -635,6 +1073,9 @@ fn extract_ts_func(
         annotations: Vec::new(),
         callable_id: Some(cid),
         arity: Some(arity),
+        field_types: DetMap::new(),
+        return_type,
+        interface_methods: Vec::new(),
     });
     facts.callables.insert(
         cid,
@@ -642,8 +1083,12 @@ fn extract_ts_func(
             qualified_name: qname,
             receiver_local: None,
             params: param_locals,
-            local_types: DetMap::new(),
+            local_types: lowerer.local_types,
+            local_type_refs: lowerer.local_type_refs,
             blocks: lowerer.blocks,
         },
     );
+    for (ccid, cir) in child_callables {
+        facts.callables.insert(ccid, cir);
+    }
 }
