@@ -21,7 +21,7 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-14
@@ -45,7 +45,7 @@ jobs:
 
       - name: Install musl tools (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build reproducible release binary (`ADR-013 §2`)
         shell: bash
@@ -131,10 +131,18 @@ jobs:
 
           - name: Sign checksums with keyless Sigstore cosign
             run: |
-              cosign sign-blob --yes \
-                --output-signature release-artifacts/SHA256SUMS.sig \
-                --output-certificate release-artifacts/SHA256SUMS.cert \
-                release-artifacts/SHA256SUMS
+              for attempt in 1 2 3; do
+                if cosign sign-blob --yes \
+                  --output-signature release-artifacts/SHA256SUMS.sig \
+                  --output-certificate release-artifacts/SHA256SUMS.cert \
+                  release-artifacts/SHA256SUMS; then
+                  exit 0
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  exit 1
+                fi
+                sleep $((attempt * 5))
+              done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5

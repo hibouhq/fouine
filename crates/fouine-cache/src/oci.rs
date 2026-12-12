@@ -29,6 +29,7 @@ pub const FOUINE_RPACK_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.v1
 pub const FOUINE_CONFIG_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.config.v1+json";
 
 pub const ANN_VERSION: &str = "org.opencontainers.image.version";
+pub const ANN_SOURCE: &str = "org.opencontainers.image.source";
 pub const ANN_FORMAT_VERSION: &str = "dev.hibou.fouine.rpack.format_version";
 pub const ANN_MIN_ENGINE_VERSION: &str = "dev.hibou.fouine.min_engine_version";
 pub const ANN_SIGNATURE: &str = "dev.hibou.fouine.signature";
@@ -181,11 +182,64 @@ pub struct PulledRpack {
     pub format_version: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+struct CachedBearerToken {
+    jwt: String,
+    can_write: bool,
+}
+
 pub struct OciRulepackClient {
     username: Option<String>,
     secret_token: Option<String>,
-    exchanged_bearer: Mutex<Option<String>>,
+    source_url: Option<String>,
+    exchanged_bearer: Mutex<Option<CachedBearerToken>>,
     http: Agent,
+}
+
+fn resolve_default_source_url() -> Option<String> {
+    if let Ok(explicit) = std::env::var("FOUINE_OCI_SOURCE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let (Ok(server), Ok(repo)) = (
+        std::env::var("GITHUB_SERVER_URL"),
+        std::env::var("GITHUB_REPOSITORY"),
+    ) {
+        let server = server.trim().trim_end_matches('/');
+        let repo = repo.trim().trim_start_matches('/');
+        if !server.is_empty() && !repo.is_empty() {
+            return Some(format!("{server}/{repo}"));
+        }
+    }
+    None
+}
+
+fn upgrade_scope_for_write(scope: &str) -> String {
+    scope
+        .split_ascii_whitespace()
+        .map(|entry| {
+            if let Some(rest) = entry.strip_prefix("repository:")
+                && let Some((repo, actions_raw)) = rest.rsplit_once(':')
+            {
+                let mut actions: Vec<&str> = actions_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                if !actions.contains(&"pull") {
+                    actions.push("pull");
+                }
+                if !actions.contains(&"push") {
+                    actions.push("push");
+                }
+                return format!("repository:{repo}:{}", actions.join(","));
+            }
+            entry.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl OciRulepackClient {
@@ -204,25 +258,43 @@ impl OciRulepackClient {
         Self {
             username,
             secret_token,
+            source_url: resolve_default_source_url(),
             exchanged_bearer: Mutex::new(None),
             http: Agent::new_with_config(config),
         }
     }
 
-    fn current_auth_header(&self) -> Option<String> {
+    pub fn with_source_url(mut self, source_url: Option<String>) -> Self {
+        self.source_url = source_url.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    fn current_auth_header(&self, need_write: bool) -> Option<String> {
         if let Ok(guard) = self.exchanged_bearer.lock()
-            && let Some(ref jwt) = *guard
+            && let Some(ref cached) = *guard
+            && (!need_write || cached.can_write)
         {
-            return Some(format!("Bearer {jwt}"));
+            return Some(format!("Bearer {}", cached.jwt));
         }
-        self.secret_token
-            .as_ref()
-            .map(|tok| format!("Bearer {tok}"))
+        if self.username.is_none() {
+            return self
+                .secret_token
+                .as_ref()
+                .map(|tok| format!("Bearer {tok}"));
+        }
+        None
     }
 
     /// Performs standard OCI Distribution v2 `WWW-Authenticate: Bearer realm="...",service="...",scope="..."`
     /// token exchange (required by GHCR `ghcr.io`, GitLab `registry.gitlab.com`, Codeberg, Forgejo, and Harbor).
-    fn exchange_bearer_token(&self, www_authenticate: &str) -> Result<String, CacheError> {
+    ///
+    /// When `need_write` is set, any `repository:<repo>:<actions>` challenge scope is upgraded to
+    /// include `push` (GHCR challenges even `POST /blobs/uploads/` with `:pull` only).
+    fn exchange_bearer_token(
+        &self,
+        www_authenticate: &str,
+        need_write: bool,
+    ) -> Result<String, CacheError> {
         let rest = www_authenticate
             .trim()
             .strip_prefix("Bearer ")
@@ -244,9 +316,14 @@ impl OciRulepackClient {
             sep = '&';
         }
         if let Some(scope) = params.get("scope") {
+            let effective_scope = if need_write {
+                upgrade_scope_for_write(scope)
+            } else {
+                scope.clone()
+            };
             token_url.push(sep);
             token_url.push_str("scope=");
-            token_url.push_str(&pct_encode_query(scope));
+            token_url.push_str(&pct_encode_query(&effective_scope));
         }
 
         let mut req = self.http.get(&token_url);
@@ -275,9 +352,44 @@ impl OciRulepackClient {
             .to_string();
 
         if let Ok(mut guard) = self.exchanged_bearer.lock() {
-            *guard = Some(jwt.clone());
+            *guard = Some(CachedBearerToken {
+                jwt: jwt.clone(),
+                can_write: need_write,
+            });
         }
         Ok(jwt)
+    }
+
+    fn oci_send(
+        &self,
+        method: &str,
+        url: &str,
+        need_write: bool,
+        mut send_fn: impl FnMut(Option<&str>) -> Result<ureq::http::Response<ureq::Body>, CacheError>,
+    ) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
+        for attempt in 0..2 {
+            let auth = self.current_auth_header(need_write);
+            let resp = send_fn(auth.as_deref())?;
+            let status = resp.status().as_u16();
+            let retry_auth = status == 401 || (need_write && status == 403);
+            if retry_auth
+                && attempt == 0
+                && let Some(challenge) = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|v| v.to_str().ok())
+            {
+                self.exchange_bearer_token(challenge, need_write)?;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(CacheError::Http(format!(
+                    "{method} {url} returned HTTP {status}"
+                )));
+            }
+            return Ok(resp);
+        }
+        Err(CacheError::Http(format!("{method} {url} unauthorized")))
     }
 
     fn oci_get(
@@ -285,64 +397,27 @@ impl OciRulepackClient {
         url: &str,
         accept: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
-        for attempt in 0..2 {
+        self.oci_send("GET", url, false, |auth| {
             let mut req = self.http.get(url);
             if let Some(a) = accept {
                 req = req.header("Accept", a);
             }
-            if let Some(auth) = self.current_auth_header() {
-                req = req.header("Authorization", &auth);
+            if let Some(h) = auth {
+                req = req.header("Authorization", h);
             }
-            let resp = req.call().map_err(|e| CacheError::Http(e.to_string()))?;
-            let status = resp.status().as_u16();
-            if status == 401
-                && attempt == 0
-                && let Some(challenge) = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-            {
-                self.exchange_bearer_token(challenge)?;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(CacheError::Http(format!(
-                    "GET {url} returned HTTP {status}"
-                )));
-            }
-            return Ok(resp);
-        }
-        Err(CacheError::Http(format!("GET {url} unauthorized")))
+            req.call().map_err(|e| CacheError::Http(e.to_string()))
+        })
     }
 
     fn oci_post_empty(&self, url: &str) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
-        for attempt in 0..2 {
+        self.oci_send("POST", url, true, |auth| {
             let mut req = self.http.post(url);
-            if let Some(auth) = self.current_auth_header() {
-                req = req.header("Authorization", &auth);
+            if let Some(h) = auth {
+                req = req.header("Authorization", h);
             }
-            let resp = req
-                .send(&[][..])
-                .map_err(|e| CacheError::Http(e.to_string()))?;
-            let status = resp.status().as_u16();
-            if status == 401
-                && attempt == 0
-                && let Some(challenge) = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-            {
-                self.exchange_bearer_token(challenge)?;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(CacheError::Http(format!(
-                    "POST {url} returned HTTP {status}"
-                )));
-            }
-            return Ok(resp);
-        }
-        Err(CacheError::Http(format!("POST {url} unauthorized")))
+            req.send(&[][..])
+                .map_err(|e| CacheError::Http(e.to_string()))
+        })
     }
 
     fn oci_put(
@@ -351,33 +426,13 @@ impl OciRulepackClient {
         content_type: &str,
         body: &[u8],
     ) -> Result<ureq::http::Response<ureq::Body>, CacheError> {
-        for attempt in 0..2 {
+        self.oci_send("PUT", url, true, |auth| {
             let mut req = self.http.put(url).header("Content-Type", content_type);
-            if let Some(auth) = self.current_auth_header() {
-                req = req.header("Authorization", &auth);
+            if let Some(h) = auth {
+                req = req.header("Authorization", h);
             }
-            let resp = req
-                .send(body)
-                .map_err(|e| CacheError::Http(e.to_string()))?;
-            let status = resp.status().as_u16();
-            if status == 401
-                && attempt == 0
-                && let Some(challenge) = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-            {
-                self.exchange_bearer_token(challenge)?;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(CacheError::Http(format!(
-                    "PUT {url} returned HTTP {status}"
-                )));
-            }
-            return Ok(resp);
-        }
-        Err(CacheError::Http(format!("PUT {url} unauthorized")))
+            req.send(body).map_err(|e| CacheError::Http(e.to_string()))
+        })
     }
 
     /// Discovers available SemVer rulepack versions on an OCI registry (`ADR-014 §4.1`):
@@ -617,6 +672,11 @@ impl OciRulepackClient {
             ANN_MIN_ENGINE_VERSION.into(),
             min_engine_version.to_string(),
         );
+        if let Some(ref src) = self.source_url
+            && !src.trim().is_empty()
+        {
+            annotations.insert(ANN_SOURCE.into(), src.clone());
+        }
         if let Some(sk) = signing_key {
             annotations.insert(ANN_SIGNATURE.into(), sign_rpack_bytes(rpack_bytes, sk));
         }
@@ -1044,5 +1104,179 @@ mod tests {
         let versions = anon.list_versions(&base, "hibouhq/fouine-rules").unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].version, "1.2.3");
+    }
+
+    #[test]
+    fn upgrade_scope_for_write_appends_push_to_pull_only_challenges() {
+        assert_eq!(
+            upgrade_scope_for_write("repository:hibouhq/fouine-rules:pull"),
+            "repository:hibouhq/fouine-rules:pull,push"
+        );
+        assert_eq!(
+            upgrade_scope_for_write("repository:hibouhq/fouine-rules:pull,push"),
+            "repository:hibouhq/fouine-rules:pull,push"
+        );
+        assert_eq!(
+            upgrade_scope_for_write("repository:a/b:push repository:c/d:pull registry:catalog:*"),
+            "repository:a/b:push,pull repository:c/d:pull,push registry:catalog:*"
+        );
+    }
+
+    #[test]
+    fn oci_push_upgrades_pull_only_ghcr_challenge_and_sets_source_annotation() {
+        let manifests: Arc<Mutex<DetMap<String, Vec<u8>>>> = Arc::new(Mutex::new(DetMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let realm = format!("{base}/token");
+
+        let m_srv = Arc::clone(&manifests);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && req_buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(hend) = header_end else { continue };
+                let hdr_str = String::from_utf8_lossy(&req_buf[..hend - 4]).to_string();
+                let hdr_lower = hdr_str.to_ascii_lowercase();
+                let body = req_buf[hend..hend + content_len].to_vec();
+                let mut first = hdr_str.lines().next().unwrap_or("").split_whitespace();
+                let method = first.next().unwrap_or("");
+                let target = first.next().unwrap_or("");
+
+                if method == "GET" && target.starts_with("/token?") {
+                    if !hdr_lower.contains("authorization: basic ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    } else {
+                        let jwt = if target.contains("pull%2Cpush")
+                            || target.contains("pull,push")
+                            || target.contains("push%2Cpull")
+                            || target.contains("push,pull")
+                        {
+                            "ghcr-write-jwt"
+                        } else {
+                            "ghcr-pull-only-jwt"
+                        };
+                        let resp_body = format!(r#"{{"token":"{jwt}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else if method == "GET"
+                    && target.starts_with("/v2/hibouhq/fouine-rules/manifests/index")
+                {
+                    if !hdr_lower.contains("authorization: bearer ghcr-pull-only-jwt")
+                        && !hdr_lower.contains("authorization: bearer ghcr-write-jwt")
+                    {
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"ghcr.io\",scope=\"repository:hibouhq/fouine-rules:pull\"\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if let Some(data) = m_srv.lock().unwrap().get("index").cloned() {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&data);
+                    } else {
+                        let resp_body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":10,"annotations":{"org.opencontainers.image.version":"0.0.1","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"1"}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else if method == "POST" || method == "PUT" {
+                    if hdr_lower.contains("authorization: bearer ghcr-pull-only-jwt") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    } else if !hdr_lower.contains("authorization: bearer ghcr-write-jwt") {
+                        // Mirror GHCR's exact behavior: return :pull scope even on POST/PUT challenges.
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"ghcr.io\",scope=\"repository:hibouhq/fouine-rules:pull\"\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if method == "POST" && target.contains("/blobs/uploads/") {
+                        let resp = "HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: /v2/hibouhq/fouine-rules/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if method == "PUT" && target.contains("/blobs/uploads/") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    } else if method == "PUT" && target.contains("/manifests/") {
+                        let tag = target.rsplit('/').next().unwrap_or("").to_string();
+                        m_srv.lock().unwrap().insert(tag, body);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let client = OciRulepackClient::with_credentials(
+            Some("ggjulio".into()),
+            Some("ghs_mock_token".into()),
+        )
+        .with_source_url(Some("https://github.com/hibouhq/fouine".into()));
+
+        // Seed the cached token as read-only first, then verify push_rpack upgrades to :pull,push.
+        let initial = client.list_versions(&base, "hibouhq/fouine-rules").unwrap();
+        assert_eq!(initial.len(), 1);
+
+        let payload = b"FRPK\x00\x00\x00\x01ghcr-push-test";
+        let m_sha = client
+            .push_rpack(
+                &base,
+                "hibouhq/fouine-rules",
+                "0.1.0",
+                "0.1.0",
+                1,
+                payload,
+                None,
+            )
+            .unwrap();
+        assert_eq!(m_sha.len(), 64);
+
+        let guard = manifests.lock().unwrap();
+        let manifest_json = String::from_utf8(guard.get("0.1.0").unwrap().clone()).unwrap();
+        assert!(
+            manifest_json.contains(
+                r#""org.opencontainers.image.source":"https://github.com/hibouhq/fouine""#
+            ),
+            "expected ANN_SOURCE in pushed manifest: {manifest_json}"
+        );
     }
 }

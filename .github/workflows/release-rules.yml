@@ -47,6 +47,7 @@ jobs:
         env:
           FOUINE_OCI_USER: ${{ github.actor }}
           FOUINE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOUINE_OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
         run: |
           VERSION="${GITHUB_REF_NAME#rules/v}"
           cargo run --locked --release -p fouine-cli -- rules push \
@@ -63,10 +64,18 @@ jobs:
 
           - name: Sign checksums with keyless Sigstore cosign
             run: |
-              cosign sign-blob --yes \
-                --output-signature release-artifacts/SHA256SUMS.sig \
-                --output-certificate release-artifacts/SHA256SUMS.cert \
-                release-artifacts/SHA256SUMS
+              for attempt in 1 2 3; do
+                if cosign sign-blob --yes \
+                  --output-signature release-artifacts/SHA256SUMS.sig \
+                  --output-certificate release-artifacts/SHA256SUMS.cert \
+                  release-artifacts/SHA256SUMS; then
+                  exit 0
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  exit 1
+                fi
+                sleep $((attempt * 5))
+              done
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
