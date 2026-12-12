@@ -314,11 +314,7 @@ fn dir_excluded(dir_rel: &str, exclude_globs: &[String], rules: &[IgnoreRule]) -
 /// Reports whether a workspace-relative `RepoPath` under `root` is eligible for analysis,
 /// matching the exact built-in directory skips, nested-`.git` isolation, `.gitignore`/`.fouineignore`,
 /// and `--exclude` globs enforced by [`load_workspace_files_filtered`].
-pub fn is_workspace_file_eligible(
-    root: &Path,
-    path: &RepoPath,
-    exclude_globs: &[String],
-) -> bool {
+pub fn is_workspace_file_eligible(root: &Path, path: &RepoPath, exclude_globs: &[String]) -> bool {
     let fname = path.file_name();
     if fname == ".fouine.yaml" || !is_supported_file(path) {
         return false;
@@ -342,8 +338,7 @@ pub fn is_workspace_file_eligible(
         }
         ancestor_rel.push_str(seg);
         let ancestor_abs = root.join(&ancestor_rel);
-        if ancestor_abs.join(".git").exists()
-            || dir_excluded(&ancestor_rel, exclude_globs, &rules)
+        if ancestor_abs.join(".git").exists() || dir_excluded(&ancestor_rel, exclude_globs, &rules)
         {
             return false;
         }

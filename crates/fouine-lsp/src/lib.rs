@@ -34,8 +34,8 @@ use fouine_rules::{CompiledRulePack, IgnoreEntry, RuleMode, apply_repo_ignores};
 use fouine_scheduler::{ResourceBudget, ResourceProfile};
 use fouine_taint::{
     Finding, FindingSeverity, NoopSummaryCache, SymbolGraph, TaintSolveOutput,
-    compute_scc_summary_key, condense_scc_dag, match_suppression, solve_scc,
-    solve_taint_summaries, solve_taint_summaries_with_jobs, stitch_findings,
+    compute_scc_summary_key, condense_scc_dag, match_suppression, solve_scc, solve_taint_summaries,
+    solve_taint_summaries_with_jobs, stitch_findings,
 };
 use fouine_worker::{
     ScanConfig, is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered,
@@ -196,8 +196,8 @@ impl LspServerState {
     pub fn did_open_or_change(&mut self, path: RepoPath, text: String) -> Vec<LspDiagnostic> {
         let text = String::from_utf8(normalize_newlines(text.as_bytes())).unwrap_or(text);
         let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
-        let edit = (!old_text.is_empty() && old_text != text)
-            .then(|| compute_input_edit(old_text, &text));
+        let edit =
+            (!old_text.is_empty() && old_text != text).then(|| compute_input_edit(old_text, &text));
         if let Some(ts_lang) = ts_language_for(&path) {
             let mut parser = Parser::new();
             if parser.set_language(&ts_lang).is_ok() {
@@ -402,7 +402,8 @@ impl LspServerState {
                 && let Some(facts) = c.get_unit_facts(k)
             {
                 self.stats.unit_cache_hits += 1;
-                self.cached_units.insert(p.clone(), (buf_digest, facts.clone()));
+                self.cached_units
+                    .insert(p.clone(), (buf_digest, facts.clone()));
                 code_units.push(facts);
                 continue;
             }
@@ -454,7 +455,8 @@ impl LspServerState {
         {
             cached.clone()
         } else {
-            let mut computed = analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
+            let mut computed =
+                analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
             self.pack.evaluate_iac_graph_rules(&mut computed);
             self.cached_iac = Some((iac_digest, computed.clone()));
             computed
@@ -606,7 +608,11 @@ impl LspServerState {
             let scanned: Vec<(&RepoPath, ContentDigest, Vec<Finding>)> = secret_misses
                 .par_iter()
                 .map(|&(p, src, digest)| {
-                    (p, digest, self.pack.scan_secrets_as_findings(p.as_str(), src))
+                    (
+                        p,
+                        digest,
+                        self.pack.scan_secrets_as_findings(p.as_str(), src),
+                    )
                 })
                 .collect();
             for (p, digest, found) in scanned {
@@ -795,14 +801,8 @@ impl LspServerState {
             return facts.clone();
         }
         let existing_tree = self.trees.get(path);
-        let facts = extract_unit_with_cst(
-            &self.pack,
-            &self.config,
-            path,
-            text,
-            digest,
-            existing_tree,
-        );
+        let facts =
+            extract_unit_with_cst(&self.pack, &self.config, path, text, digest, existing_tree);
         if frontend_for(path).is_some() {
             self.cached_units
                 .insert(path.clone(), (digest, facts.clone()));
@@ -2086,8 +2086,12 @@ fn append_cst_and_dynamic_taint_findings(
         &parsed_tree
     };
 
-    let mut all_matches =
-        pack.match_cst_rules(tree_ref, facts.language, text, config.debug_disable_prefilter);
+    let mut all_matches = pack.match_cst_rules(
+        tree_ref,
+        facts.language,
+        text,
+        config.debug_disable_prefilter,
+    );
     all_matches.extend(pack.match_dynamic_taint_rules(tree_ref, facts.language, text));
     if all_matches.is_empty() {
         return;
