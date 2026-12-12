@@ -1011,15 +1011,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let cand_str = fs::read_to_string(&candidate)?;
                 let cand_obs = parse_sarif_observations("fouine", &cand_str)?;
 
-                let pack = CompiledRulePack::builtin_default();
-                let supported_cwes: DetSet<u32> = pack
-                    .rules
-                    .iter()
-                    .flat_map(|r| r.cwe_ids.iter().copied())
-                    .collect();
-                let scan_out = scan_directory(&source_root, &pack, &ScanConfig::default())?;
-
-                let mut reports = Vec::new();
+                let mut parsed_baselines = Vec::with_capacity(baselines.len());
+                let mut needed_paths: DetSet<PathBuf> = DetSet::new();
+                for obs in &cand_obs {
+                    if fouine_worker::is_workspace_file_eligible(&source_root, &obs.path, &[])
+                        && source_root.join(obs.path.as_str()).is_file()
+                    {
+                        needed_paths.insert(PathBuf::from(obs.path.as_str()));
+                    }
+                }
                 for spec in baselines {
                     let (kind, path_str) = spec
                         .split_once('=')
@@ -1031,11 +1031,40 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         "veracode" => parse_veracode_xml(&body),
                         _ => parse_sarif_observations(kind, &body)?,
                     };
+                    for obs in &base_obs {
+                        if fouine_worker::is_workspace_file_eligible(&source_root, &obs.path, &[])
+                            && source_root.join(obs.path.as_str()).is_file()
+                        {
+                            needed_paths.insert(PathBuf::from(obs.path.as_str()));
+                        }
+                    }
+                    parsed_baselines.push((kind.to_string(), base_obs));
+                }
+
+                let pack = CompiledRulePack::builtin_default();
+                let supported_cwes: DetSet<u32> = pack
+                    .rules
+                    .iter()
+                    .flat_map(|r| r.cwe_ids.iter().copied())
+                    .collect();
+                let units = if needed_paths.is_empty() {
+                    Vec::new()
+                } else {
+                    let targets: Vec<PathBuf> = needed_paths.into_iter().collect();
+                    let mut cfg = ScanConfig::default();
+                    cfg.budget.jobs = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4);
+                    fouine_worker::scan_targets(&source_root, &targets, &pack, &cfg)?.units
+                };
+
+                let mut reports = Vec::new();
+                for (kind, base_obs) in &parsed_baselines {
                     reports.push(compare_observations(
                         kind,
                         &cand_obs,
-                        &base_obs,
-                        &scan_out.units,
+                        base_obs,
+                        &units,
                         &supported_cwes,
                     ));
                 }

@@ -901,47 +901,54 @@ mod tests {
                 let target = first.next().unwrap_or("");
 
                 if method == "POST" && target.contains("/blobs/uploads/") {
-                    let resp = "HTTP/1.1 202 Accepted\r\nLocation: /v2/acme/rules/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n";
+                    let resp = "HTTP/1.1 202 Accepted\r\nConnection: close\r\nLocation: /v2/acme/rules/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 } else if method == "PUT" && target.contains("/blobs/uploads/") {
                     if let Some(dig) = target.split("digest=sha256:").nth(1) {
                         b_srv.lock().unwrap().insert(dig.to_string(), body);
                     }
-                    let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
                 } else if method == "PUT" && target.contains("/manifests/") {
                     let tag = target.rsplit('/').next().unwrap_or("").to_string();
                     let sha = sha256_hex(&body);
                     let mut guard = m_srv.lock().unwrap();
                     guard.insert(tag, body.clone());
                     guard.insert(format!("sha256:{sha}"), body);
-                    let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    );
                 } else if method == "GET" && target.contains("/manifests/") {
                     let tag = target.rsplit('/').next().unwrap_or("");
                     if let Some(data) = m_srv.lock().unwrap().get(tag).cloned() {
                         let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                             data.len()
                         );
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(&data);
                     } else {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
                     }
                 } else if method == "GET" && target.contains("/blobs/sha256:") {
                     let dig = target.rsplit("sha256:").next().unwrap_or("");
                     if let Some(data) = b_srv.lock().unwrap().get(dig).cloned() {
                         let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
                             data.len()
                         );
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(&data);
                     } else {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        );
                     }
                 }
+                let _ = stream.flush();
             }
         });
 

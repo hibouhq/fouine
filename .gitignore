@@ -1,3 +1,6 @@
 /target/
 *.fpack
+.bench-out/
+__pycache__/
+*.py[cod]
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07). Complements [ADR-011](011-verification-fuzzing-and-soundness-proofs.md)
+Proposed (2026-12-07; amended 2026-12-12 with ephemeral on-the-fly parity harness `scripts/bench/benchmark.py`). Complements [ADR-011](011-verification-fuzzing-and-soundness-proofs.md)
 and directly supports [Hibou ADR-041 §18](https://github.com/hibouhq/hibou/blob/main/docs/adr/041-regulated-environments-replacing-veracode.md)
 (*parallel-run comparison to replace incumbent enterprise scanners*).
 
@@ -154,6 +154,28 @@ optional transient systemd/cgroup scope (`systemd-run --user --scope -p MemoryMa
 - Cold wall-clock (`s`), Warm-cache wall-clock (`s`), User+Sys CPU (`s`), Peak RSS (`MiB`),
   Disk CAS / DB bytes written, and True Positive / False Positive / Youden Index
   (`J = TPR - FPR`) when ground-truth annotations exist.
+
+### 7. Ephemeral Apples-to-Apples Parity Harness (`scripts/bench/benchmark.py`)
+
+For continuous head-to-head parity and throughput regression testing against upstream rule
+packs (`opengrep-rules`, `fouine/rules`, or future scanner adapters such as `codeql`) on
+arbitrary local directories or shallow-cloned large OSS repositories (`moby/moby`,
+`spring-projects/spring-framework`):
+
+1. **Zero External Rules Stored in Repository:** `scripts/bench/benchmark.py` clones or
+   reads external rule corpora exclusively in ephemeral scratch storage (`/tmp` /
+   `.bench-out`, gitignored), splits single rules on the fly, and filters them
+   symmetrically through **every** participating scanner's validator (`fouine rules compile
+   --namespace custom` and `opengrep scan --validate`) so neither engine runs rules
+   unsupported by the other (e.g., PCRE backtracking or unsupported rule keys).
+2. **Symmetric Competitor Scope Alignment:** Fouine's core CLI scans test files by default
+   so first-party users never lose test-code coverage unless a rule explicitly sets
+   `paths.exclude`. When benchmarking head-to-head against a competitor whose default audit
+   scope skips test paths (such as `opengrep`), `benchmark.py` stages an isolated target
+   tree with standard test directories and test filenames stripped symmetrically for
+   **both** scanners by default (overridable via `--include-tests`), ensuring Cold/Warm
+   wall-clock, Peak RSS, Exact Matches, False Negatives (`baseline \ fouine`), and Extra
+   Detections (`fouine \ baseline`) measure pure engine parity rather than file-scope drift.
 
 ## Consequences
 

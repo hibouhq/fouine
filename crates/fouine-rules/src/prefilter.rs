@@ -16,6 +16,61 @@ pub enum PatternExpr {
     Any,
 }
 
+fn try_parse_qualified_type_metavar(rest: &str) -> Option<(&str, usize)> {
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    let mut dots = 0usize;
+    let mut last_seg;
+    loop {
+        let start = pos;
+        if pos >= bytes.len() || !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+            return None;
+        }
+        while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        last_seg = &rest[start..pos];
+        if pos < bytes.len() && bytes[pos] == b'.' {
+            dots += 1;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if dots == 0
+        || !last_seg
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let after_ty = pos;
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            let close_rel = rest[pos..].find('>')?;
+            pos += close_rel + 1;
+        } else if bytes[pos..].starts_with(b"[]") {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    let ws_start = pos;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos == ws_start || pos + 1 >= bytes.len() || bytes[pos] != b'$' {
+        return None;
+    }
+    let after_dollar = bytes[pos + 1];
+    if after_dollar.is_ascii_alphanumeric() || after_dollar == b'_' {
+        Some((last_seg, after_ty.max(pos)))
+    } else {
+        None
+    }
+}
+
 impl PatternExpr {
     /// Extracts fixed identifier/keyword tokens from an OpenGrep snippet by stripping
     /// metavariables (`$VAR`, `$_`, `$...ARGS`), typed metavariables (`(Type $VAR)`), and ellipses (`...`).
@@ -29,8 +84,12 @@ impl PatternExpr {
             let Some(ch) = snippet[i..].chars().next() else {
                 break;
             };
-            // Skip typed metavariable `(TypeName $VAR)` completely so `TypeName` is never
-            // required as a literal in files where the variable type is declared elsewhere!
+            // Typed metavariable `(TypeName $VAR)`:
+            // - When inside a call argument (`renderRaw((HttpServletRequest $REQ))`), skip `TypeName`
+            //   so cross-file return-value calls without local type imports still pass prefiltering (`Gate 7`).
+            // - When leading at index 0 (`(HttpServletRequest $REQ)`, `(java.io.File $F) = ...`,
+            //   `(PrintWriter $W).$M(...)`), the short base type (`HttpServletRequest`, `File`, `PrintWriter`)
+            //   is required in the file (`ADR-007 §2.1`).
             if ch == '('
                 && let Some(close_rel) = snippet[i + 1..].find(')')
             {
@@ -40,14 +99,62 @@ impl PatternExpr {
                     && parts[1].starts_with('$')
                     && parts[0]
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && !parts[0].ends_with(',')
+                    && parts[0].chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(
+                                c,
+                                '_' | '.' | ':' | '[' | ']' | '<' | '>' | '$' | ',' | '*'
+                            )
+                    })
                 {
                     if !cur.is_empty() {
                         literals.push(std::mem::take(&mut cur));
                     }
+                    if snippet[..i].trim().is_empty() {
+                        let base_ty = parts[0]
+                            .split('<')
+                            .next()
+                            .unwrap_or(parts[0])
+                            .trim_matches(|c: char| matches!(c, '[' | ']' | '*' | '&' | '?'))
+                            .rsplit(['.', ':'])
+                            .next()
+                            .unwrap_or("");
+                        if base_ty.len() >= 2 {
+                            literals.push(base_ty.to_string());
+                        }
+                    }
                     i += close_rel + 2;
                     continue;
                 }
+            }
+            // Skip quoted OpenGrep string-regex literals `"=~/.../[flags]"` completely so regex
+            // alternations like `"=~/(sh|bash|zsh)/"` never become required `AND` literals!
+            if (bytes[i..].starts_with(b"\"=~/") || bytes[i..].starts_with(b"'=~/"))
+                && let Some(quote) = snippet[i..].chars().next()
+            {
+                if !cur.is_empty() {
+                    literals.push(std::mem::take(&mut cur));
+                }
+                i += quote.len_utf8();
+                let mut escaped = false;
+                for qch in snippet[i..].chars() {
+                    i += qch.len_utf8();
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if qch == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if qch == quote {
+                        break;
+                    }
+                }
+                continue;
             }
             if ch == '$' {
                 if !cur.is_empty() {
@@ -61,6 +168,19 @@ impl PatternExpr {
                         break;
                     }
                 }
+                continue;
+            }
+            // Qualified type declaration (`java.sql.Statement $S`, `groovy.lang.GroovyShell $SHELL`):
+            // omit lowercase package prefixes (`java`, `sql`, `groovy`, `lang`) and require only
+            // the short `UpperType` so files using `import java.sql.*;` or same-package types pass.
+            if cur.is_empty()
+                && ch.is_ascii_lowercase()
+                && let Some((short_ty, consumed)) = try_parse_qualified_type_metavar(&snippet[i..])
+            {
+                if short_ty.len() >= 2 {
+                    literals.push(short_ty.to_string());
+                }
+                i += consumed;
                 continue;
             }
             if ch.is_alphanumeric() || ch == '_' {

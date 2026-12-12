@@ -10,7 +10,7 @@ rules:
       - pattern: Cipher.getInstance($ALG)
       - metavariable-regex:
           metavariable: $ALG
-          regex: "(?i)(DES|RC2|RC4|Blowfish|/ECB/)"
+          regex: "(?i)(DES|RC2|RC4|Blowfish|.*/ECB/)"
   - id: H-JAVA-014
     name: tls-skip-verify
     languages: [java]

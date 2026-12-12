@@ -181,10 +181,14 @@ pub fn stitch_findings(
 ) -> Vec<Finding> {
     let units_by_path: DetMap<RepoPath, &UnitFacts> =
         units.iter().map(|u| (u.path.clone(), u)).collect();
-    let line_indexes: DetMap<RepoPath, LineIndex> = sources_by_path
-        .iter()
-        .map(|(p, src)| (p.clone(), LineIndex::new(src.as_bytes())))
-        .collect();
+    let mut line_indexes: DetMap<RepoPath, LineIndex> = if solved.summaries.is_empty() {
+        DetMap::new()
+    } else {
+        sources_by_path
+            .iter()
+            .map(|(p, src)| (p.clone(), LineIndex::new(src.as_bytes())))
+            .collect()
+    };
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut fp_occurrences: DetMap<(RepoPath, String, String, String), u32> = DetMap::new();
@@ -311,11 +315,37 @@ pub fn stitch_findings(
     }
 
     for unit in units {
-        let Some(line_idx) = line_indexes.get(&unit.path) else {
+        if unit.ast_findings.is_empty() && unit.invalid_suppression_lines.is_empty() {
             continue;
-        };
+        }
+        if !unit.ast_findings.is_empty() {
+            if !line_indexes.contains_key(&unit.path)
+                && let Some(src) = sources_by_path.get(&unit.path)
+            {
+                line_indexes.insert(unit.path.clone(), LineIndex::new(src.as_bytes()));
+            }
+            for cand in &unit.ast_findings {
+                if let Some(ref origin) = cand.origin {
+                    let paths = std::iter::once(&origin.template_span.path)
+                        .chain(origin.value_origin.iter().map(|v| &v.path))
+                        .chain(origin.helper_chain.iter().map(|h| &h.path));
+                    for p in paths {
+                        if !line_indexes.contains_key(p)
+                            && let Some(src) = sources_by_path.get(p)
+                        {
+                            line_indexes.insert(p.clone(), LineIndex::new(src.as_bytes()));
+                        }
+                    }
+                }
+            }
+        }
+        let line_idx = line_indexes.get(&unit.path);
+        if !unit.ast_findings.is_empty() && line_idx.is_none() {
+            continue;
+        }
 
         for cand in &unit.ast_findings {
+            let line_idx = line_idx.expect("checked Some above");
             let (rule_name, cwe_ids, severity) = ast_rule_meta
                 .get(&cand.rule_id)
                 .cloned()

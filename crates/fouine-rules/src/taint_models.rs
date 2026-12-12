@@ -423,7 +423,7 @@ pub fn lower_opengrep_taint_to_models(
     sinks: &[RuleClause],
     repo_local_only: bool,
     out_models: &mut TaintModelSet,
-) -> (SourceModelId, SinkModelId, u64) {
+) -> (SourceModelId, SinkModelId, u64, bool) {
     let src_id = resolve_source_name(&format!("opengrep:src:{rule_id}"));
     let sink_id = resolve_sink_name(&format!("opengrep:sink:{rule_id}"));
     let san_bit = resolve_sanitizer_bit(
@@ -436,6 +436,14 @@ pub fn lower_opengrep_taint_to_models(
     } else {
         1u64 << san_bit
     };
+
+    if languages.is_empty()
+        || sources.iter().any(clause_has_cst_only_guards)
+        || sanitizers.iter().any(clause_has_cst_only_guards)
+        || sinks.iter().any(clause_has_cst_only_guards)
+    {
+        return (src_id, sink_id, san_mask, false);
+    }
 
     let mut src_token_seqs = Vec::new();
     for c in sources {
@@ -452,6 +460,18 @@ pub fn lower_opengrep_taint_to_models(
     let mut sink_token_seqs = Vec::new();
     for c in sinks {
         collect_clause_tokens(c, &mut sink_token_seqs);
+    }
+
+    if src_token_seqs.is_empty()
+        || sink_token_seqs.is_empty()
+        || src_token_seqs
+            .iter()
+            .any(|t| classify_pattern_tokens(t).is_none())
+        || sink_token_seqs
+            .iter()
+            .any(|t| classify_pattern_tokens(t).is_none())
+    {
+        return (src_id, sink_id, san_mask, false);
     }
 
     for &lang in languages {
@@ -580,7 +600,34 @@ pub fn lower_opengrep_taint_to_models(
         }
     }
 
-    (src_id, sink_id, san_mask)
+    (src_id, sink_id, san_mask, true)
+}
+
+fn clause_has_cst_only_guards(clause: &RuleClause) -> bool {
+    match clause {
+        RuleClause::Pattern(toks) => {
+            matches!(toks.first(), Some(crate::PatToken::TypedMetavar { .. }))
+                || toks.iter().any(|t| {
+                    matches!(
+                        t,
+                        crate::PatToken::AnyString
+                            | crate::PatToken::StringMetavar(_)
+                            | crate::PatToken::StringRegex(_)
+                    )
+                })
+        }
+        RuleClause::Patterns(subs) | RuleClause::PatternEither(subs) => {
+            subs.iter().any(clause_has_cst_only_guards)
+        }
+        RuleClause::FocusMetavariable(_) => false,
+        RuleClause::PatternInside(_)
+        | RuleClause::PatternNot(_)
+        | RuleClause::PatternNotInside(_)
+        | RuleClause::MetavariableRegex { .. }
+        | RuleClause::MetavariableComparison { .. }
+        | RuleClause::PatternRegex(_)
+        | RuleClause::MetavariablePattern { .. } => true,
+    }
 }
 
 enum PatternTarget {

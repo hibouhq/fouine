@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md), 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md)). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
+Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md), 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md), 2026-12-12 for cold-scan CST fast paths, deterministic DP memoization, and OpenGrep YAML parity). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
 and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
 
 ## Context
@@ -46,10 +46,15 @@ identified by `BLAKE3` digest:
    - Each rule's AST pattern boolean tree lowers into a monotonic Required-Literal
      Formula `L(P)`:
      - `L(pattern)` = conjunction (`AND`) of fixed identifier/keyword/operator tokens in
-       the pattern snippet after stripping metavariables (`$X`, `$_`, `...`) and
-       language-aliased syntactic sugar;
-     - `L(P1 AND P2) = L(P1) ∧ L(P2)` (includes `patterns` and `pattern-inside`!);
+       the pattern snippet after stripping metavariables (`$X`, `$_`, `...`), quoted
+       string-regexes (`"=~/.../"`), and language-aliased syntactic sugar;
+     - `L(P1 AND P2) = L(P1) ∧ L(P2)` (evaluated recursively across arbitrarily nested
+       `patterns`, `pattern-inside`, and `pattern-either` clauses);
      - `L(P1 OR P2) = L(P1) ∨ L(P2)` (`pattern-either`);
+     - `L(mode: taint) = L(Or(pattern-sources)) ∧ L(Or(pattern-sinks))` — every intra-file
+       `dynamic_taint` fallback rule participates in the exact same `AhoCorasick`
+       prefilter so files lacking either a source or a sink literal never trigger
+       `tree-sitter` parsing or AST taint walks;
      - `L(NOT P) = TRUE` (`pattern-not` and `pattern-not-inside` **never** contribute
        required literals — guaranteeing monotonicity so negations can never cause a false
        skip!).
@@ -71,10 +76,31 @@ identified by `BLAKE3` digest:
        set in the file's prefilter bitset;
      - Performs structural unification on metavariables (`$X` bound twice requires AST
        token-equivalence modulo trivia and redundant parentheses!), ellipsis `...`
-       sequence/statement matching, `metavariable-regex` (compiled via bounded
-       `regex-automata` DFA, zero backtracking!), `metavariable-comparison` (constant-
-       folded numeric/version expression evaluator), `metavariable-pattern`, and
-       `focus-metavariable`.
+       sequence/statement matching, `metavariable-regex` (compiled once per thread in a
+       deterministic `DetMap` cache via linear `regex-automata` DFA, zero backtracking!),
+       `metavariable-comparison` (fail-closed base-aware numeric evaluator supporting
+       decimal, `0o`/leading-zero octal, `0x` hex, `0b` binary, and explicit `base: 8|16`),
+       `metavariable-pattern`, string-regex literals (`"=~/.../[i]"`), `paths.include` /
+       `paths.exclude` glob scoping, and `focus-metavariable` (string or list);
+     - Shares **one** tokenized CST leaf array and leaf-token `DetSet` across all active
+       CST and `dynamic_taint` rules per file, applies an `O(1)` per-node `NodeFastFilter`
+       (`min_tokens`, head/tail literal anchors, required literal) before allocating
+       `MatchEnv`, and bounds adversarial multi-ellipsis patterns (`... A ... B ...`) via
+       **deterministic DP memoization** of failed `(pattern_idx, token_idx, fnv1a_bindings_hash)`
+       states capped at `65,536` states per AST node (~`1.5 MiB` max scratch RAM/thread,
+       zero wall-clock timers, 100% bit-identical across runs and machines);
+     - Normalizes Go grouped `import ( ... )` specs for `pattern-inside: import "pkg"`,
+       Go method receivers / return signatures on `func $F(...) { ... }`, and optional
+       list-separator commas adjacent to `...` in struct/call/array literals.
+
+4. **CST-Only Language Fast Path (Zero Dead `FlowIR` / `SymbolGraph` Work):**
+   - When the active `.rpack` contains **zero** cross-file `TaintRuleSpec`s targeting a
+     language (and OpenGrep `mode: taint` rules that execute via `dynamic_taint` fallback
+     are marked `RuleMode::Search` rather than orphan `RuleMode::Taint`), Stage 1 skips
+     ANF `FlowIR` lowering and `unit_facts` CAS serialization for that language while still
+     enforcing `FuelLimits` and extracting `#nosec` / `fouine:disable` suppressions
+     (`H-META-001`), and Stage 2 skips `SymbolGraph` construction and SCC fixpoint solving
+     entirely when `taint_specs` is empty — parsing each candidate file at most once.
 
 3. **Global Taint Anchor & Framework Model Deduplication:**
    - Across 200 taint rules, canonicalized `pattern-sources`, `pattern-propagators`,

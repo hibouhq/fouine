@@ -360,7 +360,13 @@ fn walk_dir_paths(
     out: &mut Vec<(RepoPath, PathBuf)>,
 ) -> io::Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|e| {
+            let e = e.ok()?;
+            if e.file_type().ok()?.is_symlink() {
+                return None;
+            }
+            Some(e.path())
+        })
         .collect();
     entries.sort();
 
@@ -492,7 +498,7 @@ pub fn run_worker_stage1_shard(
         .map(|(p, s)| (p.clone(), s.clone()))
         .collect();
 
-    let (units, recomputed, _cached) = extract_code_units(&subset, pack, config, Some(cas));
+    let (units, recomputed, _cached) = extract_code_units(&subset, pack, config, false, Some(cas));
     (units, recomputed)
 }
 
@@ -526,8 +532,8 @@ pub fn scan_workspace_in_memory(
     let normalized_files: &DetMap<RepoPath, String> = owned_normalized.as_ref().unwrap_or(files);
 
     let local_cas = config.cache_dir.as_ref().map(LocalCas::new);
-    let (mut units, recomputed_units, cached_units) =
-        extract_code_units(normalized_files, pack, config, local_cas.as_ref());
+    let (mut units, mut recomputed_units, mut cached_units) =
+        extract_code_units(normalized_files, pack, config, true, local_cas.as_ref());
 
     let known_ids = pack.known_rule_ids();
     let mut iac_units = extract_or_load_iac_units(
@@ -539,54 +545,71 @@ pub fn scan_workspace_in_memory(
     );
     let iac_units_count = iac_units.len();
     units.append(&mut iac_units);
-    apply_cst_rules_to_units(
+    let taint_langs = active_taint_languages(pack);
+    let (cst_recomputed, cst_cached) = apply_cst_rules_to_units(
         &mut units,
         normalized_files,
         pack,
+        &taint_langs,
         config.debug_disable_prefilter,
         config.budget.jobs.max(1),
         local_cas.as_ref(),
     );
+    recomputed_units += cst_recomputed;
+    cached_units += cst_cached;
     units.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let scip_overrides = config
-        .scip_index
-        .as_deref()
-        .map(load_scip_overrides)
-        .unwrap_or_default();
-    let graph =
-        SymbolGraph::build_with_scip(&units, config.limits.max_dispatch_targets, scip_overrides);
-    let prev_digests = local_cas
-        .as_ref()
-        .map(LocalCas::previous_summary_digests)
-        .unwrap_or_default();
-
-    let noop_cache = NoopSummaryCache;
-    let summary_cache: &dyn SummaryCache = match &local_cas {
-        Some(cas) => cas,
-        None => &noop_cache,
-    };
-
-    let stage2_jobs = if config.force_spill {
-        1
+    let (graph, solved) = if pack.taint_specs.is_empty() {
+        (
+            SymbolGraph::build(&[], config.limits.max_dispatch_targets),
+            fouine_taint::TaintSolveOutput::default(),
+        )
     } else {
-        config.budget.jobs.max(1)
-    };
-    let solved = solve_taint_summaries_with_jobs(
-        &graph,
-        pack.taint_model_pack_digest,
-        config.limits,
-        summary_cache,
-        if prev_digests.is_empty() {
-            None
+        let scip_overrides = config
+            .scip_index
+            .as_deref()
+            .map(load_scip_overrides)
+            .unwrap_or_default();
+        let graph = SymbolGraph::build_with_scip(
+            &units,
+            config.limits.max_dispatch_targets,
+            scip_overrides,
+        );
+        let prev_digests = local_cas
+            .as_ref()
+            .map(LocalCas::previous_summary_digests)
+            .unwrap_or_default();
+
+        let noop_cache = NoopSummaryCache;
+        let summary_cache: &dyn SummaryCache = match &local_cas {
+            Some(cas) => cas,
+            None => &noop_cache,
+        };
+
+        let stage2_jobs = if config.force_spill {
+            1
         } else {
-            Some(&prev_digests)
-        },
-        stage2_jobs,
-    );
+            config.budget.jobs.max(1)
+        };
+        let solved = solve_taint_summaries_with_jobs(
+            &graph,
+            pack.taint_model_pack_digest,
+            config.limits,
+            summary_cache,
+            if prev_digests.is_empty() {
+                None
+            } else {
+                Some(&prev_digests)
+            },
+            stage2_jobs,
+        );
+        (graph, solved)
+    };
 
     if let Some(ref cas) = local_cas {
-        if solved.stats.recomputed_sccs > 0 || !cas.has_summary_pack() {
+        if !pack.taint_specs.is_empty()
+            && (solved.stats.recomputed_sccs > 0 || !cas.has_summary_pack())
+        {
             let _ = cas.flush_summary_pack();
         }
         if recomputed_units > 0 || solved.stats.recomputed_sccs > 0 {
@@ -614,8 +637,27 @@ pub fn scan_workspace_in_memory(
         &pack.taint_specs,
         &ast_meta,
     );
-    for (p, src) in normalized_files {
-        findings.extend(pack.scan_secrets_as_findings(p.as_str(), src));
+    {
+        use rayon::prelude::*;
+        let has_secrets = !pack.secret_rules.is_empty();
+        let sec_jobs = config.budget.jobs.max(1);
+        let file_vec: Vec<(&RepoPath, &String)> = normalized_files
+            .iter()
+            .filter(|(_, src)| has_secrets || fouine_core::contains_suppression_hint(src))
+            .collect();
+        if sec_jobs <= 1 || file_vec.len() < 32 {
+            for (p, src) in file_vec {
+                findings.extend(pack.scan_secrets_as_findings(p.as_str(), src));
+            }
+        } else {
+            let secret_batches: Vec<Vec<fouine_taint::Finding>> = file_vec
+                .into_par_iter()
+                .map(|(p, src)| pack.scan_secrets_as_findings(p.as_str(), src))
+                .collect();
+            for batch in secret_batches {
+                findings.extend(batch);
+            }
+        }
     }
     findings.sort_by(|a, b| {
         a.rule_id
@@ -922,6 +964,67 @@ fn compute_workspace_snapshot_key(
     ContentDigest::hash("fouine.workspace.snapshot.v1", &[&buf])
 }
 
+fn empty_unit_facts(
+    path: &RepoPath,
+    language: fouine_ir::LanguageId,
+    content_digest: ContentDigest,
+) -> UnitFacts {
+    UnitFacts {
+        file_id: fouine_core::FileId::from_path(path),
+        path: path.clone(),
+        language,
+        content_digest,
+        declarations: Vec::new(),
+        imports: fouine_ir::ImportScope::default(),
+        callables: DetMap::new(),
+        resources: Vec::new(),
+        suppressions: Vec::new(),
+        invalid_suppression_lines: Vec::new(),
+        ast_findings: Vec::new(),
+        spans: fouine_ir::SpanTable::default(),
+        skipped: None,
+        boundary_notices: Vec::new(),
+    }
+}
+
+fn active_taint_languages(pack: &CompiledRulePack) -> fouine_core::DetSet<fouine_ir::LanguageId> {
+    if pack.taint_specs.iter().any(|s| s.languages.is_empty()) {
+        return [
+            fouine_ir::LanguageId::Java,
+            fouine_ir::LanguageId::Go,
+            fouine_ir::LanguageId::Rust,
+            fouine_ir::LanguageId::TypeScript,
+            fouine_ir::LanguageId::Python,
+            fouine_ir::LanguageId::CSharp,
+            fouine_ir::LanguageId::Kotlin,
+            fouine_ir::LanguageId::Php,
+            fouine_ir::LanguageId::Cpp,
+            fouine_ir::LanguageId::Ruby,
+        ]
+        .into_iter()
+        .collect();
+    }
+    pack.taint_specs
+        .iter()
+        .flat_map(|s| s.languages.iter().copied())
+        .collect()
+}
+
+fn pack_has_iac_rules(pack: &CompiledRulePack) -> bool {
+    pack.rules.iter().any(|r| {
+        matches!(r.mode, fouine_rules::RuleMode::Graph(_))
+            || r.languages.iter().any(|l| {
+                matches!(
+                    l,
+                    fouine_ir::LanguageId::Helm
+                        | fouine_ir::LanguageId::Kubernetes
+                        | fouine_ir::LanguageId::Terraform
+                        | fouine_ir::LanguageId::Dockerfile
+                )
+            })
+    })
+}
+
 fn extract_or_load_iac_units(
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
@@ -929,6 +1032,9 @@ fn extract_or_load_iac_units(
     known_ids: &fouine_core::DetSet<String>,
     cas: Option<&LocalCas>,
 ) -> Vec<UnitFacts> {
+    if !pack_has_iac_rules(pack) && !known_ids.contains("H-META-001") {
+        return Vec::new();
+    }
     let iac_key = cas.map(|_| {
         let mut buf = Vec::new();
         buf.extend_from_slice(engine_digest().as_bytes());
@@ -963,16 +1069,45 @@ fn extract_code_units(
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
     config: &ScanConfig,
+    allow_cst_fast_path: bool,
     cas: Option<&LocalCas>,
 ) -> (Vec<UnitFacts>, usize, usize) {
     let known_ids = pack.known_rule_ids();
+    let taint_langs = active_taint_languages(pack);
     let mut cached_out = Vec::new();
+    let mut cst_fast_units = Vec::new();
     let mut work_items: Vec<WorkItem<(String, ContentDigest)>> = Vec::new();
 
     for (path, src) in files {
         let Some(frontend) = frontend_for_path(path) else {
             continue;
         };
+        let lang = frontend.language_id();
+        if allow_cst_fast_path && !taint_langs.contains(&lang) {
+            let content_digest = ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]);
+            if src.len() > config.limits.max_file_bytes {
+                let mut skipped = empty_unit_facts(path, lang, content_digest);
+                skipped.skipped = Some(fouine_core::SkipReason::TooLarge);
+                cst_fast_units.push(skipped);
+                continue;
+            }
+            let mut lite = empty_unit_facts(path, lang, content_digest);
+            if fouine_core::contains_suppression_hint(src) {
+                let outcome = fouine_core::extract_suppressions(
+                    src,
+                    Some(&known_ids),
+                    fouine_core::SuppressionPolicy::RequireJustification,
+                );
+                lite.suppressions = outcome.records;
+                lite.invalid_suppression_lines = outcome
+                    .invalid_notices
+                    .into_iter()
+                    .map(|n| (n.line, n.message))
+                    .collect();
+            }
+            cst_fast_units.push(lite);
+            continue;
+        }
         let content_key = UnitFacts::unit_cache_key(
             ENGINE_IR_VERSION,
             frontend.grammar_version(),
@@ -1055,6 +1190,7 @@ fn extract_code_units(
         let _ = cas.flush_unit_pack();
     }
 
+    cached_out.extend(cst_fast_units);
     cached_out.sort_by(|a, b| a.path.cmp(&b.path));
     (cached_out, recomputed_count, cached_count)
 }
@@ -1109,19 +1245,28 @@ fn apply_cst_rules_to_units(
     units: &mut [UnitFacts],
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
+    taint_langs: &fouine_core::DetSet<fouine_ir::LanguageId>,
     disable_prefilter: bool,
     jobs: usize,
     cas: Option<&LocalCas>,
-) {
+) -> (usize, usize) {
     use rayon::prelude::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let has_cst_or_taint = pack
+    let has_cst_or_taint_or_regex = pack
         .rules
         .iter()
-        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
-    if !has_cst_or_taint {
-        return;
+        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some() || r.regex_pattern.is_some());
+    let has_top_level_regex = pack
+        .rules
+        .iter()
+        .any(|r| r.rule_clause.is_none() && r.dynamic_taint.is_none() && r.regex_pattern.is_some());
+    if !has_cst_or_taint_or_regex {
+        let fast_count = units
+            .iter()
+            .filter(|u| !taint_langs.contains(&u.language) && frontend_for_path(&u.path).is_some())
+            .count();
+        return (fast_count, 0);
     }
 
     let messages: DetMap<String, String> = pack
@@ -1131,9 +1276,16 @@ fn apply_cst_rules_to_units(
         .collect();
     let eng = engine_digest();
     let cst_dirty = AtomicBool::new(false);
+    let cst_only_recomputed = AtomicUsize::new(0);
+    let cst_only_cached = AtomicUsize::new(0);
 
     let run_one = |unit: &mut UnitFacts| {
+        let is_cst_only_code_unit =
+            !taint_langs.contains(&unit.language) && frontend_for_path(&unit.path).is_some();
         if unit.skipped.is_some() {
+            if is_cst_only_code_unit {
+                cst_only_recomputed.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         let Some((lang, ts_lang)) = ts_language_for_path(&unit.path) else {
@@ -1162,32 +1314,49 @@ fn apply_cst_rules_to_units(
                 unit.ast_findings.sort();
                 unit.ast_findings.dedup();
             }
+            if is_cst_only_code_unit {
+                cst_only_cached.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
+        if is_cst_only_code_unit {
+            cst_only_recomputed.fetch_add(1, Ordering::Relaxed);
+        }
 
+        let rel_path = unit.path.as_str();
         let mut cands: Vec<AstFindingCandidate> = Vec::new();
-        if pack.needs_cst_parse(lang, src, disable_prefilter) {
+        let mut all_matches = if has_top_level_regex {
+            pack.match_top_level_regex_rules(lang, Some(rel_path), src)
+        } else {
+            Vec::new()
+        };
+        if pack.needs_cst_parse_for_path(lang, Some(rel_path), src, disable_prefilter) {
             let mut parser = tree_sitter::Parser::new();
             if parser.set_language(&ts_lang).is_ok()
                 && let Some(tree) = parser.parse(src, None)
             {
-                let mut all_matches = pack.match_cst_rules(&tree, lang, src, disable_prefilter);
-                all_matches.extend(pack.match_dynamic_taint_rules(&tree, lang, src));
-                for m in all_matches {
-                    let msg = messages
-                        .get(m.rule_id.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
-                    cands.push(AstFindingCandidate {
-                        rule_id: m.rule_id.as_str().to_string(),
-                        message: msg,
-                        callable_qname: format!("<cst:{}>", unit.path),
-                        span: m.span,
-                        normalized_match: m.normalized_match,
-                        origin: None,
-                    });
-                }
+                all_matches.extend(pack.match_all_cst_and_dynamic_taint_rules(
+                    &tree,
+                    lang,
+                    Some(rel_path),
+                    src,
+                    disable_prefilter,
+                ));
             }
+        }
+        for m in all_matches {
+            let msg = messages
+                .get(m.rule_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
+            cands.push(AstFindingCandidate {
+                rule_id: m.rule_id.as_str().to_string(),
+                message: msg,
+                callable_qname: format!("<cst:{}>", unit.path),
+                span: m.span,
+                normalized_match: m.normalized_match,
+                origin: None,
+            });
         }
 
         if let (Some(cas), Some(key)) = (cas, cst_key) {
@@ -1216,6 +1385,10 @@ fn apply_cst_rules_to_units(
     {
         let _ = cas.flush_cst_pack();
     }
+    (
+        cst_only_recomputed.load(Ordering::Relaxed),
+        cst_only_cached.load(Ordering::Relaxed),
+    )
 }
 
 /// Loads optional SCIP exact symbol overrides (`--scip index.scip.json`, `ADR-004 §2.2`).
@@ -2137,5 +2310,740 @@ func f() *tls.Config {
         );
 
         let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn adr007_opengrep_yaml_parity_and_cst_fast_path() {
+        let bad_cmp_yaml = r#"
+rules:
+  - id: bad-cmp
+    languages: [go]
+    severity: WARNING
+    message: Invalid comparison must fail closed
+    metadata: { cwe: CWE-732 }
+    patterns:
+      - pattern: os.Chmod($F, $PERM)
+      - metavariable-comparison:
+          comparison: $PERM > not_a_number
+"#;
+        assert!(
+            CompiledRulePack::compile_yaml_documents_with_options(
+                &[("bad.yaml", bad_cmp_yaml)],
+                Some("custom"),
+                false
+            )
+            .is_err(),
+            "unparseable metavariable-comparison must fail closed at compile time"
+        );
+
+        let parity_yaml = r#"
+rules:
+  - id: octal-perm
+    languages: [go]
+    severity: WARNING
+    message: World-readable permission
+    metadata: { cwe: CWE-732 }
+    paths:
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern: os.OpenFile($P, $FL, $PERM)
+      - metavariable-comparison:
+          metavariable: $PERM
+          comparison: $PERM > 0o600
+          base: 8
+      - focus-metavariable:
+          - $PERM
+  - id: grouped-sha1
+    languages: [go]
+    severity: WARNING
+    message: Weak SHA1 hash
+    metadata: { cwe: CWE-328 }
+    patterns:
+      - pattern-inside: |
+          import "crypto/sha1"
+          ...
+      - pattern: sha1.New()
+  - id: shell-exec-regex
+    languages: [go]
+    severity: ERROR
+    message: Shell execution
+    metadata: { cwe: CWE-78 }
+    pattern-either:
+      - patterns:
+          - pattern: exec.Command("=~/(sh|bash|zsh)/", ...)
+  - id: missing-tls-minversion
+    languages: [go]
+    severity: WARNING
+    message: Missing TLS MinVersion
+    metadata: { cwe: CWE-327 }
+    patterns:
+      - pattern: "tls.Config{...}"
+      - pattern-not: "tls.Config{..., MinVersion: ..., ...}"
+  - id: direct-responsewriter-write
+    languages: [go]
+    severity: WARNING
+    message: Direct ResponseWriter.Write
+    metadata: { cwe: CWE-79 }
+    patterns:
+      - pattern-inside: |
+          func $HANDLER(..., $WRITER http.ResponseWriter, ...) {
+            ...
+          }
+      - pattern: $WRITER.Write(...)
+  - id: fallback-dynamic-taint
+    languages: [go]
+    mode: taint
+    severity: ERROR
+    message: Custom dynamic taint
+    metadata: { cwe: CWE-78 }
+    pattern-sources:
+      - pattern: r.URL.RawQuery
+    pattern-sinks:
+      - pattern: customDangerousSink(...)
+"#;
+        let pack = CompiledRulePack::compile_yaml_documents_with_options(
+            &[("parity.yaml", parity_yaml)],
+            Some("custom"),
+            false,
+        )
+        .expect("parity YAML compiles");
+
+        assert!(
+            pack.taint_specs.is_empty(),
+            "dynamic_taint fallback rule must not emit orphan cross-file TaintRuleSpec"
+        );
+        assert!(
+            !pack.needs_cst_parse(
+                fouine_ir::LanguageId::Go,
+                "package clean\nfunc add(a, b int) int { return a + b }\n",
+                false
+            ),
+            "Aho-Corasick prefilter must skip clean files even when mode: taint fallback rules exist"
+        );
+
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("srv/handler.go").unwrap(),
+            r#"package srv
+
+import (
+    "crypto/sha1"
+    "crypto/tls"
+    "net/http"
+    "os"
+    "os/exec"
+)
+
+func (s *Server) Serve(w http.ResponseWriter, r *http.Request) (int, error) {
+    _, _ = os.OpenFile("/tmp/safe", os.O_CREATE, 0600)
+    _, _ = os.OpenFile("/tmp/wide", os.O_CREATE, 0644)
+    _ = sha1.New()
+    _ = &tls.Config{MinVersion: tls.VersionTLS12}
+    _ = &tls.Config{InsecureSkipVerify: false}
+    _ = exec.Command("bash", "-c", "id")
+    tainted := r.URL.RawQuery
+    customDangerousSink(tainted)
+    return w.Write([]byte("ok"))
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("srv/handler_test.go").unwrap(),
+            r#"package srv
+import "os"
+func helper() {
+    _, _ = os.OpenFile("/tmp/test", os.O_CREATE, 0666)
+}
+"#
+            .into(),
+        );
+
+        let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+        let mut got: Vec<(&str, &str, u32)> = out
+            .findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.path.as_str(), f.region.start_line))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("custom/direct-responsewriter-write", "srv/handler.go", 20),
+                ("custom/fallback-dynamic-taint", "srv/handler.go", 19),
+                ("custom/grouped-sha1", "srv/handler.go", 14),
+                ("custom/missing-tls-minversion", "srv/handler.go", 16),
+                ("custom/octal-perm", "srv/handler.go", 13),
+                ("custom/shell-exec-regex", "srv/handler.go", 17),
+            ]
+        );
+    }
+
+    #[test]
+    fn phase2_opengrep_go_and_java_parity() {
+        let yaml = r#"
+rules:
+  - id: go-query-concat
+    languages: [go]
+    severity: ERROR
+    message: SQL concat
+    metadata: { cwe: CWE-89 }
+    pattern: $DB.QueryRowContext($CTX, $X + ...)
+  - id: go-url-mutation
+    languages: [go]
+    severity: WARNING
+    message: Shared URL mutation
+    metadata: { cwe: CWE-20 }
+    patterns:
+      - pattern: $URL.Host = ...
+      - pattern-not-inside: |
+          $URL, $ERR := url.Parse(...)
+          ...
+      - pattern-not-inside: |
+          $URL := *...
+          ...
+  - id: go-cookie-httponly
+    languages: [go]
+    severity: WARNING
+    message: Cookie missing HttpOnly
+    metadata: { cwe: CWE-1004 }
+    patterns:
+      - pattern: http.SetCookie($W, &http.Cookie{...})
+      - pattern-not-inside: 'http.Cookie{..., HttpOnly: true, ...}'
+  - id: go-filemode-perm
+    languages: [go]
+    severity: WARNING
+    message: Wide permission
+    metadata: { cwe: CWE-276 }
+    patterns:
+      - pattern: os.Chmod($F, $MODE)
+      - metavariable-comparison:
+          metavariable: $MODE
+          comparison: $MODE > 0o600
+  - id: go-exec-lookpath
+    languages: [go]
+    severity: ERROR
+    message: Dangerous exec
+    metadata: { cwe: CWE-78 }
+    patterns:
+      - pattern: exec.Command($CMD, ...)
+      - pattern-not-inside: |
+          $CMD, $ERR := exec.LookPath("...")
+          ...
+  - id: java-cookie-httponly
+    languages: [java]
+    severity: WARNING
+    message: Java Cookie missing HttpOnly
+    metadata: { cwe: CWE-1004 }
+    patterns:
+      - pattern: new Cookie(...)
+      - pattern-not-inside: |
+          $COOKIE = new Cookie(...);
+          ...
+          $COOKIE.setHttpOnly(true);
+  - id: java-response-cookie-builder
+    languages: [java]
+    severity: WARNING
+    message: ResponseCookie missing HttpOnly
+    metadata: { cwe: CWE-1004 }
+    patterns:
+      - pattern: $RESP.addCookie($COOKIE)
+      - pattern-not-inside: |
+          $COOKIE = ResponseCookie.from(...). ...;
+          ...
+      - pattern-not-inside: |
+          $COOKIE = new Cookie(...);
+          ...
+          $COOKIE.setHttpOnly(true);
+          ...
+  - id: java-script-eval-throws
+    languages: [java]
+    severity: ERROR
+    message: Script engine eval
+    metadata: { cwe: CWE-94 }
+    pattern: |
+      $RET eval(...) { ... }
+  - id: java-request-mapping-class
+    languages: [java]
+    severity: WARNING
+    message: Unrestricted mapping
+    metadata: { cwe: CWE-352 }
+    patterns:
+      - pattern-inside: |
+          class $C {
+            ...
+          }
+      - pattern: |
+          @RequestMapping $RET $M(...) { ... }
+  - id: java-labelled-sqli
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: Labelled SQLi
+    metadata: { cwe: CWE-89 }
+    pattern-sources:
+      - label: USER_INPUT
+        pattern: $REQ.getParameter(...)
+      - label: CONCAT
+        requires: USER_INPUT
+        pattern: $A + $B
+    pattern-sinks:
+      - requires: CONCAT
+        pattern: (java.sql.Statement $S).executeQuery(...)
+  - id: java-xxe-factory-side-effect
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: XXE factory without feature
+    metadata: { cwe: CWE-611 }
+    pattern-sources:
+      - by-side-effect: true
+        pattern: $F = SAXParserFactory.newInstance()
+    pattern-sanitizers:
+      - by-side-effect: true
+        patterns:
+          - pattern: $F.setFeature($FEAT, true)
+          - metavariable-pattern:
+              metavariable: $FEAT
+              pattern: <... "=~/disallow-doctype-decl/" ...>
+    pattern-sinks:
+      - pattern: (SAXParserFactory $F).newSAXParser(...)
+"#;
+        let pack = CompiledRulePack::compile_yaml_documents_with_options(
+            &[("p2.yaml", yaml)],
+            Some("p2"),
+            false,
+        )
+        .expect("phase2 parity YAML compiles");
+
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("pkg/go_cases.go").unwrap(),
+            r#"package pkg
+
+import (
+    "database/sql"
+    "net/http"
+    "net/url"
+    "os"
+    "os/exec"
+)
+
+func f(db *sql.DB, base *url.URL, w http.ResponseWriter, r *http.Request) {
+    // 3-arg QueryRowContext must NOT match `$DB.QueryRowContext($CTX, $X + ...)`
+    _ = db.QueryRowContext(r.Context(), "UPDATE t SET "+cols, id, repo)
+    // 2-arg concat MUST match
+    _ = db.QueryRowContext(r.Context(), "SELECT "+q)
+
+    u, err := url.Parse("https://example.com")
+    if err == nil {
+        if r.TLS == nil {
+            u.Host = "safe.example.com" // suppressed across else/if!
+        } else {
+            u.Host = "other.example.com" // suppressed across else!
+        }
+    }
+    var target url.URL
+    clone := r
+    clone.URL, clone.Host = &target, target.Host // parallel tuple match!
+
+    http.SetCookie(w, &http.Cookie{Name: "ok", HttpOnly: true}) // suppressed on self!
+    http.SetCookie(w, &http.Cookie{Name: "bad"})                // flagged!
+
+    _ = os.Chmod("/tmp/x", os.FileMode(0644)) // cast wrapper unwrapped -> flagged!
+
+    if r.TLS != nil {
+        bin, err := exec.LookPath("git")
+        if err == nil {
+            _ = exec.Command(bin, "status") // suppressed inside nested block!
+        }
+    }
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("pkg/DemoController.java").unwrap(),
+            r#"package pkg;
+
+import java.sql.*;
+import javax.xml.parsers.SAXParserFactory;
+
+public class DemoController extends BaseController implements java.io.Serializable {
+    @Override
+    public Object eval(String s) throws Exception {
+        return s;
+    }
+
+    @RequestMapping("/err")
+    public String errPage() {
+        return "err";
+    }
+
+    public void cookies(javax.servlet.http.HttpServletResponse resp) throws Exception {
+        Cookie safeCookie = new Cookie("a", "b");
+        safeCookie.setSecure(true);
+        safeCookie.setHttpOnly(true);
+        resp.addCookie(safeCookie);
+
+        ResponseCookie secRc = ResponseCookie.from("sec", "v").httpOnly(true);
+        resp.addCookie(secRc); // suppressed by ResponseCookie.from(...). ...
+        resp.addCookie(new Cookie("bad", "v")); // flagged!
+
+        String p = req.getParameter("q");
+        String benign = "a" + "b";
+        Statement st = conn.createStatement();
+        st.executeQuery(benign); // requires CONCAT -> NOT tainted!
+        String bad = "SELECT " + p;
+        st.executeQuery(bad);    // CONCAT from USER_INPUT -> flagged!
+
+        SAXParserFactory safeSpf =
+            SAXParserFactory.newInstance();
+        safeSpf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        safeSpf.newSAXParser(); // sanitized by side-effect!
+
+        SAXParserFactory badSpf = SAXParserFactory.newInstance();
+        badSpf.newSAXParser();  // unsanitized -> flagged!
+    }
+}
+"#
+            .into(),
+        );
+
+        let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+        let mut got: Vec<(&str, &str, u32)> = out
+            .findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.path.as_str(), f.region.start_line))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("p2/go-cookie-httponly", "pkg/go_cases.go", 30),
+                ("p2/go-filemode-perm", "pkg/go_cases.go", 32),
+                ("p2/go-query-concat", "pkg/go_cases.go", 15),
+                ("p2/go-url-mutation", "pkg/go_cases.go", 27),
+                ("p2/java-cookie-httponly", "pkg/DemoController.java", 25),
+                ("p2/java-labelled-sqli", "pkg/DemoController.java", 32),
+                (
+                    "p2/java-request-mapping-class",
+                    "pkg/DemoController.java",
+                    12
+                ),
+                (
+                    "p2/java-response-cookie-builder",
+                    "pkg/DemoController.java",
+                    25
+                ),
+                ("p2/java-script-eval-throws", "pkg/DemoController.java", 7),
+                (
+                    "p2/java-xxe-factory-side-effect",
+                    "pkg/DemoController.java",
+                    40
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn phase4_opengrep_remaining_parity() {
+        let yaml = r#"
+rules:
+  - id: go-syscall-exec-anchored
+    languages: [go]
+    severity: ERROR
+    message: Syscall exec
+    metadata: { cwe: CWE-78 }
+    patterns:
+      - pattern: syscall.$FUNC(...)
+      - metavariable-regex:
+          metavariable: $FUNC
+          regex: (Exec|ForkExec)
+  - id: go-exec-nonconst
+    languages: [go]
+    severity: ERROR
+    message: Exec command
+    metadata: { cwe: CWE-78 }
+    patterns:
+      - pattern: exec.Command($CMD, ...)
+      - pattern-not: exec.Command("...", ...)
+  - id: go-multiline-sql
+    languages: [go]
+    severity: ERROR
+    message: SQL concat
+    metadata: { cwe: CWE-89 }
+    patterns:
+      - pattern: $QUERY = $X + ...
+      - pattern-not-inside: |
+          $VAR = "..." + "..."
+          ...
+          $OBJ.QueryRowContext($CTX, $VAR, ...)
+      - pattern-inside: |
+          func $FUNC(...) {
+            ...
+            $OBJ.QueryRowContext($CTX, $QUERY, ...)
+            ...
+          }
+  - id: java-seam-log
+    languages: [java]
+    severity: ERROR
+    message: Seam log
+    metadata: { cwe: CWE-95 }
+    patterns:
+      - pattern: $LOG.$INFO($X + $Y, ...)
+      - pattern-either:
+          - pattern-inside: |
+              import org.jboss.seam.log.Log;
+              ...
+          - pattern-inside: |
+              org.jboss.seam.log.Log $LOG = ...;
+              ...
+      - metavariable-regex:
+          metavariable: $INFO
+          regex: (debug|info|warn|error)
+  - id: java-this-jdbc
+    languages: [java]
+    mode: taint
+    severity: WARNING
+    message: SQLi via this.jdbcTemplate
+    metadata: { cwe: CWE-89 }
+    pattern-sources:
+      - patterns:
+          - pattern: $ARG
+          - pattern-inside: |
+              public $T $M(..., String $ARG, ...) { ... }
+    pattern-sinks:
+      - patterns:
+          - focus-metavariable: $A
+          - pattern: (JdbcTemplate $T).$M($A, ...)
+  - id: java-script-eval
+    languages: [java]
+    severity: WARNING
+    message: ScriptEngine eval
+    metadata: { cwe: CWE-94 }
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              class $CLASS {
+                ...
+                ScriptEngine $SE;
+                ...
+              }
+          - pattern-inside: |
+              $X $METHOD(...) {
+                ...
+                ScriptEngine $SE = ...;
+                ...
+              }
+      - pattern: |
+          $X $METHOD(...) {
+            ...
+            $SE.eval(...);
+            ...
+          }
+  - id: java-url-rewrite
+    languages: [java]
+    severity: WARNING
+    message: URL rewriting
+    metadata: { cwe: CWE-200 }
+    pattern: |
+      $X $METHOD(...) {
+        ...
+        HttpServletResponse $RES = ...;
+        ...
+        $RES.encodeURL(...);
+        ...
+      }
+  - id: java-method-scoped-taint
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: Per-method SQLi without log back-taint
+    metadata: { cwe: CWE-89 }
+    pattern-sources:
+      - patterns:
+          - pattern: (String $INPUT)
+          - focus-metavariable: $INPUT
+        label: INPUT
+      - patterns:
+          - pattern: $X + $INPUT
+        label: CONCAT
+        requires: INPUT
+    pattern-sinks:
+      - patterns:
+          - pattern: (Statement $S).execute($Q)
+        requires: CONCAT
+  - id: java-spel-accessor
+    languages: [java]
+    severity: WARNING
+    message: SpEL injection
+    metadata: { cwe: CWE-94 }
+    patterns:
+      - pattern-inside: |
+          class $CLASS {
+            ...
+            SpelExpressionParser $PARSER;
+            ...
+          }
+      - pattern: |
+          $X $METHOD(...) {
+            ...
+            $PARSER.parseExpression(...);
+            ...
+          }
+  - id: java-xxe-isolation
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: XXE missing disallow-doctype
+    metadata: { cwe: CWE-611 }
+    pattern-sources:
+      - by-side-effect: true
+        pattern: $FACTORY = DocumentBuilderFactory.newInstance();
+    pattern-sinks:
+      - pattern: $FACTORY.newDocumentBuilder();
+"#;
+        let pack = CompiledRulePack::compile_yaml_documents_with_options(
+            &[("p4.yaml", yaml)],
+            Some("p4"),
+            false,
+        )
+        .expect("phase4 YAML compiles");
+
+        let mut files = DetMap::new();
+        files.insert(
+            RepoPath::new("pkg/go_p4.go").unwrap(),
+            r#"package pkg
+
+import (
+    "context"
+    "database/sql"
+    "os/exec"
+    "syscall"
+)
+
+func siblingLocalVar() {
+    cmd := "echo"
+    _ = cmd
+}
+
+func runParamCmd(cmd string) {
+    syscall.CloseOnExec(3) // start-anchored regex must NOT match Exec
+    _ = syscall.Exec("/bin/sh", nil, nil)
+    _ = exec.Command(cmd, "arg") // param cmd must NOT be shadowed by siblingLocalVar
+}
+
+func bigSql(ctx context.Context, db *sql.DB, where string) {
+    a := 1
+    b := 2
+    _ = a + b
+    const constClause = "JOIN t"
+    safeQ := "SELECT " + constClause
+    _ = db.QueryRowContext(ctx, safeQ)
+    badQ := "SELECT * FROM t " + constClause + " WHERE " + where
+    _ = db.QueryRowContext(ctx, badQ)
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("pkg/CommonsLogOnly.java").unwrap(),
+            r#"package pkg;
+
+import org.apache.commons.logging.Log;
+import org.springframework.jdbc.core.JdbcTemplate;
+import java.sql.Statement;
+
+public class CommonsLogOnly {
+    private Log logger;
+    private JdbcTemplate jdbcTemplate;
+    private ScriptEngine engine;
+
+    public void doLog(String a, String b) {
+        logger.debug(a + b); // org.apache.commons.logging.Log must NOT match org.jboss.seam.log.Log
+    }
+
+    public void queryWithThis(String sql) {
+        this.jdbcTemplate.query(sql); // matches (JdbcTemplate $T).$M($A, ...)
+    }
+
+    public Object evalDirect(String code) throws Exception {
+        ScriptEngine local = getEngine();
+        if (code != null) {
+            return local.eval(code); // return keyword must not bind into $SE
+        }
+        return null;
+    }
+
+    protected void loadScripts(ScriptEngine engine) throws Exception {
+        engine.eval("safe"); // param `engine` shadows class field `ScriptEngine engine`!
+    }
+
+    public void logOnly(Statement stmt, String sql) throws Exception {
+        logger.debug("Executing SQL [" + sql + "]"); // must NOT back-taint `sql` with CONCAT!
+        stmt.execute(sql);
+    }
+
+    public void urlConditional(boolean cond) {
+        HttpServletResponse response = getResp();
+        String out = (cond ? "a" : response.encodeURL("/x"));
+    }
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("pkg/SpelAccessor.java").unwrap(),
+            r#"package pkg;
+public abstract class SpelAccessor {
+    private final SpelExpressionParser parser;
+    protected SpelExpressionParser getParser() {
+        return this.parser;
+    }
+    protected Object parseExpr(String expression) {
+        return getParser().parseExpression(expression);
+    }
+}
+"#
+            .into(),
+        );
+        files.insert(
+            RepoPath::new("pkg/XxeIsolation.java").unwrap(),
+            r#"package pkg;
+import javax.xml.parsers.DocumentBuilderFactory;
+public class XxeIsolation {
+    protected DocumentBuilderFactory createFactory() {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        return factory;
+    }
+    protected void build(DocumentBuilderFactory factory) throws Exception {
+        // must NOT inherit tainted `factory` from createFactory()
+        factory.newDocumentBuilder();
+    }
+}
+"#
+            .into(),
+        );
+
+        let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+        let mut got: Vec<(&str, &str, u32)> = out
+            .findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.path.as_str(), f.region.start_line))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("p4/go-exec-nonconst", "pkg/go_p4.go", 18),
+                ("p4/go-multiline-sql", "pkg/go_p4.go", 28),
+                ("p4/go-syscall-exec-anchored", "pkg/go_p4.go", 17),
+                ("p4/java-script-eval", "pkg/CommonsLogOnly.java", 20),
+                ("p4/java-this-jdbc", "pkg/CommonsLogOnly.java", 17),
+                ("p4/java-url-rewrite", "pkg/CommonsLogOnly.java", 37),
+            ]
+        );
     }
 }

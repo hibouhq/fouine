@@ -1380,17 +1380,21 @@ public class UserCtrl {
         "MapStruct @Mapper must propagate taint into SQL sink"
     );
 
-    // Verify LSP incremental `Tree::edit` + unit memoization + code action snippet!
+    // Verify LSP no-op skip, incremental `Tree::edit`, unit memoization, and code action snippet!
     let mut lsp = LspServerState::new("file:///repo", None);
     let p = RepoPath::new("src/UserCtrl.java").unwrap();
     let src1 = files[&p].clone();
     let d1 = lsp.did_open_or_change(p.clone(), src1.clone());
     assert_eq!(lsp.stats.incremental_tree_edits, 0);
-    // Second identical edit hits memoized UnitFacts + exercises `Tree::edit`!
-    let d2 = lsp.did_open_or_change(p.clone(), src1);
-    assert_eq!(lsp.stats.incremental_tree_edits, 1);
+    // Second identical edit hits memoized UnitFacts without re-running `Tree::edit`!
+    let d2 = lsp.did_open_or_change(p.clone(), src1.clone());
+    assert_eq!(lsp.stats.incremental_tree_edits, 0);
     assert_eq!(lsp.stats.unit_cache_hits, 1);
     assert_eq!(d1, d2);
+    // Real edit exercises `Tree::edit`!
+    let src2 = format!("{src1}// incremental edit\n");
+    let _d3 = lsp.did_open_or_change(p.clone(), src2);
+    assert_eq!(lsp.stats.incremental_tree_edits, 1);
     let action = lsp.suppression_code_action(&p, "H-JAVA-001", 6);
     assert!(action["title"].as_str().unwrap().contains("H-JAVA-001"));
 }
