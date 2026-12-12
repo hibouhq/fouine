@@ -767,6 +767,7 @@ dependencies = [
  "fouine-scheduler",
  "fouine-taint",
  "fouine-worker",
+ "rayon",
  "serde",
  "serde_json",
  "tree-sitter",

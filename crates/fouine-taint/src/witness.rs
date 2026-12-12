@@ -611,7 +611,7 @@ fn reconstruct_witness(
     )
 }
 
-fn match_suppression(
+pub fn match_suppression(
     records: &[SuppressionRecord],
     rule_id: &str,
     target_line: u32,

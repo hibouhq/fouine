@@ -6,13 +6,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use fouine_cache::LocalCas;
 use fouine_core::{
-    CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, normalize_newlines,
+    CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, SuppressionRecord,
+    normalize_newlines,
 };
 use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{
@@ -32,10 +34,12 @@ use fouine_rules::{CompiledRulePack, IgnoreEntry, RuleMode, apply_repo_ignores};
 use fouine_scheduler::{ResourceBudget, ResourceProfile};
 use fouine_taint::{
     Finding, FindingSeverity, NoopSummaryCache, SymbolGraph, TaintSolveOutput,
-    compute_scc_summary_key, condense_scc_dag, solve_scc, solve_taint_summaries,
-    solve_taint_summaries_with_jobs, stitch_findings,
+    compute_scc_summary_key, condense_scc_dag, match_suppression, solve_scc,
+    solve_taint_summaries, solve_taint_summaries_with_jobs, stitch_findings,
 };
-use fouine_worker::{ScanConfig, is_supported_file, load_workspace_files_filtered};
+use fouine_worker::{
+    ScanConfig, is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered,
+};
 
 pub const FOUINE_LSP_PROTOCOL: u32 = 1;
 const FOUINE_REQUESTS: &[&str] = &["fouine/status", "fouine/findings", "fouine/rescan"];
@@ -132,6 +136,7 @@ pub struct LspServerState {
     pub uri_overrides: DetMap<RepoPath, String>,
     pub trees: DetMap<RepoPath, Tree>,
     pub cached_units: DetMap<RepoPath, (ContentDigest, UnitFacts)>,
+    pub cached_iac: Option<(ContentDigest, Vec<UnitFacts>)>,
     pub cached_secrets: DetMap<RepoPath, (ContentDigest, Vec<Finding>)>,
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
     pub cached_summary_keys: DetMap<CallableId, ContentDigest>,
@@ -163,6 +168,7 @@ impl LspServerState {
             uri_overrides: DetMap::new(),
             trees: DetMap::new(),
             cached_units: DetMap::new(),
+            cached_iac: None,
             cached_secrets: DetMap::new(),
             cached_ir_digests: DetMap::new(),
             cached_summary_keys: DetMap::new(),
@@ -188,13 +194,18 @@ impl LspServerState {
     /// or runs fast IaC evaluation for IaC files, returning UTF-16 diagnostics without blocking on
     /// unrelated code files.
     pub fn did_open_or_change(&mut self, path: RepoPath, text: String) -> Vec<LspDiagnostic> {
+        let text = String::from_utf8(normalize_newlines(text.as_bytes())).unwrap_or(text);
         let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
+        let edit = (!old_text.is_empty() && old_text != text)
+            .then(|| compute_input_edit(old_text, &text));
         if let Some(ts_lang) = ts_language_for(&path) {
             let mut parser = Parser::new();
             if parser.set_language(&ts_lang).is_ok() {
                 let new_tree = if let Some(mut old_tree) = self.trees.remove(&path) {
-                    old_tree.edit(&compute_input_edit(old_text, &text));
-                    self.stats.incremental_tree_edits += 1;
+                    if let Some(ref ed) = edit {
+                        old_tree.edit(ed);
+                        self.stats.incremental_tree_edits += 1;
+                    }
                     parser.parse(&text, Some(&old_tree))
                 } else {
                     parser.parse(&text, None)
@@ -206,10 +217,13 @@ impl LspServerState {
         }
 
         self.buffers.insert(path.clone(), text.clone());
+        let line_count = text.split('\n').count().max(1) as u32;
         let text_for_secrets = text.clone();
+        let mut unit_suppressions: Vec<SuppressionRecord> = Vec::new();
 
         let mut findings = if frontend_for(&path).is_some() {
             let unit = self.refresh_single_unit(&path, &text);
+            unit_suppressions = unit.suppressions.clone();
             let units = vec![unit];
             let mut single_src = DetMap::new();
             single_src.insert(path.clone(), text);
@@ -240,6 +254,11 @@ impl LspServerState {
             let known = self.pack.known_rule_ids();
             let mut iac_units = analyze_iac_workspace(&iac_files, self.config.limits, Some(&known));
             self.pack.evaluate_iac_graph_rules(&mut iac_units);
+            for u in &iac_units {
+                if u.path == path {
+                    unit_suppressions.extend(u.suppressions.iter().cloned());
+                }
+            }
             let graph = SymbolGraph::build(&iac_units, self.config.limits.max_dispatch_targets);
             let solved = TaintSolveOutput::default();
             let ast_meta = self.pack.ast_rule_meta();
@@ -259,6 +278,60 @@ impl LspServerState {
         };
 
         findings.extend(self.scan_secrets_cached(&path, &text_for_secrets));
+
+        // Carry forward workspace cross-file taint findings for `path` without rebuilding
+        // the entire workspace SymbolGraph on every keystroke, shifting lines across edits
+        // and re-checking inline suppressions immediately.
+        let carried_cross_file: Vec<Finding> = self
+            .last_findings
+            .iter()
+            .filter(|f| f.path == path && f.code_flow.iter().any(|h| h.path != path))
+            .filter_map(|f| {
+                let mut carried = f.clone();
+                if let Some(ref ed) = edit {
+                    let (new_start, new_end) = shift_region_for_edit(
+                        ed,
+                        carried.region.start_line,
+                        carried.region.start_column,
+                        carried.region.end_line,
+                        carried.region.end_column,
+                    )?;
+                    carried.region.start_line = new_start;
+                    carried.region.end_line = new_end;
+                    for hop in &mut carried.code_flow {
+                        if hop.path == path {
+                            let (hs, he) = shift_region_for_edit(
+                                ed,
+                                hop.region.start_line,
+                                hop.region.start_column,
+                                hop.region.end_line,
+                                hop.region.end_column,
+                            )?;
+                            hop.region.start_line = hs;
+                            hop.region.end_line = he;
+                        }
+                    }
+                }
+                if carried.region.start_line > line_count {
+                    return None;
+                }
+                carried.suppression = match_suppression(
+                    &unit_suppressions,
+                    carried.rule_id.as_str(),
+                    carried.region.start_line,
+                )
+                .or_else(|| {
+                    match_suppression(
+                        &unit_suppressions,
+                        carried.rule_name.as_str(),
+                        carried.region.start_line,
+                    )
+                });
+                Some(carried)
+            })
+            .collect();
+        findings.extend(carried_cross_file);
+
         dedup_findings(&mut findings);
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
 
@@ -285,7 +358,10 @@ impl LspServerState {
     /// 3. Re-solves ONLY the affected SCCs + reverse-caller cone with automatic early cutoff when
     ///    a recomputed summary's digest equals the previous revision!
     pub fn did_save(&mut self, _saved_path: &RepoPath) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
-        self.evaluate_workspace_graph(false)
+        let started = wall_clock_now();
+        let diags = self.evaluate_workspace_graph(false);
+        self.last_scan_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        diags
     }
 
     fn evaluate_workspace_graph(
@@ -296,22 +372,93 @@ impl LspServerState {
         self.cached_units.retain(|p, _| active_paths.contains(p));
         self.cached_secrets.retain(|p, _| active_paths.contains(p));
 
-        let mut code_units: Vec<UnitFacts> = Vec::new();
         let buf_snapshot: Vec<(RepoPath, String)> = self
             .buffers
             .iter()
             .map(|(p, s)| (p.clone(), s.clone()))
             .collect();
+        let cas = if hydrate_cas {
+            self.config.cache_dir.as_ref().map(LocalCas::new)
+        } else {
+            None
+        };
+        let mut code_units: Vec<UnitFacts> = Vec::new();
+        let mut unit_misses: Vec<(&RepoPath, &str, ContentDigest, Option<ContentDigest>)> =
+            Vec::new();
         for (p, src) in &buf_snapshot {
-            if frontend_for(p).is_some() {
-                code_units.push(self.refresh_single_unit(p, src));
+            if frontend_for(p).is_none() {
+                continue;
+            }
+            let buf_digest = unit_buf_digest(src, &self.pack);
+            if let Some((cached_digest, facts)) = self.cached_units.get(p)
+                && *cached_digest == buf_digest
+            {
+                self.stats.unit_cache_hits += 1;
+                code_units.push(facts.clone());
+                continue;
+            }
+            let cas_key = cas.as_ref().map(|_| unit_cas_key(p, src, &self.pack));
+            if let (Some(c), Some(k)) = (&cas, cas_key)
+                && let Some(facts) = c.get_unit_facts(k)
+            {
+                self.stats.unit_cache_hits += 1;
+                self.cached_units.insert(p.clone(), (buf_digest, facts.clone()));
+                code_units.push(facts);
+                continue;
+            }
+            unit_misses.push((p, src.as_str(), buf_digest, cas_key));
+        }
+        if !unit_misses.is_empty() {
+            let extracted: Vec<(&RepoPath, ContentDigest, Option<ContentDigest>, UnitFacts)> =
+                unit_misses
+                    .par_iter()
+                    .map(|&(p, src, buf_digest, cas_key)| {
+                        let facts = extract_unit_with_cst(
+                            &self.pack,
+                            &self.config,
+                            p,
+                            src,
+                            buf_digest,
+                            None,
+                        );
+                        (p, buf_digest, cas_key, facts)
+                    })
+                    .collect();
+            for (p, buf_digest, cas_key, facts) in extracted {
+                self.cached_units
+                    .insert(p.clone(), (buf_digest, facts.clone()));
+                if let (Some(c), Some(k)) = (&cas, cas_key) {
+                    let _ = c.put_unit_facts(k, &facts);
+                }
+                code_units.push(facts);
+            }
+            if let Some(c) = &cas {
+                let _ = c.flush_unit_pack();
             }
         }
 
         let known = self.pack.known_rule_ids();
         let mut units = code_units;
-        let mut iac_units = analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
-        self.pack.evaluate_iac_graph_rules(&mut iac_units);
+        let iac_digest = {
+            let mut parts: Vec<&[u8]> = vec![self.pack.rpack_digest.as_bytes()];
+            for (p, src) in &self.buffers {
+                if is_iac_path(p) {
+                    parts.push(p.as_str().as_bytes());
+                    parts.push(src.as_bytes());
+                }
+            }
+            ContentDigest::hash("fouine.lsp-iac.v1", &parts)
+        };
+        let mut iac_units = if let Some((cached_digest, cached)) = &self.cached_iac
+            && *cached_digest == iac_digest
+        {
+            cached.clone()
+        } else {
+            let mut computed = analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
+            self.pack.evaluate_iac_graph_rules(&mut computed);
+            self.cached_iac = Some((iac_digest, computed.clone()));
+            computed
+        };
         units.append(&mut iac_units);
         units.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -320,17 +467,17 @@ impl LspServerState {
 
         let solved = if hydrate_cas
             && self.cached_summaries.is_empty()
-            && let Some(cache_dir) = &self.config.cache_dir
+            && let Some(c) = &cas
         {
-            let cas = LocalCas::new(cache_dir);
             let out = solve_taint_summaries_with_jobs(
                 &graph,
                 self.pack.taint_model_pack_digest,
                 self.config.limits,
-                &cas,
+                c,
                 None,
                 self.config.budget.jobs,
             );
+            let _ = c.flush_summary_pack();
             for (&cid, (_, ir)) in &graph.callables {
                 self.cached_ir_digests.insert(cid, ir.semantic_digest());
             }
@@ -441,8 +588,31 @@ impl LspServerState {
             &self.pack.taint_specs,
             &ast_meta,
         );
+        let mut secret_misses: Vec<(&RepoPath, &str, ContentDigest)> = Vec::new();
         for (p, src) in &buf_snapshot {
-            findings.extend(self.scan_secrets_cached(p, src));
+            let digest = ContentDigest::hash(
+                "fouine.lsp-secrets.v1",
+                &[src.as_bytes(), self.pack.rpack_digest.as_bytes()],
+            );
+            if let Some((cached_digest, found)) = self.cached_secrets.get(p)
+                && *cached_digest == digest
+            {
+                findings.extend(found.iter().cloned());
+            } else {
+                secret_misses.push((p, src.as_str(), digest));
+            }
+        }
+        if !secret_misses.is_empty() {
+            let scanned: Vec<(&RepoPath, ContentDigest, Vec<Finding>)> = secret_misses
+                .par_iter()
+                .map(|&(p, src, digest)| {
+                    (p, digest, self.pack.scan_secrets_as_findings(p.as_str(), src))
+                })
+                .collect();
+            for (p, digest, found) in scanned {
+                findings.extend(found.iter().cloned());
+                self.cached_secrets.insert(p.clone(), (digest, found));
+            }
         }
         dedup_findings(&mut findings);
         apply_repo_ignores(&mut findings, &self.config.ignores, None);
@@ -502,26 +672,46 @@ impl LspServerState {
         diags
     }
 
+    fn is_eligible_path(&self, path: &RepoPath) -> bool {
+        match &self.disk_root {
+            Some(root) => is_workspace_file_eligible(root, path, &self.config.exclude_paths),
+            None => is_supported_file(path),
+        }
+    }
+
     /// Handles `textDocument/didClose`: stops tracking the buffer as open and reverts to disk state
-    /// (or clears diagnostics if the file was deleted/excluded).
+    /// (or clears diagnostics if the file was deleted/excluded). Avoids re-evaluating the workspace
+    /// graph when the closed buffer already matches disk or had no tracked diagnostics.
     pub fn did_close(&mut self, path: &RepoPath) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         self.open_buffers.remove(path);
-        self.trees.remove(path);
 
+        let eligible = self.is_eligible_path(path);
         if let Some(root) = &self.disk_root {
             let abs = root.join(path.as_str());
-            if is_supported_file(path)
+            if eligible
                 && let Ok(raw) = fs::read(&abs)
                 && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
             {
+                if self.buffers.get(path).map(String::as_str) == Some(text.as_str()) {
+                    return DetMap::new();
+                }
+                self.trees.remove(path);
                 self.buffers.insert(path.clone(), text);
                 return self.did_save(path);
             }
         }
 
-        self.buffers.remove(path);
+        self.trees.remove(path);
+        let had_buffer = self.buffers.remove(path).is_some();
+        let had_diags = self.last_diagnostics.contains_key(path);
         self.cached_units.remove(path);
         self.cached_secrets.remove(path);
+        if !eligible && !had_diags {
+            return DetMap::new();
+        }
+        if !had_buffer && !had_diags {
+            return DetMap::new();
+        }
         let mut res = self.did_save(path);
         res.entry(path.clone()).or_default();
         res
@@ -556,10 +746,11 @@ impl LspServerState {
                     anchor.get_or_insert(rp);
                     touched_any = true;
                 }
-            } else if is_supported_file(&rp) {
+            } else if self.is_eligible_path(&rp) {
                 let abs = root.join(rp.as_str());
                 if let Ok(raw) = fs::read(&abs)
                     && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
+                    && self.buffers.get(&rp).map(String::as_str) != Some(text.as_str())
                 {
                     self.buffers.insert(rp.clone(), text);
                     anchor.get_or_insert(rp);
@@ -596,131 +787,27 @@ impl LspServerState {
     }
 
     fn refresh_single_unit(&mut self, path: &RepoPath, text: &str) -> UnitFacts {
-        let digest = ContentDigest::hash(
-            "fouine.lsp-buf.v6",
-            &[
-                text.as_bytes(),
-                self.pack.rpack_digest.as_bytes(),
-                self.pack.taint_model_pack_digest.as_bytes(),
-            ],
-        );
+        let digest = unit_buf_digest(text, &self.pack);
         if let Some((cached_digest, facts)) = self.cached_units.get(path)
             && *cached_digest == digest
         {
             self.stats.unit_cache_hits += 1;
             return facts.clone();
         }
-        if let Some(frontend) = frontend_for(path) {
-            let known = self.pack.known_rule_ids();
-            let lang_models = self.pack.taint_models.for_language(frontend.language_id());
-            let mut facts = frontend.extract_unit_facts(&ExtractionInput {
-                path,
-                normalized_source: text,
-                limits: FuelLimits::default(),
-                known_rule_ids: Some(&known),
-                taint_models: lang_models,
-            });
-            self.append_cst_and_dynamic_taint_findings(path, text, &mut facts);
+        let existing_tree = self.trees.get(path);
+        let facts = extract_unit_with_cst(
+            &self.pack,
+            &self.config,
+            path,
+            text,
+            digest,
+            existing_tree,
+        );
+        if frontend_for(path).is_some() {
             self.cached_units
                 .insert(path.clone(), (digest, facts.clone()));
-            return facts;
         }
-        UnitFacts {
-            file_id: fouine_core::FileId::from_path(path),
-            path: path.clone(),
-            language: LanguageId::Unknown,
-            content_digest: digest,
-            declarations: Vec::new(),
-            imports: fouine_ir::ImportScope::default(),
-            callables: DetMap::new(),
-            resources: Vec::new(),
-            suppressions: Vec::new(),
-            invalid_suppression_lines: Vec::new(),
-            ast_findings: Vec::new(),
-            spans: fouine_ir::SpanTable::default(),
-            skipped: None,
-            boundary_notices: Vec::new(),
-        }
-    }
-
-    fn append_cst_and_dynamic_taint_findings(
-        &self,
-        path: &RepoPath,
-        text: &str,
-        facts: &mut UnitFacts,
-    ) {
-        if facts.skipped.is_some() {
-            return;
-        }
-        let has_cst_or_taint = self
-            .pack
-            .rules
-            .iter()
-            .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
-        if !has_cst_or_taint {
-            return;
-        }
-        let Some(ts_lang) = ts_language_for(path) else {
-            return;
-        };
-        if !self
-            .pack
-            .needs_cst_parse(facts.language, text, self.config.debug_disable_prefilter)
-        {
-            return;
-        }
-
-        let parsed_tree;
-        let tree_ref = if let Some(existing) = self.trees.get(path) {
-            existing
-        } else {
-            let mut parser = Parser::new();
-            if parser.set_language(&ts_lang).is_err() {
-                return;
-            }
-            let Some(t) = parser.parse(text, None) else {
-                return;
-            };
-            parsed_tree = t;
-            &parsed_tree
-        };
-
-        let mut all_matches = self.pack.match_cst_rules(
-            tree_ref,
-            facts.language,
-            text,
-            self.config.debug_disable_prefilter,
-        );
-        all_matches.extend(
-            self.pack
-                .match_dynamic_taint_rules(tree_ref, facts.language, text),
-        );
-        if all_matches.is_empty() {
-            return;
-        }
-
-        let messages: DetMap<&str, &str> = self
-            .pack
-            .rules
-            .iter()
-            .map(|r| (r.id.as_str(), r.message.as_str()))
-            .collect();
-        for m in all_matches {
-            let msg = messages
-                .get(m.rule_id.as_str())
-                .map(|s| (*s).to_string())
-                .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
-            facts.ast_findings.push(AstFindingCandidate {
-                rule_id: m.rule_id.as_str().to_string(),
-                message: msg,
-                callable_qname: format!("<cst:{}>", facts.path),
-                span: m.span,
-                normalized_match: m.normalized_match,
-                origin: None,
-            });
-        }
-        facts.ast_findings.sort();
-        facts.ast_findings.dedup();
+        facts
     }
 
     fn uri_for(&self, path: &RepoPath) -> String {
@@ -835,6 +922,7 @@ impl LspServerState {
             json!({
                 "title": format!("Suppress {rule_id} with justification ({label})"),
                 "kind": "quickfix",
+                "isPreferred": !tool_scoped,
                 "edit": {
                     "documentChanges": [{
                         "textDocument": { "uri": uri, "version": null },
@@ -849,6 +937,7 @@ impl LspServerState {
             json!({
                 "title": format!("Suppress {rule_id} with justification ({label})"),
                 "kind": "quickfix",
+                "isPreferred": !tool_scoped,
                 "edit": {
                     "changes": {
                         uri: [{
@@ -1508,7 +1597,7 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                             "result": {
                                 "capabilities": {
                                     "positionEncoding": "utf-16",
-                                    "textDocumentSync": { "openClose": true, "change": 1 },
+                                    "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                                     "hoverProvider": true,
                                     "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                                     "experimental": {
@@ -1549,11 +1638,25 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                     )
                     && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
                 {
-                    state.open_buffers.insert(rp.clone());
-                    state.uri_overrides.insert(rp.clone(), uri.to_string());
-                    let diags = state.did_open_or_change(rp, text.to_string());
-                    publish_diagnostics(writer, uri, &diags)?;
-                    publish_status(writer, &state.local_status_json())?;
+                    if !state.is_eligible_path(&rp) {
+                        publish_diagnostics(writer, uri, &[])?;
+                    } else {
+                        let norm = String::from_utf8(normalize_newlines(text.as_bytes()))
+                            .unwrap_or_else(|_| text.to_string());
+                        state.open_buffers.insert(rp.clone());
+                        state.uri_overrides.insert(rp.clone(), uri.to_string());
+                        let unchanged_indexed = !state.cached_units.is_empty()
+                            && state.buffers.get(&rp).map(String::as_str) == Some(norm.as_str());
+                        let diags = if unchanged_indexed {
+                            state.last_diagnostics.get(&rp).cloned().unwrap_or_default()
+                        } else {
+                            state.did_open_or_change(rp, norm)
+                        };
+                        publish_diagnostics(writer, uri, &diags)?;
+                        if !unchanged_indexed {
+                            publish_status(writer, &state.local_status_json())?;
+                        }
+                    }
                 }
             }
             "textDocument/didChange" => {
@@ -1570,10 +1673,14 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                         .and_then(|t| t.as_str())
                     && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
                 {
-                    state.open_buffers.insert(rp.clone());
-                    state.uri_overrides.insert(rp.clone(), uri.to_string());
-                    let diags = state.did_open_or_change(rp, text.to_string());
-                    publish_diagnostics(writer, uri, &diags)?;
+                    if !state.is_eligible_path(&rp) {
+                        publish_diagnostics(writer, uri, &[])?;
+                    } else {
+                        state.open_buffers.insert(rp.clone());
+                        state.uri_overrides.insert(rp.clone(), uri.to_string());
+                        let diags = state.did_open_or_change(rp, text.to_string());
+                        publish_diagnostics(writer, uri, &diags)?;
+                    }
                 }
             }
             "textDocument/didSave" => {
@@ -1601,11 +1708,13 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                     && let Some(rp) = uri_to_repo_path(&state.root_uri, uri)
                 {
                     let all = state.did_close(&rp);
-                    for (p, diags) in all {
-                        let file_uri = state.uri_for(&p);
-                        publish_diagnostics(writer, &file_uri, &diags)?;
+                    if !all.is_empty() {
+                        for (p, diags) in all {
+                            let file_uri = state.uri_for(&p);
+                            publish_diagnostics(writer, &file_uri, &diags)?;
+                        }
+                        publish_status(writer, &state.local_status_json())?;
                     }
-                    publish_status(writer, &state.local_status_json())?;
                 }
             }
             "workspace/didChangeWatchedFiles" => {
@@ -1841,6 +1950,170 @@ fn compute_input_edit(old_text: &str, new_text: &str) -> InputEdit {
         old_end_position: point_at_byte(old_text, old_end),
         new_end_position: point_at_byte(new_text, new_end),
     }
+}
+
+fn shift_region_for_edit(
+    ed: &InputEdit,
+    start_line_1: u32,
+    start_col_1: u32,
+    end_line_1: u32,
+    end_col_1: u32,
+) -> Option<(u32, u32)> {
+    let finding_start = (
+        start_line_1.saturating_sub(1) as usize,
+        start_col_1.saturating_sub(1) as usize,
+    );
+    let finding_end = (
+        end_line_1.saturating_sub(1) as usize,
+        end_col_1.saturating_sub(1) as usize,
+    );
+    let edit_start = (ed.start_position.row, ed.start_position.column);
+    let edit_old_end = (ed.old_end_position.row, ed.old_end_position.column);
+    let delta = (ed.new_end_position.row as i64) - (ed.old_end_position.row as i64);
+
+    if edit_start >= finding_end {
+        return Some((start_line_1, end_line_1.max(start_line_1)));
+    }
+    if edit_old_end <= finding_start {
+        let new_start = (start_line_1 as i64) + delta;
+        let new_end = (end_line_1 as i64) + delta;
+        return (new_start >= 1).then(|| (new_start as u32, new_end.max(new_start) as u32));
+    }
+    // Edit overlaps the finding span itself (sink rewritten or deleted); drop the stale carried
+    // diagnostic immediately until `didSave` re-solves the workspace graph.
+    None
+}
+
+fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
+    ContentDigest::hash(
+        "fouine.lsp-buf.v6",
+        &[
+            text.as_bytes(),
+            pack.rpack_digest.as_bytes(),
+            pack.taint_model_pack_digest.as_bytes(),
+        ],
+    )
+}
+
+fn unit_cas_key(path: &RepoPath, text: &str, pack: &CompiledRulePack) -> ContentDigest {
+    ContentDigest::hash(
+        "fouine.lsp-cas-unit.v1",
+        &[
+            path.as_str().as_bytes(),
+            text.as_bytes(),
+            pack.rpack_digest.as_bytes(),
+            pack.taint_model_pack_digest.as_bytes(),
+        ],
+    )
+}
+
+fn extract_unit_with_cst(
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+    path: &RepoPath,
+    text: &str,
+    digest: ContentDigest,
+    existing_tree: Option<&Tree>,
+) -> UnitFacts {
+    if let Some(frontend) = frontend_for(path) {
+        let known = pack.known_rule_ids();
+        let lang_models = pack.taint_models.for_language(frontend.language_id());
+        let mut facts = frontend.extract_unit_facts(&ExtractionInput {
+            path,
+            normalized_source: text,
+            limits: FuelLimits::default(),
+            known_rule_ids: Some(&known),
+            taint_models: lang_models,
+        });
+        append_cst_and_dynamic_taint_findings(pack, config, path, text, &mut facts, existing_tree);
+        return facts;
+    }
+    UnitFacts {
+        file_id: fouine_core::FileId::from_path(path),
+        path: path.clone(),
+        language: LanguageId::Unknown,
+        content_digest: digest,
+        declarations: Vec::new(),
+        imports: fouine_ir::ImportScope::default(),
+        callables: DetMap::new(),
+        resources: Vec::new(),
+        suppressions: Vec::new(),
+        invalid_suppression_lines: Vec::new(),
+        ast_findings: Vec::new(),
+        spans: fouine_ir::SpanTable::default(),
+        skipped: None,
+        boundary_notices: Vec::new(),
+    }
+}
+
+fn append_cst_and_dynamic_taint_findings(
+    pack: &CompiledRulePack,
+    config: &ScanConfig,
+    path: &RepoPath,
+    text: &str,
+    facts: &mut UnitFacts,
+    existing_tree: Option<&Tree>,
+) {
+    if facts.skipped.is_some() {
+        return;
+    }
+    let has_cst_or_taint = pack
+        .rules
+        .iter()
+        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
+    if !has_cst_or_taint {
+        return;
+    }
+    let Some(ts_lang) = ts_language_for(path) else {
+        return;
+    };
+    if !pack.needs_cst_parse(facts.language, text, config.debug_disable_prefilter) {
+        return;
+    }
+
+    let parsed_tree;
+    let tree_ref = if let Some(existing) = existing_tree {
+        existing
+    } else {
+        let mut parser = Parser::new();
+        if parser.set_language(&ts_lang).is_err() {
+            return;
+        }
+        let Some(t) = parser.parse(text, None) else {
+            return;
+        };
+        parsed_tree = t;
+        &parsed_tree
+    };
+
+    let mut all_matches =
+        pack.match_cst_rules(tree_ref, facts.language, text, config.debug_disable_prefilter);
+    all_matches.extend(pack.match_dynamic_taint_rules(tree_ref, facts.language, text));
+    if all_matches.is_empty() {
+        return;
+    }
+
+    let messages: DetMap<&str, &str> = pack
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r.message.as_str()))
+        .collect();
+    for m in all_matches {
+        let msg = messages
+            .get(m.rule_id.as_str())
+            .map(|s| (*s).to_string())
+            .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
+        facts.ast_findings.push(AstFindingCandidate {
+            rule_id: m.rule_id.as_str().to_string(),
+            message: msg,
+            callable_qname: format!("<cst:{}>", facts.path),
+            span: m.span,
+            normalized_match: m.normalized_match,
+            origin: None,
+        });
+    }
+    facts.ast_findings.sort();
+    facts.ast_findings.dedup();
 }
 
 fn percent_decode_uri_path(raw: &str) -> Option<String> {
@@ -2212,6 +2485,10 @@ mod tests {
             1
         );
         assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+        assert_eq!(
+            init["result"]["capabilities"]["textDocumentSync"]["save"],
+            true
+        );
 
         let st = msgs.iter().find(|m| m["id"] == 2).unwrap();
         assert_eq!(st["result"]["state"], "ready");
@@ -2332,5 +2609,153 @@ type Server struct {
                 .is_some_and(|d| d.iter().any(|x| x.code == "H-GO-001")),
             "changing Server.store to *sql.DB in types.go must invalidate handler.go on did_save: {diags_v2:?}"
         );
+        assert!(lsp.last_scan_ms.is_some());
+    }
+
+    #[test]
+    fn did_open_and_did_change_preserve_and_suppress_cross_file_squiggles() {
+        let mut lsp = LspServerState::new("file:///workspace", None);
+        let src_path = RepoPath::new("srv/handler.go").unwrap();
+        let sink_path = RepoPath::new("srv/sink.go").unwrap();
+
+        let handler_src = r#"package srv
+
+import "net/http"
+
+func Handle(r *http.Request) {
+    cmd := r.URL.Query().Get("cmd")
+    RunShell(cmd)
+}
+"#;
+        let sink_src = r#"package srv
+
+import "os/exec"
+
+func RunShell(script string) {
+    _ = exec.Command("sh", "-c", script)
+}
+"#;
+        lsp.buffers.insert(src_path.clone(), handler_src.into());
+        lsp.buffers.insert(sink_path.clone(), sink_src.into());
+        let initial = lsp.evaluate_workspace_graph(false);
+        assert!(
+            initial
+                .get(&sink_path)
+                .is_some_and(|d| d.iter().any(|x| x.code == "H-GO-002")),
+            "initial workspace graph must detect cross-file H-GO-002: {initial:?}"
+        );
+
+        // Simulating didChange / didOpen on sink_path without changing content must preserve cross-file H-GO-002.
+        let preserved = lsp.did_open_or_change(sink_path.clone(), sink_src.into());
+        assert!(
+            preserved.iter().any(|d| d.code == "H-GO-002"),
+            "did_open_or_change must preserve cross-file H-GO-002: {preserved:?}"
+        );
+
+        // Inserting `#nosec H-GO-002 -- reason` must suppress it immediately on did_open_or_change.
+        let suppressed_src = r#"package srv
+
+import "os/exec"
+
+func RunShell(script string) {
+    // #nosec H-GO-002 -- reviewed safe test fixture
+    _ = exec.Command("sh", "-c", script)
+}
+"#;
+        let after_suppress = lsp.did_open_or_change(sink_path.clone(), suppressed_src.into());
+        assert!(
+            !after_suppress.iter().any(|d| d.code == "H-GO-002"),
+            "suppressing H-GO-002 inline must clear diagnostic immediately on didChange: {after_suppress:?}"
+        );
+
+        // Removing the inline suppression must restore the cross-file diagnostic immediately on didChange.
+        let restored = lsp.did_open_or_change(sink_path.clone(), sink_src.into());
+        assert!(
+            restored.iter().any(|d| d.code == "H-GO-002"),
+            "removing #nosec must restore cross-file H-GO-002 immediately on didChange: {restored:?}"
+        );
+
+        // Replacing or deleting the sink line itself must clear the stale cross-file diagnostic
+        // immediately on didChange instead of sticking to the rewritten line.
+        let rewritten_src = r#"package srv
+
+import _ "os/exec"
+
+func RunShell(script string) ([]byte, error) {
+    return nil, nil
+}
+"#;
+        let cleared = lsp.did_open_or_change(sink_path, rewritten_src.into());
+        assert!(
+            !cleared.iter().any(|d| d.code == "H-GO-002"),
+            "rewriting sink line to return nil, nil must clear stale H-GO-002 on didChange: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn did_close_unchanged_buffer_skips_rescan_and_preserves_last_scan_ms() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fouine-lsp-did-close-noop-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("clean.go");
+        fs::write(&file, "package main\nfunc ok() {}\n").unwrap();
+
+        let root_uri = fs_path_to_uri(&tmp);
+        let mut lsp = LspServerState::new(root_uri, None);
+        lsp.index_workspace_from_disk();
+        lsp.last_scan_ms = Some(777);
+
+        let clean = RepoPath::new("clean.go").unwrap();
+        lsp.open_buffers.insert(clean.clone());
+        let close_diags = lsp.did_close(&clean);
+        assert!(
+            close_diags.is_empty(),
+            "closing an unchanged buffer must not trigger a rescan: {close_diags:?}"
+        );
+        assert_eq!(
+            lsp.last_scan_ms,
+            Some(777),
+            "closing an unchanged buffer must preserve last_scan_ms"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn handle_watched_files_ignores_build_gitignored_and_nested_repo_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fouine-lsp-watched-ignore-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("out-test")).unwrap();
+        fs::create_dir_all(tmp.join("target/debug")).unwrap();
+        fs::create_dir_all(tmp.join("nested/.git")).unwrap();
+        fs::write(tmp.join(".gitignore"), "out-test/\n").unwrap();
+        fs::write(tmp.join("src/main.go"), "package main\nfunc main() {}\n").unwrap();
+        fs::write(tmp.join("out-test/gen.js"), "console.log(1);\n").unwrap();
+        fs::write(tmp.join("target/debug/build.rs"), "fn main() {}\n").unwrap();
+        fs::write(tmp.join("nested/sub.go"), "package sub\n").unwrap();
+
+        let root_uri = fs_path_to_uri(&tmp);
+        let mut lsp = LspServerState::new(root_uri.clone(), None);
+        lsp.index_workspace_from_disk();
+        assert_eq!(lsp.buffers.len(), 1);
+        lsp.last_scan_ms = Some(555);
+
+        let watched = lsp.handle_watched_files(&[
+            (format!("{root_uri}/out-test/gen.js"), 1),
+            (format!("{root_uri}/target/debug/build.rs"), 1),
+            (format!("{root_uri}/nested/sub.go"), 1),
+        ]);
+        assert!(watched.is_empty());
+        assert_eq!(lsp.buffers.len(), 1);
+        assert_eq!(lsp.last_scan_ms, Some(555));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

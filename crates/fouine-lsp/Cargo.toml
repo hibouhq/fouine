@@ -24,6 +24,7 @@ fouine-rules.workspace = true
 fouine-scheduler.workspace = true
 fouine-taint.workspace = true
 fouine-worker.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tree-sitter.workspace = true

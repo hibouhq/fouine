@@ -1,16 +1,16 @@
 # fouine
 
-**Fast, deterministic SAST and Infrastructure-as-Code scanner in Rust — with a shared cross-file cache for CI, local pre-push, and live IDEs.**
+**Fast, deterministic SAST, Infrastructure-as-Code, and secret scanner in Rust — with a shared cross-file cache for CI, local pre-push, and live IDEs.**
 
 [![License: MPL-2.0](https://img.shields.io/badge/engine_license-MPL--2.0-blue)](LICENSE)
 [![Rules: Apache-2.0](https://img.shields.io/badge/rules_license-Apache--2.0-blue)](rules/LICENSE)
 [![Status: Alpha](https://img.shields.io/badge/status-alpha_implemented-brightgreen)](docs/adr/README.md)
 [![Built with Rust](https://img.shields.io/badge/built_with-Rust-dea584)](docs/adr/002-workspace-architecture-and-determinism.md)
 
-`fouine` scans application source code and infrastructure manifests in a single static binary, tracing multi-file taint flows and cross-resource misconfigurations without requiring a project build. Built for the [Hibou](https://github.com/hibouhq/hibou) ecosystem, it works standalone from any terminal or editor and integrates natively with `hibou scan`, `hibou lsp`, and Hibou quality gates.
+`fouine` scans application source code, infrastructure manifests, and hardcoded credentials in a single static binary, tracing multi-file taint flows and cross-resource misconfigurations without requiring a project build. Built for the [Hibou](https://github.com/hibouhq/hibou) ecosystem, it works standalone from any terminal or editor and integrates natively with `hibou scan`, `hibou lsp`, and Hibou quality gates.
 
 > [!NOTE]
-> **Full 4-layer Rust workspace implemented (`ADR-001`–`ADR-013`).** All 18 crates across L1–L4 (`fouine-core`, `fouine-ir`, `fouine-taint`, `fouine-rules`, `fouine-lang-{java,go,rust,ts,python}`, `fouine-iac`, `fouine-cache`, `fouine-scheduler`, `fouine-sarif`, `fouine-worker`, `fouine-lsp`, `fouine-bench`, `fouine-cli`, `fouine-arch-test`) and automated Verification Gates 1–6 are active and verified with zero `unsafe` code.
+> **Full 4-layer Rust workspace implemented (`ADR-001`–`ADR-017`).** All 23 crates across L1–L4 (`fouine-core`, `fouine-ir`, `fouine-taint`, `fouine-rules`, `fouine-lang-{java,go,rust,ts,python,csharp,kotlin,php,cpp,ruby}`, `fouine-iac`, `fouine-cache`, `fouine-scheduler`, `fouine-sarif`, `fouine-worker`, `fouine-lsp`, `fouine-bench`, `fouine-cli`, `fouine-arch-test`) and automated Verification Gates 1–7 (`16/16` suites) are active and verified with zero `unsafe` code.
 
 [Highlights](#highlights) · [Supported Targets](#supported-targets) · [Usage](#usage) · [Suppressions & CWEs](#suppressions--cwes) · [Shared Cache](#shared-cache) · [Documentation](#documentation)
 
@@ -18,21 +18,22 @@
 
 ## Highlights
 
-- **Code + Infrastructure in one pass** — Cross-file taint analysis for **Java, Go, Rust, and JS/TS** alongside cross-resource graph analysis for **Helm** (tracing `values.yaml` overrides directly into `templates/*.yaml`), **Kubernetes / Kustomize**, **Terraform / OpenTofu**, and **Dockerfile**.
-- **CI-warmed cache, 1-second local & live IDE checks** — CI builds a compact content-addressed summary pack (`~3–6 MB` even on a 2M-LOC Java monorepo). Pre-push CLI runs, PR pipelines, and `fouine lsp` download that pack once and re-evaluate **only** the functions or resources affected by your edit.
+- **Code, Infrastructure & Secrets in one pass** — Cross-file `FlowIR` taint analysis across **9 languages** (**Java, Go, Rust, JS/TS, Python, C#, Kotlin, PHP, C/C++**), AST pattern checks for **Ruby**, cross-resource graph analysis for **Helm** (tracing `values.yaml` overrides directly into `templates/*.yaml`), **Kubernetes / Kustomize**, **Terraform / OpenTofu**, and **Dockerfile**, plus streaming Aho-Corasick + regex + entropy secret detection.
+- **CI-warmed cache, sub-second warm scans & `< 2 ms` live IDE edits** — CI builds a compact content-addressed summary pack (`~3–6 MB` even on a 2M-LOC Java monorepo; verified `~3.3 s` cold / `~148 ms` warm on `hibou`'s ~410k LOC). Pre-push CLI runs, PR pipelines, and `fouine lsp` hydrate from cache and re-evaluate **only** the functions or resources affected by your edit.
 - **Bit-for-bit deterministic under strict CPU/RAM caps** — No serial per-language stages and no multi-GB JVM heap spikes. `fouine` auto-detects container `cgroup` limits (`--jobs`, `--max-memory`) and spills to disk under pressure — guaranteeing `512M -j 1` and `16G -j 16` emit **identical SARIF**.
-- **First-class CWEs across Code and IaC** — Every SAST and IaC security rule carries validated **MITRE CWE IDs** (`CWE-89`, `CWE-250`, …) in CLI, IDE hovers, and SARIF 2.1.0, powering unified `cwe:` queries, OWASP/Top-25 rollups, and gates in Hibou.
-- **OpenGrep / Semgrep YAML rule compatibility** — Compiles the declarative ~95% core of OpenGrep/Semgrep YAML rules (AST + taint mode) ahead of time into a single-pass matcher, alongside an **`Apache-2.0`** first-party [`fouine-rules`](rules/) catalog.
+- **First-class CWEs & unified rule IDs across Code and IaC** — Every SAST and IaC security rule pairs a canonical `H-<DOMAIN>-<NNN>` ID and kebab-case `name` slug with validated **MITRE CWE IDs** (`CWE-89`, `CWE-250`, …) across CLI, IDE hovers, and SARIF 2.1.0, powering unified `cwe:` queries, OWASP/Top-25 rollups, and gates in Hibou.
+- **OpenGrep / Semgrep YAML rule compatibility** — Compiles the declarative ~95% core of OpenGrep/Semgrep YAML rules (AST + taint mode) ahead of time into a single-pass matcher, alongside an **`Apache-2.0`** first-party [`fouine-rules`](rules/) catalog and embedded framework `TaintModelPack`s.
 
 ---
 
 ## Supported Targets
 
-| Domain | Tier-1 Targets | What `fouine` Analyzes |
+| Domain | Targets | What `fouine` Analyzes |
 |---|---|---|
-| **Code SAST** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)** | AST patterns, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, Spring / Jakarta / MyBatis XML / Lombok / Axum / Express models |
+| **Code SAST (Cross-file)** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)**, **Python**, **C#**, **Kotlin**, **PHP**, **C / C++** | AST patterns, receiver-first ANF `FlowIR`, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, and embedded YAML framework `TaintModelPack`s (`rules/models/`) |
+| **Code SAST (AST)** | **Ruby** | Tree-sitter CST `SearchRule` pattern checks and inline suppressions |
 | **Infra / IaC** | **Helm charts**, **Kubernetes / Kustomize**, **Terraform / OpenTofu (HCL2)**, **Dockerfile / Containerfile** | Span-preserving Helm template rendering (`values*.yaml` ↔ `templates/*.yaml`), K8s workload ↔ `ServiceAccount` ↔ RBAC ↔ `NetworkPolicy` graphs, cross-module Terraform variable/output flow, multi-stage Dockerfiles |
-| **Planned Tier-2** | **Python** *(first Tier-2 target)*, Kotlin, C#, Ruby, PHP, CI workflows | Pluggable via the `LanguageFrontend` trait |
+| **Secrets & Meta** | **Secrets (`SEC`)**, **Engine Meta (`META`)** | Streaming Aho-Corasick + regex + entropy detectors (`H-SEC-*`) with path/value noise filters; `H-META-001` (`invalid-suppression`) directive validation |
 
 ---
 
@@ -56,7 +57,7 @@ hibou scan
 
 ### Live IDE feedback (`fouine lsp`)
 
-When using [Hibou IDE extensions](https://github.com/hibouhq/hibou-ide) (VS Code family and JetBrains), `hibou lsp` supervises `fouine lsp` automatically — merging server-triaged states with sub-100ms live local SAST and Helm/Terraform diagnostics. Uncommitted code never leaves your machine.
+When using [Hibou IDE extensions](https://github.com/hibouhq/hibou-ide) (VS Code family and JetBrains), `hibou lsp` supervises `fouine lsp` automatically — merging server-triaged states with sub-2 ms keystroke updates, cross-file taint squiggles, Helm/Terraform diagnostics, and one-click suppression quick-fixes. Uncommitted code never leaves your machine.
 
 For standalone editors (Neovim, Zed, Helix, Emacs):
 
@@ -81,13 +82,16 @@ scan:
   excludePaths: ["vendor/**", "**/testdata/**"]
 
 ignore:
-  - id: FJ327
+  - id: H-JAVA-012
     reason: "SHA-1 used only for non-cryptographic legacy cache keys"
     paths: ["src/legacy-cache/**"]
     expires: "2027-06-01"
 ```
 
 ```sh
+# Inspect any built-in rule definition or secret detector
+fouine rules show H-GO-002
+
 # Upgrade pinned rulepacks in .fouine.yaml (defaults to --major compatible with running engine)
 fouine rules upgrade --dry-run --impact .
 fouine rules upgrade              # or: --minor (new rules only) / --patch (FP fixes only)
@@ -127,21 +131,23 @@ fouine bench compare \
 
 ## Suppressions & CWEs
 
-Every first-party finding pairs a compact **domain-prefixed rule ID** with a descriptive slug and validated **CWE ID(s)** — for example `[CWE-89] FJ089 (jdbc-sqli-concat)` or `[CWE-250] FK001 (privileged-container)` (`FJ` Java, `FG` Go, `FR` Rust, `FT` JS/TS, `FK` K8s/Helm, `FH` HCL/Terraform, `FD` Dockerfile).
+Every first-party finding pairs a canonical **domain-scoped rule ID** (`H-<DOMAIN>-<NNN>`) with a descriptive kebab-case slug and validated **CWE ID(s)** — for example `[CWE-89] H-JAVA-001 (sql-injection)`, `[CWE-78] H-GO-002 (command-injection)`, or `[CWE-250] H-K8S-001 (privileged-container)` (`JAVA`, `GO`, `RUST`, `TS`, `PY`, `CS`, `KT`, `PHP`, `CPP`, `RB`, `K8S`, `TF`, `DOCKER`, `SEC`, `META`).
 
-To suppress a false positive or accepted risk in code, use `#nosec` (matching `gosec` ergonomics) with the specific rule ID(s) and a mandatory justification after `--`:
+To suppress a false positive or accepted risk across **SAST**, **IaC**, or **Secrets** in `//`, `#`, `/* ... */`, `--`, or `<!-- ... -->` comments, use `#nosec` (matching `gosec` ergonomics) with a selector (rule ID or slug) and a mandatory justification after `--`:
 
 ```java
-// #nosec FJ089 -- table name comes from internal compile-time enum
+// #nosec H-JAVA-001 -- table name comes from internal compile-time enum
 stmt.executeQuery("SELECT id FROM " + table.columnName());
 ```
 
 ```yaml
-# nosec FK001 -- eBPF node agent DaemonSet requires CAP_BPF
+# nosec H-K8S-001 -- eBPF node agent DaemonSet requires CAP_BPF
 privileged: true
 ```
 
-When another `#nosec` scanner runs on the same file and needs separate scoping, use the explicit `fouine:disable` form (`// fouine:disable FJ089 -- reason`). Suppressed findings are **kept** in SARIF (`suppressions[].kind = "inSource"`) with your justification attached, so reviewers and Hibou's finding timeline see *why* a finding was silenced instead of mistaking it for fixed code. Migration aliases (`noopengrep`, `nosemgrep`, `eslint-disable-next-line`) are also recognized.
+When another `#nosec` scanner runs on the same file and needs separate scoping, use the explicit `fouine:disable` or `fouine:ignore` form (`// fouine:disable H-JAVA-001 -- reason`). Bare directives without rule IDs, missing `-- <reason>`, malformed syntax, or unknown `H-*` IDs emit an `H-META-001` (`invalid-suppression`) diagnostic rather than silently hiding defects.
+
+Suppressed findings are **kept** in SARIF (`suppressions[].kind = "inSource"`) with your justification attached, so reviewers and Hibou's finding timeline see *why* a finding was silenced instead of mistaking it for fixed code. Migration aliases (`noopengrep`, `nosemgrep`, `eslint-disable-next-line`, `kingfisher:ignore`, `gitleaks:allow`, `trivy:ignore`) are also recognized.
 
 ---
 
@@ -160,9 +166,9 @@ Offline and air-gapped environments can also point `fouine` at a local `file://`
 
 | Document | Description |
 |---|---|
-| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **14 Architecture Decision Records** (`ADR-001`–`ADR-014`), including external-rule parity & decoupled `.rpack` updates ([ADR-014](docs/adr/014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)), verification gates ([ADR-011](docs/adr/011-verification-fuzzing-and-soundness-proofs.md)), and the `M0`–`M5` roadmap ([ADR-013](docs/adr/013-licensing-supply-chain-and-roadmap.md)) |
+| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **17 Architecture Decision Records** (`ADR-001`–`ADR-017`), including external-rule parity & decoupled `.rpack` updates ([ADR-014](docs/adr/014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)), frontend lowering & SAST parity ([ADR-015](docs/adr/015-frontend-lowering-precision-and-enterprise-sast-parity.md)), unified rule identity & suppressions ([ADR-016](docs/adr/016-rule-identity-naming-spec-and-unified-suppressions.md)), optional `regorus` OPA/Rego evaluation ([ADR-017](docs/adr/017-optional-regorus-opa-rego-policy-engine.md)), verification gates ([ADR-011](docs/adr/011-verification-fuzzing-and-soundness-proofs.md)), and the `M0`–`M5` roadmap ([ADR-013](docs/adr/013-licensing-supply-chain-and-roadmap.md)) |
 | [`docs/LANDSCAPE.md`](docs/LANDSCAPE.md) | Technical comparison of existing SAST & IaC engines, reused Rust crates, and naming record |
-| [`docs/LIMITS.md`](docs/LIMITS.md) | Static-analysis boundaries, measurable verification budgets (`V1`–`V13`), and explicit non-goals |
+| [`docs/LIMITS.md`](docs/LIMITS.md) | Static-analysis boundaries, measurable verification budgets (`V1`–`V16`), and explicit non-goals |
 | [`rules/`](rules/README.md) | First-party `fouine-rules` layout, CWE requirements, and rule authoring guide |
 
 ## License

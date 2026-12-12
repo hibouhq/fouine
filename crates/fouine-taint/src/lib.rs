@@ -21,7 +21,7 @@ pub use scc::{SccGroup, condense_scc_dag};
 pub use symbol_graph::{DispatchResolution, SymbolGraph};
 pub use witness::{
     CodeFlowStep, CodeFlowStepKind, Finding, FindingSeverity, InSourceSuppression, TaintRuleSpec,
-    compute_flow_hash, compute_match_based_id, stitch_findings,
+    compute_flow_hash, compute_match_based_id, match_suppression, stitch_findings,
 };
 
 /// Abstract cache interface used by Stage 2 so cold scans, local CAS, remote CAS, and

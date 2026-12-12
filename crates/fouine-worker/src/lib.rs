@@ -284,6 +284,79 @@ fn collect_single_file_path(
     }
 }
 
+fn is_builtin_ignored_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".fouine"
+            | ".claude"
+            | ".worktrees"
+            | ".direnv"
+            | ".venv"
+            | "__pycache__"
+            | "target"
+            | "node_modules"
+            | ".terraform"
+            | "vendor"
+            | "dist"
+            | "build"
+    )
+}
+
+fn dir_excluded(dir_rel: &str, exclude_globs: &[String], rules: &[IgnoreRule]) -> bool {
+    exclude_globs.iter().any(|g| {
+        glob_matches(g, dir_rel)
+            || g.strip_suffix("/**")
+                .is_some_and(|prefix| glob_matches(prefix, dir_rel))
+    }) || is_ignored_by_rules(dir_rel, true, rules)
+}
+
+/// Reports whether a workspace-relative `RepoPath` under `root` is eligible for analysis,
+/// matching the exact built-in directory skips, nested-`.git` isolation, `.gitignore`/`.fouineignore`,
+/// and `--exclude` globs enforced by [`load_workspace_files_filtered`].
+pub fn is_workspace_file_eligible(
+    root: &Path,
+    path: &RepoPath,
+    exclude_globs: &[String],
+) -> bool {
+    let fname = path.file_name();
+    if fname == ".fouine.yaml" || !is_supported_file(path) {
+        return false;
+    }
+
+    let mut rules = Vec::new();
+    load_ignore_files_in_dir(root, root, &mut rules);
+
+    let rel_str = path.as_str();
+    let mut parts = rel_str.split('/').peekable();
+    let mut ancestor_rel = String::new();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if is_builtin_ignored_dir(seg) {
+            return false;
+        }
+        if !ancestor_rel.is_empty() {
+            ancestor_rel.push('/');
+        }
+        ancestor_rel.push_str(seg);
+        let ancestor_abs = root.join(&ancestor_rel);
+        if ancestor_abs.join(".git").exists()
+            || dir_excluded(&ancestor_rel, exclude_globs, &rules)
+        {
+            return false;
+        }
+        if ancestor_abs.join(".gitignore").is_file() || ancestor_abs.join(".fouineignore").is_file()
+        {
+            load_ignore_files_in_dir(root, &ancestor_abs, &mut rules);
+        }
+    }
+
+    !(exclude_globs.iter().any(|g| glob_matches(g, rel_str))
+        || is_ignored_by_rules(rel_str, false, &rules))
+}
+
 fn walk_dir_paths(
     root: &Path,
     dir: &Path,
@@ -309,22 +382,7 @@ fn walk_dir_paths(
 
     for path in entries {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git"
-                | ".fouine"
-                | ".claude"
-                | ".worktrees"
-                | ".direnv"
-                | ".venv"
-                | "__pycache__"
-                | "target"
-                | "node_modules"
-                | ".terraform"
-                | "vendor"
-                | "dist"
-                | "build"
-        ) {
+        if is_builtin_ignored_dir(name) {
             continue;
         }
         if path.is_dir() {
@@ -337,12 +395,7 @@ fn walk_dir_paths(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if exclude_globs.iter().any(|g| {
-                glob_matches(g, &rel_str)
-                    || g.strip_suffix("/**")
-                        .is_some_and(|prefix| glob_matches(prefix, &rel_str))
-            }) || is_ignored_by_rules(&rel_str, true, active_ignores)
-            {
+            if dir_excluded(&rel_str, exclude_globs, active_ignores) {
                 continue;
             }
             walk_dir_paths(root, &path, exclude_globs, active_ignores, out)?;
@@ -1309,6 +1362,31 @@ func load(path string) ([]byte, error) {
             "paths: {paths:?}"
         );
         assert!(!paths.contains(&"nested_repo/main.go"), "paths: {paths:?}");
+        assert!(is_workspace_file_eligible(
+            &dir,
+            &RepoPath::new("src/ok.go").unwrap(),
+            &[]
+        ));
+        assert!(!is_workspace_file_eligible(
+            &dir,
+            &RepoPath::new("target/debug/gen.go").unwrap(),
+            &[]
+        ));
+        assert!(!is_workspace_file_eligible(
+            &dir,
+            &RepoPath::new("ignored_dir/bad.go").unwrap(),
+            &[]
+        ));
+        assert!(!is_workspace_file_eligible(
+            &dir,
+            &RepoPath::new("nested_repo/main.go").unwrap(),
+            &[]
+        ));
+        assert!(!is_workspace_file_eligible(
+            &dir,
+            &RepoPath::new("src/ok.go").unwrap(),
+            &["src/**".into()]
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
