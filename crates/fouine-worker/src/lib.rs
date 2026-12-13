@@ -32,7 +32,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v14";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v16";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -618,6 +618,7 @@ pub fn scan_workspace_in_memory(
         {
             let _ = cas.flush_summary_pack();
         }
+        cas.clear_in_memory_summary_cache();
         if recomputed_units > 0 || solved.stats.recomputed_sccs > 0 {
             let manifest = CacheManifest {
                 schema_version: 1,
@@ -628,6 +629,7 @@ pub fn scan_workspace_in_memory(
                 summaries: DetMap::new(),
                 unit_pack_refs: cas.read_unit_pack_refs(),
                 summary_pack_ref: cas.read_summary_pack_ref(),
+                summary_pack_refs: cas.read_summary_pack_refs(),
                 signature: None,
             };
             let _ = cas.save_manifest("latest", &manifest);
@@ -776,13 +778,29 @@ fn scan_disk_with_fast_path(
 ) -> io::Result<ScanOutput> {
     use rayon::prelude::*;
 
+    let code_only = !pack_has_iac_rules(pack)
+        && pack.secret_rules.is_empty()
+        && !pack.known_rule_ids().contains("H-META-001");
+    let mut entries = collect_workspace_file_paths(root, targets, &config.exclude_paths)?;
+    if code_only {
+        entries.retain(|(repo_path, _)| frontend_for_path(repo_path).is_some());
+    }
+
     let Some(cache_dir) = config.cache_dir.as_ref() else {
-        let files = load_workspace_files_filtered(root, targets, &config.exclude_paths)?;
+        let loaded: Vec<(RepoPath, String)> = entries
+            .into_par_iter()
+            .filter_map(|(repo_path, abs_path)| {
+                let raw = fs::read(&abs_path).ok()?;
+                let normalized = normalize_newlines(&raw);
+                let text = String::from_utf8(normalized).ok()?;
+                Some((repo_path, text))
+            })
+            .collect();
+        let files: DetMap<RepoPath, String> = loaded.into_iter().collect();
         return Ok(scan_workspace_in_memory(&files, pack, config));
     };
 
     let cas = LocalCas::new(cache_dir);
-    let entries = collect_workspace_file_paths(root, targets, &config.exclude_paths)?;
     let mut stat_cache = cas.load_stat_cache();
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
@@ -1094,7 +1112,7 @@ fn extract_code_units(
     let taint_langs = active_taint_languages(pack);
     let mut cached_out = Vec::new();
     let mut cst_fast_units = Vec::new();
-    let mut work_items: Vec<WorkItem<(String, ContentDigest)>> = Vec::new();
+    let mut work_items: Vec<WorkItem<(&str, ContentDigest)>> = Vec::new();
 
     for (path, src) in files {
         let Some(frontend) = frontend_for_path(path) else {
@@ -1161,7 +1179,7 @@ fn extract_code_units(
         work_items.push(WorkItem {
             path: path.clone(),
             estimated_cost: cost,
-            payload: (src.clone(), unit_key),
+            payload: (src.as_str(), unit_key),
         });
     }
 
@@ -1198,16 +1216,35 @@ fn extract_code_units(
         },
     );
 
-    for (_path, (key, facts)) in extracted {
-        if let Some(cas) = cas {
-            let _ = cas.put_unit_facts(key, &facts);
-        }
-        cached_out.push(facts);
-    }
     if let Some(cas) = cas
+        && allow_cst_fast_path
+        && cached_count == 0
         && recomputed_count > 0
+        && !cas.has_unit_packs()
     {
-        let _ = cas.flush_unit_pack();
+        let mut flush_refs: Vec<(ContentDigest, usize)> = Vec::with_capacity(extracted.len());
+        for (_path, (key, facts)) in extracted {
+            let idx = cached_out.len();
+            cached_out.push(facts);
+            flush_refs.push((key, idx));
+        }
+        let borrowed: Vec<(ContentDigest, &UnitFacts)> = flush_refs
+            .iter()
+            .map(|(key, idx)| (*key, &cached_out[*idx]))
+            .collect();
+        let _ = cas.flush_unit_facts_borrowed(&borrowed);
+    } else {
+        for (_path, (key, facts)) in extracted {
+            if let Some(cas) = cas {
+                let _ = cas.put_unit_facts(key, &facts);
+            }
+            cached_out.push(facts);
+        }
+        if let Some(cas) = cas
+            && recomputed_count > 0
+        {
+            let _ = cas.flush_unit_pack();
+        }
     }
 
     cached_out.extend(cst_fast_units);

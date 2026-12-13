@@ -770,6 +770,15 @@ fn slice_tokens<'a>(
     }
 }
 
+/// Strips trailing statement semicolons (`;`) so CST statements such as
+/// `if (cond) return x;` match patterns whose trailing `;` was stripped at compile time.
+fn strip_trailing_semis<'a>(mut slice: &'a [SrcToken<'a>]) -> &'a [SrcToken<'a>] {
+    while slice.len() > 1 && slice.last().is_some_and(|t| t.text == ";") {
+        slice = &slice[..slice.len() - 1];
+    }
+    slice
+}
+
 /// Strips redundant outer parentheses `(expr)` for trivia/paren-invariant metavariable unification.
 fn strip_outer_parens<'a>(mut slice: &'a [SrcToken<'a>]) -> &'a [SrcToken<'a>] {
     while slice.len() >= 2
@@ -2745,7 +2754,7 @@ fn eval_inside_on_ancestor(
     node_end_byte: usize,
     env: &mut MatchEnv,
 ) -> bool {
-    let anc_stripped = strip_outer_parens(anc);
+    let anc_stripped = strip_outer_parens(strip_trailing_semis(anc));
     let mut probe = env.clone();
     if match_tokens_exact_stripped(pat, anc_stripped, all_tokens, &mut probe) {
         *env = probe;
@@ -3135,11 +3144,11 @@ fn eval_clause(
             let Some((_, span)) = env.bindings.get(metavariable).cloned() else {
                 return false;
             };
-            let mv_slice = strip_outer_parens(slice_tokens(
+            let mv_slice = strip_outer_parens(strip_trailing_semis(slice_tokens(
                 all_tokens,
                 span.start_byte as usize,
                 span.end_byte as usize,
-            ));
+            )));
             if mv_slice.is_empty() {
                 return false;
             }
@@ -3613,7 +3622,7 @@ fn walk_and_match<'a>(
             | "enum_body"
             | "declaration_list"
     );
-    let stripped = strip_outer_parens(node_slice);
+    let stripped = strip_outer_parens(strip_trailing_semis(node_slice));
     if !stripped.is_empty() {
         for prep in rules {
             if is_container
@@ -3873,5 +3882,35 @@ mod tests {
             env.bindings.get("$WRITER").map(|(v, _)| v.as_str()),
             Some("w")
         );
+
+        // 5. Trailing semicolon stripping on single-line C `if (...) return ...;` statements
+        let err_mismatch_stmt = mk_tokens(&[
+            "if", "(", "IS_ERR", "(", "dev_a", ")", ")", "return", "PTR_ERR", "(", "dev_b", ")",
+            ";",
+        ]);
+        let err_match_stmt = mk_tokens(&[
+            "if", "(", "IS_ERR", "(", "dev_a", ")", ")", "return", "PTR_ERR", "(", "dev_a", ")",
+            ";",
+        ]);
+        let is_err_clause = RuleClause::Patterns(vec![
+            RuleClause::Pattern(tokenize_pattern("if (IS_ERR($X)) return PTR_ERR($Y);")),
+            RuleClause::PatternNot(tokenize_pattern("if (IS_ERR($X)) return PTR_ERR($X);")),
+        ]);
+        let stripped_mismatch = strip_outer_parens(strip_trailing_semis(&err_mismatch_stmt));
+        let stripped_match = strip_outer_parens(strip_trailing_semis(&err_match_stmt));
+        assert!(eval_clause(
+            &is_err_clause,
+            &err_mismatch_stmt,
+            stripped_mismatch,
+            &[],
+            &mut MatchEnv::default()
+        ));
+        assert!(!eval_clause(
+            &is_err_clause,
+            &err_match_stmt,
+            stripped_match,
+            &[],
+            &mut MatchEnv::default()
+        ));
     }
 }

@@ -10,9 +10,9 @@ use fouine_ir::{
 
 use crate::decl::{ModelHints, extract_declarator_name, extract_param_name};
 use crate::syntax::{
-    clean_cpp_type, collect_idents, file_static_qname, invert_polarity, is_arrow_field_expr,
-    is_deref_pointer_expr, is_false_literal_expr, is_iso_c_scalar_type, is_preproc_branch, span_of,
-    text_of,
+    clean_cpp_type, collect_idents, file_static_qname, invert_polarity, is_addr_of_pointer_expr,
+    is_arrow_field_expr, is_deref_pointer_expr, is_false_literal_expr, is_iso_c_scalar_type,
+    is_preproc_branch, span_of, text_of,
 };
 
 pub(crate) struct CppLowerer<'a> {
@@ -95,6 +95,7 @@ impl<'a> CppLowerer<'a> {
                 anchor: anc,
                 receiver_local: None,
                 expected_receiver_types: Vec::new(),
+                exact_place: true,
             });
         }
     }
@@ -887,12 +888,15 @@ impl<'a> CppLowerer<'a> {
             | "pointer_expression"
             | "cast_expression"
             | "update_expression" => {
-                let is_deref = is_deref_pointer_expr(node, self.src);
                 if let Some(inner) = node
                     .child_by_field_name("value")
                     .or_else(|| node.child_by_field_name("argument"))
                     .or_else(|| node.named_child(0))
                 {
+                    if is_addr_of_pointer_expr(node, self.src) {
+                        return self.lower_addr_of_operand(inner);
+                    }
+                    let is_deref = is_deref_pointer_expr(node, self.src);
                     let op = self.lower_expr(inner);
                     if is_deref && let Operand::Place(ref p) = op {
                         self.emit_ptr_deref_sinks(p, span_of(node));
@@ -1172,6 +1176,7 @@ impl<'a> CppLowerer<'a> {
                             anchor: anc,
                             receiver_local: None,
                             expected_receiver_types: Vec::new(),
+                            exact_place: sink.exact_place,
                         });
                     }
                 }
@@ -1197,6 +1202,86 @@ impl<'a> CppLowerer<'a> {
                 Operand::Place(Place::local(dst))
             }
             _ => Operand::Constant(text_of(node, self.src).to_string()),
+        }
+    }
+
+    /// Lowers the operand of ISO C/C++ unary address-of (`&expr`).
+    ///
+    /// Taking the address `&p->f`, `&p[i]`, or `&(*p)` computes an offset pointer without
+    /// dereferencing `p` at runtime, so the outermost member/subscript/deref must NOT emit
+    /// `__ptr_deref`. Inner chains (e.g. `a` in `&a->b->c`) still go through `lower_expr` and
+    /// emit `__ptr_deref` because reading `a->b` genuinely dereferences `a`.
+    fn lower_addr_of_operand(&mut self, mut node: Node<'_>) -> Operand {
+        while node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                return Operand::Constant(String::new());
+            };
+            node = inner;
+        }
+        match node.kind() {
+            "field_expression" => {
+                let is_arrow = is_arrow_field_expr(node, self.src);
+                let base = node.child_by_field_name("argument").map(|b| {
+                    if is_arrow {
+                        self.lower_expr(b)
+                    } else {
+                        self.lower_addr_of_operand(b)
+                    }
+                });
+                if let Some(Operand::Place(p)) = base {
+                    let field = node
+                        .child_by_field_name("field")
+                        .map(|n| text_of(n, self.src).trim().to_string())
+                        .unwrap_or_default();
+                    let dst = self.cfg.alloc_local(None);
+                    if !field.is_empty() {
+                        self.cfg.local_type_refs.insert(
+                            dst,
+                            LocalTypeRef::FieldOf {
+                                base_local: p.local,
+                                field: field.clone(),
+                            },
+                        );
+                    }
+                    self.cfg.push_stmt(FlowStmt::Project {
+                        dst: Place::local(dst),
+                        base: p,
+                        projection: if field.is_empty() {
+                            Projection::IndexAny
+                        } else {
+                            Projection::Field(field)
+                        },
+                    });
+                    Operand::Place(Place::local(dst))
+                } else {
+                    Operand::Constant(text_of(node, self.src).to_string())
+                }
+            }
+            "subscript_expression" => {
+                let base = node
+                    .child_by_field_name("argument")
+                    .map(|a| self.lower_expr(a));
+                if let Some(idx) = node.child_by_field_name("index") {
+                    let _ = self.lower_expr(idx);
+                }
+                if let Some(Operand::Place(p)) = base {
+                    let dst = self.cfg.alloc_local(None);
+                    self.cfg.push_stmt(FlowStmt::Project {
+                        dst: Place::local(dst),
+                        base: p,
+                        projection: Projection::IndexAny,
+                    });
+                    Operand::Place(Place::local(dst))
+                } else {
+                    Operand::Constant(text_of(node, self.src).to_string())
+                }
+            }
+            "pointer_expression" if is_deref_pointer_expr(node, self.src) => node
+                .child_by_field_name("argument")
+                .or_else(|| node.named_child(0))
+                .map(|inner| self.lower_expr(inner))
+                .unwrap_or_else(|| Operand::Constant(String::new())),
+            _ => self.lower_expr(node),
         }
     }
 

@@ -180,7 +180,7 @@ fn compute_scc_summary_key_with_digests(
     for cid in &scc.members {
         if let Some(callees) = graph.call_edges.get(cid) {
             for callee in callees {
-                if !scc.members.contains(callee) {
+                if scc.members.binary_search(callee).is_err() {
                     external_callees.insert(*callee);
                 }
             }
@@ -332,7 +332,6 @@ pub fn solve_taint_summaries_with_jobs(
                 };
                 let sdigest = summary.semantic_digest();
                 let cutoff = prev_map.get(&cid) == Some(&sdigest);
-                cache.put_summary(entry_key, &summary);
                 produced.push((cid, entry_key, sdigest, summary, cutoff));
             }
             LevelEvalResult {
@@ -358,6 +357,9 @@ pub fn solve_taint_summaries_with_jobs(
             }
             out.skipped_files.append(&mut res.skipped);
             for (cid, entry_key, sdigest, summary, cutoff) in res.produced {
+                if !res.was_cache_hit {
+                    cache.put_summary(entry_key, &summary);
+                }
                 if cutoff {
                     out.stats.early_cutoff_hits += 1;
                 }
@@ -867,6 +869,10 @@ fn is_shadowed_prefix(
 }
 
 fn lookup_place(env: &Env, place: &Place) -> PlaceState {
+    lookup_place_mode(env, place, false)
+}
+
+fn lookup_place_mode(env: &Env, place: &Place, exact_place: bool) -> PlaceState {
     let Some(paths) = env.get(&place.local) else {
         return PlaceState::new();
     };
@@ -878,7 +884,9 @@ fn lookup_place(env: &Env, place: &Place) -> PlaceState {
     }
     let mut result = PlaceState::new();
     for (path, state) in paths {
-        if path == &place.path || path.as_slice().starts_with(place.path.as_slice()) {
+        if path == &place.path
+            || (!exact_place && path.as_slice().starts_with(place.path.as_slice()))
+        {
             join_place_state(&mut result, state);
         } else if let Some(rel) = place.path.strip_prefix(path)
             && !is_shadowed_prefix(paths, path, &place.path)
@@ -1669,6 +1677,7 @@ fn apply_stmt(
             anchor,
             receiver_local,
             expected_receiver_types,
+            exact_place,
         } => {
             if !expected_receiver_types.is_empty()
                 && let Some(rloc) = receiver_local
@@ -1677,7 +1686,7 @@ fn apply_stmt(
             {
                 return;
             }
-            let st = lookup_place(env, place);
+            let st = lookup_place_mode(env, place, *exact_place);
             for (origin, cond) in st {
                 if !matches!(origin, SummaryOrigin::Source(..))
                     && !seen_transitive_sinks.insert((
@@ -1706,10 +1715,12 @@ fn apply_stmt(
             args,
             anchor,
         } => {
+            let caller_path = graph.callables.get(&cid).map(|(p, _)| p);
             let resolution = graph
                 .callable_language(cid)
                 .map(|lang| {
-                    graph.resolve_static_call(
+                    graph.resolve_static_call_from(
+                        caller_path,
                         lang,
                         target,
                         u16::try_from(args.len()).unwrap_or(u16::MAX),

@@ -211,6 +211,15 @@ pub(crate) fn is_deref_pointer_expr(node: Node<'_>, src: &str) -> bool {
             .unwrap_or_else(|| text_of(node, src).trim_start().starts_with('*'))
 }
 
+#[inline]
+pub(crate) fn is_addr_of_pointer_expr(node: Node<'_>, src: &str) -> bool {
+    node.kind() == "pointer_expression"
+        && node
+            .child_by_field_name("operator")
+            .map(|o| text_of(o, src).trim() == "&")
+            .unwrap_or_else(|| text_of(node, src).trim_start().starts_with('&'))
+}
+
 pub(crate) fn is_false_literal_expr(mut node: Node<'_>, src: &str) -> bool {
     loop {
         match node.kind() {

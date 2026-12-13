@@ -799,6 +799,7 @@ impl<'a> JavaLowerer<'a> {
                                 anchor: anc,
                                 receiver_local: None,
                                 expected_receiver_types: Vec::new(),
+                                exact_place: sink.exact_place,
                             },
                         );
                     }
@@ -1413,6 +1414,7 @@ fn extract_java_xml_companion(input: &ExtractionInput<'_>) -> UnitFacts {
                             anchor: anc,
                             receiver_local: None,
                             expected_receiver_types: Vec::new(),
+                            exact_place: false,
                         });
                     }
                     facts.callables.insert(

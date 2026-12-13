@@ -165,6 +165,10 @@ pub struct SinkModel {
     pub assign_lhs_suffixes: Vec<String>,
     #[serde(default)]
     pub xml_mybatis_dollar_interpolation: bool,
+    /// When true, the sink inspects only the expression place itself (and any ancestor deref
+    /// prefix), not sibling sub-fields stored inside the struct pointed to by `place`.
+    #[serde(default)]
+    pub exact_place: bool,
 }
 
 /// Normalizes a type expression by stripping pointer/reference/slice prefixes and generic suffixes.
@@ -1007,6 +1011,7 @@ impl LanguageTaintModels {
                             anchor,
                             receiver_local: deferred_recv_local,
                             expected_receiver_types,
+                            exact_place: sink.exact_place,
                         });
                     }
                 } else if sink.scan_all_args {
@@ -1021,6 +1026,7 @@ impl LanguageTaintModels {
                                 anchor,
                                 receiver_local: deferred_recv_local,
                                 expected_receiver_types: expected_receiver_types.clone(),
+                                exact_place: sink.exact_place,
                             });
                         }
                     }
@@ -1034,6 +1040,7 @@ impl LanguageTaintModels {
                         anchor,
                         receiver_local: deferred_recv_local,
                         expected_receiver_types,
+                        exact_place: sink.exact_place,
                     });
                 }
             }
@@ -1522,6 +1529,9 @@ pub enum FlowStmt {
         /// Optional expected receiver type suffixes enforced in Stage 2 when `receiver_local` resolves.
         #[serde(default)]
         expected_receiver_types: Vec<String>,
+        /// Inspect only `place` (plus ancestor prefixes), excluding sibling sub-fields.
+        #[serde(default)]
+        exact_place: bool,
     },
     Return {
         value: Option<Place>,

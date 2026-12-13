@@ -352,9 +352,12 @@ pub struct CacheManifest {
     /// Ordered `(pack_digest_hex, obj_digest_hex)` references for `UnitPack`s.
     #[serde(default)]
     pub unit_pack_refs: Vec<(String, String)>,
-    /// `(pack_digest_hex, obj_digest_hex)` reference for the compact `SummaryPack`.
+    /// `(pack_digest_hex, obj_digest_hex)` reference for a legacy single-pack `SummaryPack`.
     #[serde(default)]
     pub summary_pack_ref: Option<(String, String)>,
+    /// Ordered `(pack_digest_hex, obj_digest_hex)` references for sharded `SummaryPack`s.
+    #[serde(default)]
+    pub summary_pack_refs: Vec<(String, String)>,
     /// Optional DSSE / Ed25519 signature envelope string.
     pub signature: Option<String>,
 }
@@ -616,29 +619,57 @@ impl LocalCas {
         self.root.join("summaries/latest.ptr").is_file()
     }
 
-    /// Hydrates cached `SummaryPack` and `UnitPack` snapshots into memory lazily
-    /// in parallel across CPU cores (O(1) pack reads instead of O(N) per-entry pack decodes!).
-    fn ensure_hydrated(&self) {
+    pub fn has_unit_packs(&self) -> bool {
+        self.root.join("units/latest.ptr").is_file()
+    }
+
+    /// Hydrates cached `SummaryPack` snapshots into `summary_mem` lazily in parallel across
+    /// CPU cores without touching Stage 1 `unit_mem`.
+    fn ensure_summary_hydrated(&self) {
         use rayon::prelude::*;
 
-        let need_sum = !self.summary_hydrated.swap(true, Ordering::AcqRel);
-        let need_unit = !self.unit_hydrated.swap(true, Ordering::AcqRel);
-        if !need_sum && !need_unit {
+        if self.summary_hydrated.swap(true, Ordering::AcqRel) {
             return;
         }
-        let summary_ref = if need_sum {
-            fs::read_to_string(self.root.join("summaries/latest.ptr"))
-                .ok()
-                .and_then(|pointer| {
-                    let mut lines = pointer.lines();
-                    let ph = ContentDigest::from_hex(lines.next()?).ok()?;
-                    let oh = ContentDigest::from_hex(lines.next()?).ok()?;
-                    Some((ph, oh))
-                })
-        } else {
-            None
-        };
-        let unit_refs: Vec<(ContentDigest, ContentDigest)> = if need_unit {
+        let summary_refs: Vec<(ContentDigest, ContentDigest)> = self
+            .read_summary_pack_refs()
+            .into_iter()
+            .filter_map(|(p, o)| {
+                let ph = ContentDigest::from_hex(&p).ok()?;
+                let oh = ContentDigest::from_hex(&o).ok()?;
+                Some((ph, oh))
+            })
+            .collect();
+
+        let summary_chunks: Vec<Vec<(ContentDigest, CallableSummary)>> = summary_refs
+            .par_iter()
+            .filter_map(|&(pack_hash, obj_digest)| {
+                let pack = self.get_pack(pack_hash).ok()?;
+                let entries = Fpack::decode(&pack).ok()?;
+                let bytes = entries.get(&obj_digest)?;
+                rmp_serde::from_slice::<Vec<(ContentDigest, CallableSummary)>>(bytes).ok()
+            })
+            .collect();
+
+        if !summary_chunks.is_empty() {
+            let mut guard = self.summary_mem.lock().expect("summary_mem lock");
+            for chunk in summary_chunks {
+                for (k, v) in chunk {
+                    guard.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    /// Hydrates cached `UnitPack` snapshots into `unit_mem` lazily in parallel across
+    /// CPU cores without touching Stage 2 `summary_mem`.
+    fn ensure_unit_hydrated(&self) {
+        use rayon::prelude::*;
+
+        if self.unit_hydrated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let unit_refs: Vec<(ContentDigest, ContentDigest)> =
             fs::read_to_string(self.root.join("units/latest.ptr"))
                 .ok()
                 .map(|pointer| {
@@ -652,39 +683,18 @@ impl LocalCas {
                         })
                         .collect()
                 })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+                .unwrap_or_default();
 
-        let (summary_map, unit_chunks) = rayon::join(
-            || {
-                summary_ref.and_then(|(pack_hash, obj_digest)| {
-                    let pack = self.get_pack(pack_hash).ok()?;
-                    let entries = Fpack::decode(&pack).ok()?;
-                    let bytes = entries.get(&obj_digest)?;
-                    rmp_serde::from_slice::<Vec<(ContentDigest, CallableSummary)>>(bytes).ok()
-                })
-            },
-            || {
-                unit_refs
-                    .par_iter()
-                    .filter_map(|&(pack_hash, obj_digest)| {
-                        let pack = self.get_pack(pack_hash).ok()?;
-                        let entries = Fpack::decode(&pack).ok()?;
-                        let bytes = entries.get(&obj_digest)?;
-                        rmp_serde::from_slice::<Vec<(ContentDigest, UnitFacts)>>(bytes).ok()
-                    })
-                    .collect::<Vec<_>>()
-            },
-        );
+        let unit_chunks: Vec<Vec<(ContentDigest, UnitFacts)>> = unit_refs
+            .par_iter()
+            .filter_map(|&(pack_hash, obj_digest)| {
+                let pack = self.get_pack(pack_hash).ok()?;
+                let entries = Fpack::decode(&pack).ok()?;
+                let bytes = entries.get(&obj_digest)?;
+                rmp_serde::from_slice::<Vec<(ContentDigest, UnitFacts)>>(bytes).ok()
+            })
+            .collect();
 
-        if let Some(map) = summary_map {
-            let mut guard = self.summary_mem.lock().expect("summary_mem lock");
-            for (k, v) in map {
-                guard.entry(k).or_insert(v);
-            }
-        }
         if !unit_chunks.is_empty() {
             let mut guard = self.unit_mem.lock().expect("unit_mem lock");
             for chunk in unit_chunks {
@@ -748,7 +758,7 @@ impl LocalCas {
     }
 
     pub fn put_unit_facts(&self, key: ContentDigest, facts: &UnitFacts) -> Result<(), CacheError> {
-        self.ensure_hydrated();
+        self.ensure_unit_hydrated();
         self.unit_mem
             .lock()
             .expect("unit_mem lock")
@@ -757,7 +767,7 @@ impl LocalCas {
     }
 
     pub fn get_unit_facts(&self, key: ContentDigest) -> Option<UnitFacts> {
-        self.ensure_hydrated();
+        self.ensure_unit_hydrated();
         self.unit_mem
             .lock()
             .expect("unit_mem lock")
@@ -768,17 +778,47 @@ impl LocalCas {
     /// Flushes all in-memory `UnitFacts` into deterministically chunked zstd-compressed
     /// `UnitPack`s in parallel (`~4 MiB` uncompressed chunk target, `ADR-006 §1`).
     pub fn flush_unit_pack(&self) -> Result<Option<ContentDigest>, CacheError> {
-        use rayon::prelude::*;
-
-        self.ensure_hydrated();
+        self.ensure_unit_hydrated();
         let guard = self.unit_mem.lock().expect("unit_mem lock");
         if guard.is_empty() {
             return Ok(None);
         }
-        let all_items: Vec<(&ContentDigest, &UnitFacts)> = guard.iter().collect();
+        let all_items: Vec<(ContentDigest, &UnitFacts)> =
+            guard.iter().map(|(k, v)| (*k, v)).collect();
+        let res = self.write_unit_pack_slices(&all_items);
+        drop(guard);
+        res
+    }
 
+    /// Encodes and flushes `(key, &UnitFacts)` pairs directly to chunked `.fpack` shards
+    /// without cloning `UnitFacts` into `self.unit_mem` (used on cold/full cache population).
+    pub fn flush_unit_facts_borrowed(
+        &self,
+        items: &[(ContentDigest, &UnitFacts)],
+    ) -> Result<Option<ContentDigest>, CacheError> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let mut sorted: Vec<(ContentDigest, &UnitFacts)> = items.to_vec();
+        sorted.sort_by_key(|a| a.0);
+        let res = self.write_unit_pack_slices(&sorted)?;
+        // `write_unit_pack_slices` replaces `units/latest.ptr` without mutating `unit_mem`,
+        // so clear `unit_hydrated` so any later in-process lookup reloads the written packs.
+        self.unit_hydrated.store(false, Ordering::Release);
+        Ok(res)
+    }
+
+    fn write_unit_pack_slices(
+        &self,
+        all_items: &[(ContentDigest, &UnitFacts)],
+    ) -> Result<Option<ContentDigest>, CacheError> {
+        use rayon::prelude::*;
+
+        if all_items.is_empty() {
+            return Ok(None);
+        }
         const CHUNK_UNITS: usize = 256;
-        let chunks: Vec<&[(&ContentDigest, &UnitFacts)]> = all_items.chunks(CHUNK_UNITS).collect();
+        let chunks: Vec<&[(ContentDigest, &UnitFacts)]> = all_items.chunks(CHUNK_UNITS).collect();
         let encoded: Result<Vec<(ContentDigest, ContentDigest)>, CacheError> = chunks
             .par_iter()
             .map(|chunk| {
@@ -792,7 +832,6 @@ impl LocalCas {
                 Ok((pack_hash, obj_digest))
             })
             .collect();
-        drop(guard);
 
         let refs = encoded?;
         let mut ptr_lines = String::new();
@@ -823,32 +862,79 @@ impl LocalCas {
         }
     }
 
-    /// Flushes all in-memory summaries into a single binary MessagePack + zstd `SummaryPack` (`ADR-006 §1`).
+    /// Drops in-memory Stage 2 summary map once `SummaryPack`s are flushed to disk,
+    /// resetting `summary_hydrated` so subsequent lookups re-hydrate cleanly from disk.
+    pub fn clear_in_memory_summary_cache(&self) {
+        let mut summary_guard = self.summary_mem.lock().expect("summary_mem lock");
+        summary_guard.clear();
+        self.summary_hydrated.store(false, Ordering::Release);
+    }
+
+    /// Flushes all in-memory summaries into deterministically chunked zstd-compressed
+    /// `SummaryPack`s (`ADR-006 §1`). Keeps single-pack 2-line `latest.ptr` for `<= 16_384` entries
+    /// and shards into parallel `<= 16_384`-entry `.fpack` files above that so large repos never
+    /// exceed `MAX_PACK_BYTES`.
     pub fn flush_summary_pack(&self) -> Result<Option<ContentDigest>, CacheError> {
-        self.ensure_hydrated();
+        use rayon::prelude::*;
+
+        self.ensure_summary_hydrated();
         let guard = self.summary_mem.lock().expect("summary_mem lock");
         if guard.is_empty() {
             return Ok(None);
         }
         let pairs: Vec<(ContentDigest, &CallableSummary)> =
             guard.iter().map(|(k, v)| (*k, v)).collect();
-        let bytes = rmp_serde::to_vec(&pairs)
-            .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+
+        const CHUNK_SUMMARIES: usize = 16_384;
+        if pairs.len() <= CHUNK_SUMMARIES {
+            let bytes = rmp_serde::to_vec(&pairs)
+                .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+            drop(guard);
+
+            let obj_digest = object_digest(&bytes);
+            let mut entries = PackEntries::new();
+            entries.insert(obj_digest, bytes);
+            let pack = Fpack::encode_zstd(entries)?;
+            let pack_hash = self.write_pack_atomic(&pack)?;
+
+            let dir = self.root.join("summaries");
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("latest.ptr"),
+                format!("{}\n{}\n", pack_hash.to_hex(), obj_digest.to_hex()),
+            )?;
+            return Ok(Some(pack_hash));
+        }
+
+        let chunks: Vec<&[(ContentDigest, &CallableSummary)]> =
+            pairs.chunks(CHUNK_SUMMARIES).collect();
+        let encoded: Result<Vec<(ContentDigest, ContentDigest)>, CacheError> = chunks
+            .par_iter()
+            .map(|chunk| {
+                let bytes = rmp_serde::to_vec(chunk)
+                    .map_err(|e| CacheError::Http(format!("msgpack encode error: {e}")))?;
+                let obj_digest = object_digest(&bytes);
+                let mut entries = PackEntries::new();
+                entries.insert(obj_digest, bytes);
+                let pack = Fpack::encode_zstd(entries)?;
+                let pack_hash = self.write_pack_atomic(&pack)?;
+                Ok((pack_hash, obj_digest))
+            })
+            .collect();
         drop(guard);
 
-        let obj_digest = object_digest(&bytes);
-        let mut entries = PackEntries::new();
-        entries.insert(obj_digest, bytes);
-        let pack = Fpack::encode_zstd(entries)?;
-        let pack_hash = self.write_pack_atomic(&pack)?;
+        let refs = encoded?;
+        let mut ptr_lines = String::new();
+        let mut last_pack = None;
+        for (pack_hash, obj_digest) in refs {
+            ptr_lines.push_str(&format!("{} {}\n", pack_hash.to_hex(), obj_digest.to_hex()));
+            last_pack = Some(pack_hash);
+        }
 
         let dir = self.root.join("summaries");
         fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join("latest.ptr"),
-            format!("{}\n{}\n", pack_hash.to_hex(), obj_digest.to_hex()),
-        )?;
-        Ok(Some(pack_hash))
+        fs::write(dir.join("latest.ptr"), ptr_lines)?;
+        Ok(last_pack)
     }
 
     fn write_zst_blob_atomic(&self, path: &Path, raw: &[u8]) -> Result<(), CacheError> {
@@ -1046,15 +1132,34 @@ impl LocalCas {
     }
 
     pub fn read_summary_pack_ref(&self) -> Option<(String, String)> {
-        let s = fs::read_to_string(self.root.join("summaries/latest.ptr")).ok()?;
-        let mut lines = s.lines();
-        Some((lines.next()?.to_string(), lines.next()?.to_string()))
+        let refs = self.read_summary_pack_refs();
+        if refs.len() == 1 {
+            refs.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    pub fn read_summary_pack_refs(&self) -> Vec<(String, String)> {
+        let Ok(pointer) = fs::read_to_string(self.root.join("summaries/latest.ptr")) else {
+            return Vec::new();
+        };
+        parse_summary_ptr_hex(&pointer)
     }
 
     pub fn install_pack_refs(
         &self,
         unit_refs: &[(String, String)],
         summary_ref: Option<&(String, String)>,
+    ) -> Result<(), CacheError> {
+        self.install_pack_refs_all(unit_refs, &[], summary_ref)
+    }
+
+    pub fn install_pack_refs_all(
+        &self,
+        unit_refs: &[(String, String)],
+        summary_refs: &[(String, String)],
+        legacy_summary_ref: Option<&(String, String)>,
     ) -> Result<(), CacheError> {
         if !unit_refs.is_empty() {
             let dir = self.root.join("units");
@@ -1065,7 +1170,20 @@ impl LocalCas {
             }
             fs::write(dir.join("latest.ptr"), body)?;
         }
-        if let Some((p, o)) = summary_ref {
+        if !summary_refs.is_empty() {
+            let dir = self.root.join("summaries");
+            fs::create_dir_all(&dir)?;
+            let body = if summary_refs.len() == 1 {
+                format!("{}\n{}\n", summary_refs[0].0, summary_refs[0].1)
+            } else {
+                let mut s = String::new();
+                for (p, o) in summary_refs {
+                    s.push_str(&format!("{p} {o}\n"));
+                }
+                s
+            };
+            fs::write(dir.join("latest.ptr"), body)?;
+        } else if let Some((p, o)) = legacy_summary_ref {
             let dir = self.root.join("summaries");
             fs::create_dir_all(&dir)?;
             fs::write(dir.join("latest.ptr"), format!("{p}\n{o}\n"))?;
@@ -1180,7 +1298,7 @@ impl LocalCas {
     }
 
     pub fn previous_summary_digests(&self) -> DetMap<CallableId, ContentDigest> {
-        self.ensure_hydrated();
+        self.ensure_summary_hydrated();
         let guard = self.summary_mem.lock().expect("summary_mem lock");
         let mut map = DetMap::new();
         for summary in guard.values() {
@@ -1194,7 +1312,7 @@ impl LocalCas {
 
 impl SummaryCache for LocalCas {
     fn get_summary(&self, key: &ContentDigest) -> Option<CallableSummary> {
-        self.ensure_hydrated();
+        self.ensure_summary_hydrated();
         self.summary_mem
             .lock()
             .expect("summary_mem lock")
@@ -1203,7 +1321,7 @@ impl SummaryCache for LocalCas {
     }
 
     fn put_summary(&self, key: ContentDigest, summary: &CallableSummary) {
-        self.ensure_hydrated();
+        self.ensure_summary_hydrated();
         self.summary_mem
             .lock()
             .expect("summary_mem lock")
@@ -1213,6 +1331,27 @@ impl SummaryCache for LocalCas {
 
 pub fn pack_digest(bytes: &[u8]) -> ContentDigest {
     ContentDigest::hash("fouine.fpack.v1", &[bytes])
+}
+
+fn parse_summary_ptr_hex(pointer: &str) -> Vec<(String, String)> {
+    let trimmed: Vec<&str> = pointer
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if trimmed.iter().any(|l| l.contains(char::is_whitespace)) {
+        trimmed
+            .iter()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                Some((parts.next()?.to_string(), parts.next()?.to_string()))
+            })
+            .collect()
+    } else if trimmed.len() >= 2 {
+        vec![(trimmed[0].to_string(), trimmed[1].to_string())]
+    } else {
+        Vec::new()
+    }
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1374,6 +1513,53 @@ mod tests {
         cas.clear_in_memory_stage1_caches();
         assert_eq!(cas.get_unit_facts(ukey).as_ref(), Some(&facts));
         assert_eq!(cas.get_cst_findings(ckey).as_ref(), Some(&cands));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_shard_summary_pack_refs_round_trip_and_borrowed_flush_rehydrates() {
+        let dir =
+            std::env::temp_dir().join(format!("fouine-cache-multi-sum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cas = LocalCas::new(&dir);
+
+        let path = RepoPath::new("src/demo.c").unwrap();
+        let ukey = ContentDigest::hash("test.unit", &[b"borrowed"]);
+        let facts = fouine_ir::UnitFacts {
+            file_id: fouine_core::FileId::from_path(&path),
+            path: path.clone(),
+            language: fouine_ir::LanguageId::C,
+            content_digest: ukey,
+            declarations: Vec::new(),
+            imports: fouine_ir::ImportScope::default(),
+            callables: fouine_core::DetMap::new(),
+            resources: Vec::new(),
+            suppressions: Vec::new(),
+            invalid_suppression_lines: Vec::new(),
+            ast_findings: Vec::new(),
+            spans: fouine_ir::SpanTable::default(),
+            skipped: None,
+            boundary_notices: Vec::new(),
+        };
+        assert!(!cas.has_unit_packs());
+        cas.flush_unit_facts_borrowed(&[(ukey, &facts)]).unwrap();
+        assert!(cas.has_unit_packs());
+        assert_eq!(cas.get_unit_facts(ukey).as_ref(), Some(&facts));
+
+        let sum_refs = vec![
+            (
+                ContentDigest::hash("pack.1", &[b"p1"]).to_hex(),
+                ContentDigest::hash("obj.1", &[b"o1"]).to_hex(),
+            ),
+            (
+                ContentDigest::hash("pack.2", &[b"p2"]).to_hex(),
+                ContentDigest::hash("obj.2", &[b"o2"]).to_hex(),
+            ),
+        ];
+        cas.install_pack_refs_all(&[], &sum_refs, None).unwrap();
+        assert_eq!(cas.read_summary_pack_refs(), sum_refs);
+        assert_eq!(cas.read_summary_pack_ref(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

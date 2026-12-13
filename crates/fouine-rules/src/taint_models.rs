@@ -394,6 +394,7 @@ pub fn compile_taint_model_pack_doc(
                         "constructor_type_suffixes",
                         "assign_lhs_suffixes",
                         "xml_mybatis_dollar_interpolation",
+                        "exact_place",
                         "notes",
                     ],
                 )?;
@@ -423,6 +424,10 @@ pub fn compile_taint_model_pack_doc(
                     assign_lhs_suffixes: str_vec(item.get("assign_lhs_suffixes")),
                     xml_mybatis_dollar_interpolation: item
                         .get("xml_mybatis_dollar_interpolation")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    exact_place: item
+                        .get("exact_place")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 });

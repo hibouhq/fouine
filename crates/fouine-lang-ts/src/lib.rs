@@ -856,6 +856,7 @@ impl<'a> TsLowerer<'a> {
                             anchor: anc,
                             receiver_local: None,
                             expected_receiver_types: Vec::new(),
+                            exact_place: sink.exact_place,
                         });
                     }
                 } else if let Some(ln) = lhs_node

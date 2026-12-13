@@ -181,14 +181,7 @@ pub fn stitch_findings(
 ) -> Vec<Finding> {
     let units_by_path: DetMap<RepoPath, &UnitFacts> =
         units.iter().map(|u| (u.path.clone(), u)).collect();
-    let mut line_indexes: DetMap<RepoPath, LineIndex> = if solved.summaries.is_empty() {
-        DetMap::new()
-    } else {
-        sources_by_path
-            .iter()
-            .map(|(p, src)| (p.clone(), LineIndex::new(src.as_bytes())))
-            .collect()
-    };
+    let mut line_indexes: DetMap<RepoPath, LineIndex> = DetMap::new();
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut fp_occurrences: DetMap<(RepoPath, String, String, String), u32> = DetMap::new();
@@ -198,9 +191,6 @@ pub fn stitch_findings(
             continue;
         };
         let Some(unit) = units_by_path.get(callable_path) else {
-            continue;
-        };
-        let Some(line_idx) = line_indexes.get(callable_path) else {
             continue;
         };
 
@@ -233,6 +223,7 @@ pub fn stitch_findings(
                     continue;
                 }
 
+                ensure_line_index(callable_path, sources_by_path, &mut line_indexes);
                 let (sink_path, sink_qname, sink_region, sink_token, flow_steps, src_info) =
                     reconstruct_witness(
                         *cid,
@@ -247,7 +238,8 @@ pub fn stitch_findings(
                         graph,
                         &solved.summaries,
                         &units_by_path,
-                        &line_indexes,
+                        sources_by_path,
+                        &mut line_indexes,
                     );
                 if !rule.languages.is_empty()
                     && let Some(sink_unit) = units_by_path.get(&sink_path)
@@ -296,8 +288,9 @@ pub fn stitch_findings(
                 .or_else(|| {
                     if let Some(call_anc) = cond.via_call
                         && let Some(span) = unit.spans.get(*cid, call_anc)
-                        && let Some(reg) =
-                            line_idx.region(span.start_byte as usize, span.end_byte as usize)
+                        && let Some(reg) = line_indexes.get(callable_path).and_then(|idx| {
+                            idx.region(span.start_byte as usize, span.end_byte as usize)
+                        })
                     {
                         match_suppression(&unit.suppressions, rule.rule_id.as_str(), reg.start_line)
                     } else {
@@ -492,6 +485,18 @@ fn origin_span_to_code_flow(
     steps
 }
 
+fn ensure_line_index(
+    path: &RepoPath,
+    sources_by_path: &DetMap<RepoPath, String>,
+    line_indexes: &mut DetMap<RepoPath, LineIndex>,
+) {
+    if !line_indexes.contains_key(path)
+        && let Some(src) = sources_by_path.get(path)
+    {
+        line_indexes.insert(path.clone(), LineIndex::new(src.as_bytes()));
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn reconstruct_witness(
     root_cid: CallableId,
@@ -506,7 +511,8 @@ fn reconstruct_witness(
     graph: &SymbolGraph,
     summaries: &DetMap<CallableId, CallableSummary>,
     units_by_path: &DetMap<RepoPath, &UnitFacts>,
-    line_indexes: &DetMap<RepoPath, LineIndex>,
+    sources_by_path: &DetMap<RepoPath, String>,
+    line_indexes: &mut DetMap<RepoPath, LineIndex>,
 ) -> (
     RepoPath,
     String,
@@ -522,11 +528,12 @@ fn reconstruct_witness(
         end_column: 1,
     };
 
-    let lookup_anchor =
+    let mut lookup_anchor =
         |cid: CallableId, anc: AnchorOrdinal| -> Option<(RepoPath, String, SpanRegion, String)> {
             let (path, ir) = graph.callables.get(&cid)?;
             let unit = units_by_path.get(path)?;
             let span = unit.spans.get(cid, anc)?;
+            ensure_line_index(path, sources_by_path, line_indexes);
             let reg = line_indexes
                 .get(path)
                 .and_then(|idx| idx.region(span.start_byte as usize, span.end_byte as usize))

@@ -267,18 +267,20 @@ impl RemoteCasClient {
         let mut manifest = cas.load_manifest("latest").unwrap_or_default();
         manifest.unit_pack_refs = cas.read_unit_pack_refs();
         manifest.summary_pack_ref = cas.read_summary_pack_ref();
+        manifest.summary_pack_refs = cas.read_summary_pack_refs();
 
         let mut all_pack_digests = Vec::new();
-        for (p, _) in &manifest.unit_pack_refs {
-            if let Ok(d) = ContentDigest::from_hex(p) {
+        for (p, _) in manifest
+            .unit_pack_refs
+            .iter()
+            .chain(manifest.summary_pack_refs.iter())
+            .chain(manifest.summary_pack_ref.iter())
+        {
+            if let Ok(d) = ContentDigest::from_hex(p)
+                && !all_pack_digests.contains(&d)
+            {
                 all_pack_digests.push(d);
             }
-        }
-        if let Some((p, _)) = &manifest.summary_pack_ref
-            && let Ok(d) = ContentDigest::from_hex(p)
-            && !all_pack_digests.contains(&d)
-        {
-            all_pack_digests.push(d);
         }
 
         let missing = self.missing_packs(org, repo, &all_pack_digests)?;
@@ -306,12 +308,12 @@ impl RemoteCasClient {
     ) -> Result<usize, CacheError> {
         let manifest = self.get_manifest(org, repo, ref_or_sha, verifying_key)?;
         let mut needed = Vec::new();
-        if let Some((p, _)) = &manifest.summary_pack_ref
-            && let Ok(d) = ContentDigest::from_hex(p)
+        for (p, _) in manifest
+            .summary_pack_refs
+            .iter()
+            .chain(manifest.summary_pack_ref.iter())
+            .chain(manifest.unit_pack_refs.iter())
         {
-            needed.push(d);
-        }
-        for (p, _) in &manifest.unit_pack_refs {
             if let Ok(d) = ContentDigest::from_hex(p)
                 && !needed.contains(&d)
             {
@@ -327,7 +329,11 @@ impl RemoteCasClient {
                 downloaded += 1;
             }
         }
-        cas.install_pack_refs(&manifest.unit_pack_refs, manifest.summary_pack_ref.as_ref())?;
+        cas.install_pack_refs_all(
+            &manifest.unit_pack_refs,
+            &manifest.summary_pack_refs,
+            manifest.summary_pack_ref.as_ref(),
+        )?;
         cas.save_manifest("latest", &manifest)?;
         Ok(downloaded)
     }
@@ -491,6 +497,7 @@ mod tests {
             summaries: DetMap::new(),
             unit_pack_refs: Vec::new(),
             summary_pack_ref: None,
+            summary_pack_refs: Vec::new(),
             signature: None,
         };
         sign_manifest(&mut manifest, &sk);

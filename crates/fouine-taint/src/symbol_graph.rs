@@ -19,6 +19,7 @@ pub struct SymbolGraph {
     pub callables: DetMap<CallableId, (RepoPath, CallableIr)>,
     pub callable_languages: DetMap<CallableId, LanguageId>,
     pub by_qualified_name: DetMap<(LanguageId, String), DetSet<CallableId>>,
+    pub by_qualified_name_arity: DetMap<(LanguageId, String, u16), DetSet<CallableId>>,
     pub by_simple_name_arity: DetMap<(LanguageId, String, u16), DetSet<CallableId>>,
     pub methods_by_type: DetMap<(LanguageId, String, String, u16), DetSet<CallableId>>,
     pub subtypes: DetMap<(LanguageId, String), DetSet<String>>,
@@ -196,6 +197,11 @@ impl SymbolGraph {
                     .entry((lang, qname.clone()))
                     .or_default()
                     .insert(cid);
+                graph
+                    .by_qualified_name_arity
+                    .entry((lang, qname.clone(), arity))
+                    .or_default()
+                    .insert(cid);
 
                 if let Some((owner, method)) = split_owner_method(&qname) {
                     let norm_owner = normalize_type_name(owner);
@@ -370,12 +376,15 @@ impl SymbolGraph {
                 for stmt in &block.statements {
                     match stmt {
                         FlowStmt::CallStatic { target, args, .. } => {
-                            if let DispatchResolution::Targets(targets) = graph.resolve_static_call(
-                                lang,
-                                target,
-                                u16::try_from(args.len()).unwrap_or(u16::MAX),
-                                max_dispatch_targets,
-                            ) {
+                            if let DispatchResolution::Targets(targets) = graph
+                                .resolve_static_call_from(
+                                    Some(path),
+                                    lang,
+                                    target,
+                                    u16::try_from(args.len()).unwrap_or(u16::MAX),
+                                    max_dispatch_targets,
+                                )
+                            {
                                 edges.extend(targets);
                             }
                         }
@@ -513,9 +522,34 @@ impl SymbolGraph {
         arity: u16,
         max_dispatch_targets: usize,
     ) -> DispatchResolution {
+        self.resolve_static_call_from(None, lang, target, arity, max_dispatch_targets)
+    }
+
+    /// Resolves a static call with optional caller path context so colliding bare global names
+    /// in large C codebases prefer same-directory / header declarations over unrelated subsystems.
+    pub fn resolve_static_call_from(
+        &self,
+        caller_path: Option<&RepoPath>,
+        lang: LanguageId,
+        target: &str,
+        arity: u16,
+        max_dispatch_targets: usize,
+    ) -> DispatchResolution {
         let lang = lang.symbol_family();
+        if let Some(exact_arity) =
+            self.by_qualified_name_arity
+                .get(&(lang, target.to_string(), arity))
+        {
+            return self.bound_static_targets(
+                caller_path,
+                target,
+                exact_arity,
+                max_dispatch_targets,
+            );
+        }
+
         if let Some(exact) = self.by_qualified_name.get(&(lang, target.to_string())) {
-            return bound_targets(exact, max_dispatch_targets);
+            return self.bound_static_targets(caller_path, target, exact, max_dispatch_targets);
         }
 
         let simple = target
@@ -527,10 +561,72 @@ impl SymbolGraph {
             .by_simple_name_arity
             .get(&(lang, simple.to_string(), arity))
         {
-            return bound_targets(candidates, max_dispatch_targets);
+            return self.bound_static_targets(
+                caller_path,
+                target,
+                candidates,
+                max_dispatch_targets,
+            );
         }
 
         DispatchResolution::Unresolved
+    }
+
+    fn bound_static_targets(
+        &self,
+        caller_path: Option<&RepoPath>,
+        target: &str,
+        candidates: &DetSet<CallableId>,
+        max_dispatch_targets: usize,
+    ) -> DispatchResolution {
+        if candidates.is_empty() {
+            return DispatchResolution::Unresolved;
+        }
+        if candidates.len() == 1 {
+            return DispatchResolution::Targets(candidates.iter().copied().collect());
+        }
+        if !target.contains("::") && !target.contains('.') {
+            if candidates.len() > 64 {
+                return DispatchResolution::Megamorphic;
+            }
+            if let Some(cpath) = caller_path {
+                let caller_dir = cpath.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+                let mut same_dir = Vec::new();
+                let mut header_scope = Vec::new();
+                for &cid in candidates {
+                    if let Some((tpath, _)) = self.callables.get(&cid) {
+                        let ts = tpath.as_str();
+                        let tdir = ts.rsplit_once('/').map_or("", |(d, _)| d);
+                        if tdir == caller_dir {
+                            same_dir.push(cid);
+                        } else if is_c_header_like(ts) {
+                            header_scope.push(cid);
+                        }
+                    }
+                }
+                if !same_dir.is_empty() && same_dir.len() <= max_dispatch_targets {
+                    return DispatchResolution::Targets(same_dir);
+                }
+                if !header_scope.is_empty() && header_scope.len() <= max_dispatch_targets {
+                    return DispatchResolution::Targets(header_scope);
+                }
+            }
+            if candidates.len() > max_dispatch_targets {
+                return DispatchResolution::Megamorphic;
+            }
+            let dir_limit = max_dispatch_targets.max(1);
+            let mut dirs = DetSet::new();
+            for cid in candidates {
+                if let Some((tpath, _)) = self.callables.get(cid) {
+                    let tdir = tpath.as_str().rsplit_once('/').map_or("", |(d, _)| d);
+                    dirs.insert(tdir);
+                    if dirs.len() > dir_limit {
+                        return DispatchResolution::Megamorphic;
+                    }
+                }
+            }
+        }
+        bound_targets(candidates, max_dispatch_targets)
     }
 
     pub fn resolve_virtual_call(
@@ -651,6 +747,14 @@ impl SymbolGraph {
             bound_targets(&resolved, max_dispatch_targets)
         }
     }
+}
+
+#[inline]
+fn is_c_header_like(path: &str) -> bool {
+    matches!(
+        path.rsplit('.').next(),
+        Some("h" | "H" | "hpp" | "hh" | "hxx")
+    )
 }
 
 fn bound_targets(targets: &DetSet<CallableId>, max_dispatch_targets: usize) -> DispatchResolution {

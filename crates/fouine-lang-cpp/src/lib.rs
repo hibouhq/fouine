@@ -79,14 +79,6 @@ fn extract_c_or_cpp_unit_facts(input: &ExtractionInput<'_>, language: LanguageId
         return skipped_unit(input, language, SkipReason::TooLarge);
     }
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_cpp::LANGUAGE.into())
-        .expect("tree-sitter-cpp loads");
-    let Some(tree) = parser.parse(input.normalized_source, None) else {
-        return skipped_unit(input, language, SkipReason::ParseError);
-    };
-
     let src = input.normalized_source;
     let sup = extract_suppressions(
         src,
@@ -112,6 +104,20 @@ fn extract_c_or_cpp_unit_facts(input: &ExtractionInput<'_>, language: LanguageId
         spans: SpanTable::default(),
         skipped: None,
         boundary_notices: Vec::new(),
+    };
+
+    // Pure-macro / declaration-free header files without `{` cannot contain struct bodies,
+    // namespaces, or function definitions (`walk_cpp_nodes` only lowers braced constructs).
+    if is_header_path(input.path) && !src.as_bytes().contains(&b'{') {
+        return facts;
+    }
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_cpp::LANGUAGE.into())
+        .expect("tree-sitter-cpp loads");
+    let Some(tree) = parser.parse(src, None) else {
+        return skipped_unit(input, language, SkipReason::ParseError);
     };
 
     let models = input.taint_models.unwrap_or(&EMPTY_MODELS);
@@ -738,5 +744,69 @@ void check_guard(int tag, int n) {
     fn clean_cpp_type_preserves_const_suffix_identifiers() {
         assert_eq!(clean_cpp_type("const struct foo_const *"), "foo_const");
         assert_eq!(clean_cpp_type("char const *"), "char");
+    }
+
+    #[test]
+    fn unary_address_of_does_not_emit_outer_ptr_deref_sink() {
+        let mut models = LanguageTaintModels::default();
+        models.sinks.push(SinkModel {
+            model_id: SinkModelId(1),
+            call_equals: vec!["__ptr_deref".into()],
+            arg_slot: 0,
+            ..Default::default()
+        });
+
+        let c_src = r#"
+void addr_ops(struct req *p, struct outer *o, int i) {
+    take_ptr(&p->len);
+    take_ptr(&p->sub.len);
+    take_ptr(&p[i]);
+    take_ptr(&p[i].len);
+    take_ptr(&(*p));
+    take_ptr(&o->inner->leaf);
+}
+"#;
+        let c_path = RepoPath::new("src/addr.c").unwrap();
+        let facts = CFrontend.extract_unit_facts(&ExtractionInput {
+            path: &c_path,
+            normalized_source: c_src,
+            limits: FuelLimits::default(),
+            known_rule_ids: None,
+            taint_models: Some(&models),
+        });
+        let ir = facts
+            .callables
+            .values()
+            .find(|ir| ir.qualified_name.ends_with("addr_ops"))
+            .expect("addr_ops callable");
+        let p_local = ir.params[0];
+        let o_local = ir.params[1];
+
+        let mut p_derefs = 0usize;
+        let mut o_derefs = 0usize;
+        let mut total_derefs = 0usize;
+        for b in &ir.blocks {
+            for s in &b.statements {
+                if let FlowStmt::SinkAnchor {
+                    model_id: SinkModelId(1),
+                    place,
+                    ..
+                } = s
+                {
+                    total_derefs += 1;
+                    if place.local == p_local {
+                        p_derefs += 1;
+                    }
+                    if place.local == o_local {
+                        o_derefs += 1;
+                    }
+                }
+            }
+        }
+        // Only `&o->inner->leaf` dereferences `o` (once, to read `o->inner`); `&p->len`,
+        // `&p[i]`, and `&(*p)` compute addresses without dereferencing `p` or `o->inner`.
+        assert_eq!(p_derefs, 0);
+        assert_eq!(o_derefs, 1);
+        assert_eq!(total_derefs, 1);
     }
 }
