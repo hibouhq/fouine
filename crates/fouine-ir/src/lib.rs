@@ -80,6 +80,12 @@ pub struct ExprSourceModel {
     pub receiver_prefixes: Vec<String>,
     #[serde(default)]
     pub member_prefixes: Vec<String>,
+    /// If set, taints `args[slot]` in-place (for C out-parameters such as `read(fd, buf, n)` or `copy_from_user(dst, src, n)`).
+    #[serde(default)]
+    pub out_arg: Option<u8>,
+    /// When `out_arg` is set, also taint the call's return value (e.g. `fgets(buf, n, fp)`).
+    #[serde(default)]
+    pub also_taint_return: bool,
 }
 
 /// Stage 1 sanitizer descriptor.
@@ -97,6 +103,9 @@ pub struct SanitizerModel {
     pub method_names: Vec<String>,
     #[serde(default)]
     pub receiver_equals: Vec<String>,
+    /// If set, reads/sanitizes `args[slot]` into `dst` (e.g. `min_t(type, val, bound)` with `arg_slot: 1`).
+    #[serde(default)]
+    pub arg_slot: Option<u8>,
     /// If set, sanitizes `args[slot]` in-place (for void validators such as `validateId(x)`).
     #[serde(default)]
     pub in_place_arg: Option<u8>,
@@ -439,6 +448,14 @@ impl PartialEq for ModelIndexCache {
 
 impl Eq for ModelIndexCache {}
 
+/// Reserved sanitizer bit index for numeric bounds / integer-parsing sanitization (`int-parse`).
+pub const SANITIZER_INT_PARSE_BIT: u32 = 5;
+
+/// Reserved sanitizer bit index for explicit upper/range bounds checks (`bounds-check`),
+/// kept distinct from `NON_CARRIER_SCALAR_SANITIZER_BITS` (`0..=5`) so integer types (`int`, `u32`, `long`)
+/// do not auto-sanitize numeric allocation/length sinks (`CWE-789`, `CWE-120`).
+pub const SANITIZER_BOUNDS_CHECK_BIT: u32 = 6;
+
 /// Per-language compiled taint models (`ADR-014 §1–§2`, `ADR-015 §1.2`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LanguageTaintModels {
@@ -452,6 +469,10 @@ pub struct LanguageTaintModels {
     pub propagators: Vec<PropagatorModel>,
     #[serde(default)]
     pub sinks: Vec<SinkModel>,
+    /// Optional project-specific qualifier/annotation macros (e.g., SAL / vendor EXPORT tokens)
+    /// skipped by declaration extractors on unpreprocessed C/C++ sources.
+    #[serde(default)]
+    pub qualifier_macros: Vec<String>,
     #[serde(skip)]
     index: ModelIndexCache,
 }
@@ -464,6 +485,7 @@ impl LanguageTaintModels {
             sanitizers: Vec::new(),
             propagators: Vec::new(),
             sinks: Vec::new(),
+            qualifier_macros: Vec::new(),
             index: ModelIndexCache(OnceLock::new()),
         }
     }
@@ -483,6 +505,11 @@ impl LanguageTaintModels {
         self.sanitizers.extend(other.sanitizers.iter().cloned());
         self.propagators.extend(other.propagators.iter().cloned());
         self.sinks.extend(other.sinks.iter().cloned());
+        for q in &other.qualifier_macros {
+            if !self.qualifier_macros.contains(q) {
+                self.qualifier_macros.push(q.clone());
+            }
+        }
         self.invalidate_index();
     }
 
@@ -522,12 +549,12 @@ impl LanguageTaintModels {
         out
     }
 
-    pub fn match_call_sources(
-        &self,
+    pub fn match_call_source_models<'a>(
+        &'a self,
         func_text: &str,
         receiver_text: &str,
         method_name: &str,
-    ) -> Vec<(SourceModelId, u64)> {
+    ) -> Vec<&'a ExprSourceModel> {
         let mut out = Vec::new();
         let is_chained_call = func_text.contains('(');
         let idx = self.index();
@@ -558,11 +585,23 @@ impl LanguageTaintModels {
                                 receiver_text.starts_with(rp) || func_text.starts_with(rp)
                             })));
                 if eq_match || pre_match || suf_match || meth_match {
-                    out.push((m.model_id, m.label_bits));
+                    out.push(m);
                 }
             },
         );
         out
+    }
+
+    pub fn match_call_sources(
+        &self,
+        func_text: &str,
+        receiver_text: &str,
+        method_name: &str,
+    ) -> Vec<(SourceModelId, u64)> {
+        self.match_call_source_models(func_text, receiver_text, method_name)
+            .into_iter()
+            .map(|m| (m.model_id, m.label_bits))
+            .collect()
     }
 
     pub fn match_member_sources(&self, member_text: &str) -> Vec<(SourceModelId, u64)> {
@@ -790,19 +829,46 @@ impl LanguageTaintModels {
 
         // Value production into `dst` is mutually exclusive (Source > Sanitizer > Propagator)
         // so a generic propagator never joins raw unsanitized input over a sanitizer bit on `dst`.
-        let matched_sources = self.match_call_sources(func_text, receiver_text, method_name);
+        let matched_sources = self.match_call_source_models(func_text, receiver_text, method_name);
         if !matched_sources.is_empty() {
-            out.matched_source = true;
-            for (model_id, label_bits) in matched_sources {
-                let anchor = alloc_anchor(func_text.to_string());
-                out.statements.push(FlowStmt::SourceAnchor {
-                    place: Place::local(dst),
-                    model_id,
-                    label_bits,
-                    anchor,
-                });
+            for m in &matched_sources {
+                if let Some(slot) = m.out_arg
+                    && let Some(p) = arg_place(usize::from(slot))
+                {
+                    out.matched_source = true;
+                    let anchor = alloc_anchor(func_text.to_string());
+                    out.statements.push(FlowStmt::SourceAnchor {
+                        place: Place::local(dst),
+                        model_id: m.model_id,
+                        label_bits: m.label_bits,
+                        anchor,
+                    });
+                    out.statements.push(FlowStmt::PropagatorAnchor {
+                        src: Place::local(dst),
+                        dst: p.clone(),
+                        model_id: PropModelId(0),
+                        anchor,
+                    });
+                    out.statements.push(FlowStmt::Assign {
+                        dst: Place::local(dst),
+                        src: Operand::Constant(String::new()),
+                    });
+                }
             }
-        } else {
+            for m in &matched_sources {
+                if m.out_arg.is_none() || m.also_taint_return {
+                    out.matched_source = true;
+                    let anchor = alloc_anchor(func_text.to_string());
+                    out.statements.push(FlowStmt::SourceAnchor {
+                        place: Place::local(dst),
+                        model_id: m.model_id,
+                        label_bits: m.label_bits,
+                        anchor,
+                    });
+                }
+            }
+        }
+        if !out.matched_source {
             let matched_sans =
                 self.match_call_sanitizer_models(func_text, receiver_text, method_name);
             if !matched_sans.is_empty() {
@@ -816,7 +882,7 @@ impl LanguageTaintModels {
                                 place: p.clone(),
                                 model_id: san.model_id,
                                 sanitizer_bits: san.sanitizer_bits,
-                                exact: true,
+                                exact: false,
                                 anchor,
                             });
                         }
@@ -828,11 +894,16 @@ impl LanguageTaintModels {
                                 place: rp.clone(),
                                 model_id: san.model_id,
                                 sanitizer_bits: san.sanitizer_bits,
-                                exact: true,
+                                exact: false,
                                 anchor,
                             });
                         }
-                    } else if let Some(p) = arg_place(0).or(receiver_place) {
+                    } else if let Some(p) = san
+                        .arg_slot
+                        .and_then(|slot| arg_place(usize::from(slot)))
+                        .or_else(|| arg_place(0))
+                        .or(receiver_place)
+                    {
                         out.matched_sanitizer = true;
                         if !assigned_dst {
                             assigned_dst = true;
@@ -1003,6 +1074,31 @@ impl TaintModelSet {
         self.by_language.get(&lang)
     }
 
+    /// Returns compiled taint models for a specific unit, merging C++ models onto `.h` C headers
+    /// when both C and C++ models are present (`TODO.md §7.1`).
+    pub fn models_for_unit(
+        &self,
+        lang: LanguageId,
+        path: &RepoPath,
+    ) -> Option<std::borrow::Cow<'_, LanguageTaintModels>> {
+        if lang == LanguageId::C && LanguageId::is_c_header_path(Some(path.as_str())) {
+            match (
+                self.by_language.get(&LanguageId::C),
+                self.by_language.get(&LanguageId::Cpp),
+            ) {
+                (Some(c), Some(cpp)) if c != cpp => {
+                    let mut merged = c.clone();
+                    merged.merge_from(cpp);
+                    return Some(std::borrow::Cow::Owned(merged));
+                }
+                (Some(c), _) => return Some(std::borrow::Cow::Borrowed(c)),
+                (None, Some(cpp)) => return Some(std::borrow::Cow::Borrowed(cpp)),
+                (None, None) => return None,
+            }
+        }
+        self.by_language.get(&lang).map(std::borrow::Cow::Borrowed)
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         for (lang, models) in &other.by_language {
             self.by_language
@@ -1024,6 +1120,7 @@ pub enum LanguageId {
     CSharp,
     Kotlin,
     Php,
+    C,
     Cpp,
     Ruby,
     Helm,
@@ -1045,6 +1142,7 @@ impl LanguageId {
             Self::CSharp => "csharp",
             Self::Kotlin => "kotlin",
             Self::Php => "php",
+            Self::C => "c",
             Self::Cpp => "cpp",
             Self::Ruby => "ruby",
             Self::Helm => "helm",
@@ -1061,6 +1159,33 @@ impl LanguageId {
             self,
             Self::Helm | Self::Kubernetes | Self::Terraform | Self::Dockerfile
         )
+    }
+
+    pub fn is_c_header_path(rel_path: Option<&str>) -> bool {
+        rel_path.is_some_and(|p| p.ends_with(".h") || p.ends_with(".H"))
+    }
+
+    /// Matches a rule's `languages:` list against a parsed unit, giving `.h` headers dual C/C++
+    /// compatibility while keeping `.c` vs. `.cpp`/`.hpp` strictly separated.
+    pub fn rule_matches_unit(
+        rule_langs: &[LanguageId],
+        unit_lang: LanguageId,
+        rel_path: Option<&str>,
+    ) -> bool {
+        rule_langs.is_empty()
+            || rule_langs.contains(&unit_lang)
+            || (unit_lang == Self::C
+                && Self::is_c_header_path(rel_path)
+                && rule_langs.contains(&Self::Cpp))
+    }
+
+    /// Maps C and C++ into a shared cross-file `SymbolGraph` linkage family while keeping
+    /// every other language isolated (`TODO.md §7.1`).
+    pub fn symbol_family(self) -> LanguageId {
+        match self {
+            Self::C => Self::Cpp,
+            other => other,
+        }
     }
 }
 
@@ -1198,11 +1323,13 @@ impl AccessPath {
     }
 
     pub fn append(&self, suffix: &AccessPath) -> Self {
-        let mut out = self.clone();
-        for p in &suffix.0 {
-            out = out.push(p.clone());
+        if suffix.0.is_empty() || self.0.last() == Some(&Projection::WildcardTail) {
+            return self.clone();
         }
-        out
+        if self.0.is_empty() {
+            return suffix.clone();
+        }
+        Self::from_projections(self.0.iter().chain(suffix.0.iter()).cloned())
     }
 
     pub fn strip_prefix(&self, prefix: &AccessPath) -> Option<AccessPath> {

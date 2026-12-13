@@ -7,8 +7,8 @@ use fouine_core::{
     SinkModelId, SourceModelId, SpanRegion, SuppressionRecord,
 };
 use fouine_ir::{
-    CallableSummary, LabelBitSet, OriginSpan, SanitizerBitSet, SummaryOrigin, SummaryTarget,
-    UnitFacts,
+    CallableSummary, LabelBitSet, LanguageId, OriginSpan, SanitizerBitSet, SummaryOrigin,
+    SummaryTarget, UnitFacts,
 };
 
 use crate::{SymbolGraph, TaintSolveOutput};
@@ -214,7 +214,11 @@ pub fn stitch_findings(
             };
 
             for rule in rules {
-                if !rule.languages.is_empty() && !rule.languages.contains(&unit.language) {
+                if !LanguageId::rule_matches_unit(
+                    &rule.languages,
+                    unit.language,
+                    Some(unit.path.as_str()),
+                ) {
                     continue;
                 }
                 if !rule.source_models.contains(src_model) || !rule.sink_models.contains(sink_model)
@@ -247,7 +251,11 @@ pub fn stitch_findings(
                     );
                 if !rule.languages.is_empty()
                     && let Some(sink_unit) = units_by_path.get(&sink_path)
-                    && !rule.languages.contains(&sink_unit.language)
+                    && !LanguageId::rule_matches_unit(
+                        &rule.languages,
+                        sink_unit.language,
+                        Some(sink_unit.path.as_str()),
+                    )
                 {
                     continue;
                 }

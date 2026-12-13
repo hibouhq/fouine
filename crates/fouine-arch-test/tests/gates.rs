@@ -2621,3 +2621,267 @@ sanitizers:
     let excluded = future_pack.exclude_rules(&DetSet::from(["H-JAVA-001".to_string()]));
     assert_eq!(excluded.min_engine_version, "9.0.0");
 }
+
+#[test]
+fn c_cpp_split_out_arg_goto_bounds_and_kernel_taint_parity() {
+    // 1. Strict C vs C++ CST dispatch with dual `.h` header compatibility (`TODO.md §7.1`).
+    let c_only_rule = r#"rules:
+  - id: custom/c-memset
+    languages: [c]
+    severity: WARNING
+    message: insecure memset in C
+    metadata:
+      cwe: ["CWE-14"]
+    pattern: memset($P, 0, $N)
+"#;
+    let cpp_only_rule = r#"rules:
+  - id: custom/cpp-memset
+    languages: [cpp]
+    severity: WARNING
+    message: insecure memset in C++
+    metadata:
+      cwe: ["CWE-14"]
+    pattern: memset($P, 0, $N)
+"#;
+    let cst_pack = CompiledRulePack::compile_yaml_documents(&[
+        ("c.yaml", c_only_rule),
+        ("cpp.yaml", cpp_only_rule),
+    ])
+    .unwrap();
+    let mut split_ws = DetMap::new();
+    let body = "void wipe(char *p) { memset(p, 0, 16); }\n";
+    split_ws.insert(RepoPath::new("src/a.c").unwrap(), body.into());
+    split_ws.insert(RepoPath::new("src/b.h").unwrap(), body.into());
+    split_ws.insert(RepoPath::new("src/c.cpp").unwrap(), body.into());
+    split_ws.insert(RepoPath::new("src/d.hpp").unwrap(), body.into());
+
+    let split_out = scan_workspace_in_memory(&split_ws, &cst_pack, &ScanConfig::default());
+    let hits: DetSet<(String, String)> = split_out
+        .findings
+        .iter()
+        .map(|f| (f.path.as_str().to_string(), f.rule_id.as_str().to_string()))
+        .collect();
+    assert!(hits.contains(&("src/a.c".into(), "custom/c-memset".into())));
+    assert!(!hits.contains(&("src/a.c".into(), "custom/cpp-memset".into())));
+    assert!(hits.contains(&("src/b.h".into(), "custom/c-memset".into())));
+    assert!(hits.contains(&("src/b.h".into(), "custom/cpp-memset".into())));
+    assert!(hits.contains(&("src/c.cpp".into(), "custom/cpp-memset".into())));
+    assert!(!hits.contains(&("src/c.cpp".into(), "custom/c-memset".into())));
+    assert!(hits.contains(&("src/d.hpp".into(), "custom/cpp-memset".into())));
+    assert!(!hits.contains(&("src/d.hpp".into(), "custom/c-memset".into())));
+
+    // 2. POSIX out_arg (`read` taints `buf`, NOT return `ssize_t n`) + `err_out:` label + bounds guard.
+    let mut base_pack = CompiledRulePack::embedded_default();
+    let mut c_ws = DetMap::new();
+    c_ws.insert(
+        RepoPath::new("net/io.c").unwrap(),
+        r#"#include <unistd.h>
+#include <stdlib.h>
+
+void handle_fd(int fd) {
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n > 100) {
+        goto err_safe_num;
+    }
+    char safe_num[32];
+    sprintf(safe_num, "%zd", n);
+    system(safe_num);
+err_safe_num:
+    system(buf);
+}
+"#
+        .into(),
+    );
+    let c_out = scan_workspace_in_memory(&c_ws, &base_pack, &ScanConfig::default());
+    let cmd_lines: Vec<u32> = c_out
+        .findings
+        .iter()
+        .filter(|f| f.rule_id.as_str() == "H-CPP-001" && f.path.as_str() == "net/io.c")
+        .map(|f| f.region.start_line)
+        .collect();
+    assert_eq!(
+        cmd_lines,
+        vec![14],
+        "read() must taint buf (line 14 via err_safe_num: label) and NOT return value n (line 12); got {:?}",
+        c_out.findings
+    );
+
+    // 3. Cross-file C/C++ linkage (.h + .c) & kernel SYSCALL_DEFINE3 + __ptr_deref + goto bounds guard.
+    let kernel_models = r#"apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: test-kernel-c
+languages: [c]
+param_sources:
+  - category: user-ptr
+    param_raw_contains: ["__user"]
+sources:
+  - category: user-data
+    call_equals: [copy_from_user]
+    out_arg: 0
+sanitizers:
+  - category: bounds-check
+    call_equals: [min_t]
+    arg_slot: 1
+sinks:
+  - category: raw-user-deref
+    call_equals: [__ptr_deref]
+    arg_slot: 0
+  - category: alloc-size
+    call_equals: [kmalloc]
+    arg_slot: 0
+"#;
+    let kernel_rules = r#"apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: TaintRule
+    id: custom/kernel-user-deref
+    languages: [c]
+    cwe: [CWE-822]
+    severity: ERROR
+    message: Raw dereference of __user pointer
+    sources: [user-ptr]
+    sinks: [raw-user-deref]
+  - kind: TaintRule
+    id: custom/kernel-unbounded-alloc
+    languages: [c]
+    cwe: [CWE-789]
+    severity: ERROR
+    message: Unbounded kmalloc size from user data
+    sources: [user-data]
+    sinks: [alloc-size]
+    sanitizers: [bounds-check]
+"#;
+    let kpack = CompiledRulePack::compile_yaml_documents(&[
+        ("kmodels.yaml", kernel_models),
+        ("krules.yaml", kernel_rules),
+    ])
+    .unwrap();
+    base_pack = base_pack.merge_rules(&kpack);
+
+    let mut k_ws = DetMap::new();
+    k_ws.insert(
+        RepoPath::new("drivers/drv.h").unwrap(),
+        "void helper_read(const char __user *p);\nvoid *alloc_u32(u32 n);\nint read_wrap(int fd, char *out);\n".into(),
+    );
+    k_ws.insert(
+        RepoPath::new("drivers/helper.c").unwrap(),
+        r#"#include "drv.h"
+void helper_read(const char __user *p) {
+    char c = *p;
+    (void)c;
+}
+void *alloc_u32(u32 n) {
+    return kmalloc(n, 0);
+}
+int read_wrap(int fd, char *out) {
+    return read(fd, out, 64);
+}
+"#
+        .into(),
+    );
+    k_ws.insert(
+        RepoPath::new("drivers/ioctl.c").unwrap(),
+        r#"#include "drv.h"
+SYSCALL_DEFINE3(drv_ioctl, unsigned int, fd, const char __user *, ubuf, size_t, len)
+{
+    struct req { size_t sz; } r;
+    helper_read(ubuf);
+    copy_from_user(&r, ubuf, sizeof(r));
+    if (r.sz > 4096)
+        goto out_err;
+    void *ok_mem = kmalloc(r.sz, 0);
+    (void)ok_mem;
+out_err:
+    return 0;
+}
+
+void bad_alloc(const char __user *ubuf) {
+    size_t sz = 0;
+    copy_from_user(&sz, ubuf, sizeof(sz));
+    size_t safe_sz = min_t(size_t, sz, 256);
+    void *ok_min = kmalloc(safe_sz, 0);
+    void *bad = kmalloc(sz, 0);
+    (void)ok_min;
+    (void)bad;
+}
+
+#ifdef CONFIG_ARM64_VENDOR_EXT
+void arm64_alloc(const char __user *ubuf) {
+    size_t sz = 0;
+    copy_from_user(&sz, ubuf, sizeof(sz));
+    void *bad_arm = kmalloc(sz, 0);
+    (void)bad_arm;
+}
+#endif
+
+void bad_u32_and_field(const char __user *ubuf) {
+    u32 n = 0;
+    copy_from_user(&n, ubuf, sizeof(n));
+    void *bad_u32 = kmalloc(n, 0);
+    void *bad_wrap = alloc_u32(n);
+    if (n > 128)
+        return;
+    void *ok_u32 = kmalloc(n, 0);
+
+    struct req { size_t sz; } f;
+    copy_from_user(&f.sz, ubuf, sizeof(f.sz));
+    void *bad_fld = kmalloc(f.sz, 0);
+    (void)bad_u32;
+    (void)bad_wrap;
+    (void)ok_u32;
+    (void)bad_fld;
+}
+
+void cross_out_wrap(int fd) {
+    char cmd_buf[64];
+    read_wrap(fd, cmd_buf);
+    system(cmd_buf);
+}
+"#
+        .into(),
+    );
+
+    let k_out = scan_workspace_in_memory(&k_ws, &base_pack, &ScanConfig::default());
+    assert!(
+        k_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "custom/kernel-user-deref"
+                && f.path.as_str() == "drivers/helper.c"),
+        "Expected cross-file __user raw deref in drivers/helper.c; got {:?}",
+        k_out.findings
+    );
+    assert!(
+        k_out
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-CPP-001" && f.path.as_str() == "drivers/ioctl.c"),
+        "Expected cross-file out_arg wrapper read_wrap(fd, cmd_buf) to taint system(cmd_buf); got {:?}",
+        k_out.findings
+    );
+    assert!(
+        k_out.findings.iter().any(|f| {
+            f.rule_id.as_str() == "custom/kernel-unbounded-alloc"
+                && f.path.as_str() == "drivers/helper.c"
+                && f.region.start_line == 7
+        }),
+        "Expected cross-file alloc_u32(u32 n) kmalloc sink in drivers/helper.c:7; got {:?}",
+        k_out.findings
+    );
+    let alloc_lines: Vec<u32> = k_out
+        .findings
+        .iter()
+        .filter(|f| {
+            f.rule_id.as_str() == "custom/kernel-unbounded-alloc"
+                && f.path.as_str() == "drivers/ioctl.c"
+        })
+        .map(|f| f.region.start_line)
+        .collect();
+    assert_eq!(
+        alloc_lines,
+        vec![20, 29, 37, 45],
+        "Expected bounded/min_t/u32-guarded kmalloc calls sanitized, and unbounded size_t/u32/field allocations to fire; got {:?}",
+        k_out.findings
+    );
+}

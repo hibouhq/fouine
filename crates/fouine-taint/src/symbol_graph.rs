@@ -48,6 +48,29 @@ impl SymbolGraph {
         max_dispatch_targets: usize,
         scip_overrides: DetMap<(RepoPath, u32), CallableId>,
     ) -> Self {
+        Self::build_internal(units, None, max_dispatch_targets, scip_overrides)
+    }
+
+    /// Consumes `unit.callables` directly instead of cloning every `CallableIr` so large
+    /// repositories (e.g., Linux kernel) avoid holding two full copies of every CFG in memory.
+    pub fn build_taking_callables_with_scip(
+        units: &mut [UnitFacts],
+        max_dispatch_targets: usize,
+        scip_overrides: DetMap<(RepoPath, u32), CallableId>,
+    ) -> Self {
+        let taken: Vec<DetMap<CallableId, CallableIr>> = units
+            .iter_mut()
+            .map(|u| std::mem::take(&mut u.callables))
+            .collect();
+        Self::build_internal(units, Some(taken), max_dispatch_targets, scip_overrides)
+    }
+
+    fn build_internal(
+        units: &[UnitFacts],
+        mut taken_callables: Option<Vec<DetMap<CallableId, CallableIr>>>,
+        max_dispatch_targets: usize,
+        scip_overrides: DetMap<(RepoPath, u32), CallableId>,
+    ) -> Self {
         let mut graph = Self {
             scip_overrides,
             ..Default::default()
@@ -63,8 +86,8 @@ impl SymbolGraph {
         let mut return_type_candidates: DetMap<(LanguageId, String), DetSet<String>> =
             DetMap::new();
 
-        for unit in units {
-            let lang = unit.language;
+        for (unit_idx, unit) in units.iter().enumerate() {
+            let lang = unit.language.symbol_family();
             for decl in &unit.declarations {
                 if let Some(ref ret_ty) = decl.return_type
                     && !ret_ty.trim().is_empty()
@@ -160,17 +183,21 @@ impl SymbolGraph {
                 }
             }
 
-            for (&cid, ir) in &unit.callables {
-                graph.callables.insert(cid, (unit.path.clone(), ir.clone()));
+            let owned_callables: Option<DetMap<CallableId, CallableIr>> = taken_callables
+                .as_mut()
+                .map(|vec| std::mem::take(&mut vec[unit_idx]));
+            let mut register_callable = |cid: CallableId, ir: CallableIr| {
+                let arity = ir.arity();
+                let qname = ir.qualified_name.clone();
+                graph.callables.insert(cid, (unit.path.clone(), ir));
                 graph.callable_languages.insert(cid, lang);
                 graph
                     .by_qualified_name
-                    .entry((lang, ir.qualified_name.clone()))
+                    .entry((lang, qname.clone()))
                     .or_default()
                     .insert(cid);
 
-                let arity = ir.arity();
-                if let Some((owner, method)) = split_owner_method(&ir.qualified_name) {
+                if let Some((owner, method)) = split_owner_method(&qname) {
                     let norm_owner = normalize_type_name(owner);
                     graph
                         .by_simple_name_arity
@@ -197,9 +224,18 @@ impl SymbolGraph {
                 } else {
                     graph
                         .by_simple_name_arity
-                        .entry((lang, ir.qualified_name.clone(), arity))
+                        .entry((lang, qname, arity))
                         .or_default()
                         .insert(cid);
+                }
+            };
+            if let Some(callables) = owned_callables {
+                for (cid, ir) in callables {
+                    register_callable(cid, ir);
+                }
+            } else {
+                for (&cid, ir) in &unit.callables {
+                    register_callable(cid, ir.clone());
                 }
             }
         }
@@ -477,6 +513,7 @@ impl SymbolGraph {
         arity: u16,
         max_dispatch_targets: usize,
     ) -> DispatchResolution {
+        let lang = lang.symbol_family();
         if let Some(exact) = self.by_qualified_name.get(&(lang, target.to_string())) {
             return bound_targets(exact, max_dispatch_targets);
         }
@@ -504,6 +541,7 @@ impl SymbolGraph {
         arity: u16,
         max_dispatch_targets: usize,
     ) -> DispatchResolution {
+        let lang = lang.symbol_family();
         let mut resolved = DetSet::new();
 
         if let Some(raw_ty) = receiver_type_hint {

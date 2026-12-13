@@ -34,6 +34,7 @@ const HEADER_LEN: usize = 20;
 const INDEX_ENTRY_LEN: usize = 52;
 const FOOTER_LEN: usize = 32;
 pub(crate) const MAX_PACK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UNCOMPRESSED_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -207,8 +208,19 @@ impl Fpack {
             let slice = &pack[offset..end];
             let bytes = match flags {
                 FLAG_RAW => slice.to_vec(),
-                FLAG_ZSTD => zstd::bulk::decompress(slice, MAX_PACK_BYTES)
-                    .map_err(|_| PackError::CompressionFailed)?,
+                FLAG_ZSTD => {
+                    let decoder = zstd::stream::read::Decoder::new(slice)
+                        .map_err(|_| PackError::CompressionFailed)?;
+                    let mut out = Vec::new();
+                    decoder
+                        .take((MAX_UNCOMPRESSED_FRAME_BYTES + 1) as u64)
+                        .read_to_end(&mut out)
+                        .map_err(|_| PackError::CompressionFailed)?;
+                    if out.len() > MAX_UNCOMPRESSED_FRAME_BYTES {
+                        return Err(PackError::PackTooLarge);
+                    }
+                    out
+                }
                 _ => return Err(PackError::UnsupportedFlags),
             };
             if object_digest(&bytes) != digest {
@@ -567,7 +579,8 @@ pub struct LocalCas {
     summary_mem: Mutex<DetMap<ContentDigest, CallableSummary>>,
     unit_mem: Mutex<DetMap<ContentDigest, UnitFacts>>,
     cst_mem: Mutex<DetMap<ContentDigest, Vec<AstFindingCandidate>>>,
-    hydrated: std::sync::atomic::AtomicBool,
+    summary_hydrated: std::sync::atomic::AtomicBool,
+    unit_hydrated: std::sync::atomic::AtomicBool,
     cst_hydrated: std::sync::atomic::AtomicBool,
 }
 
@@ -578,7 +591,8 @@ impl LocalCas {
             summary_mem: Mutex::new(DetMap::new()),
             unit_mem: Mutex::new(DetMap::new()),
             cst_mem: Mutex::new(DetMap::new()),
-            hydrated: std::sync::atomic::AtomicBool::new(false),
+            summary_hydrated: std::sync::atomic::AtomicBool::new(false),
+            unit_hydrated: std::sync::atomic::AtomicBool::new(false),
             cst_hydrated: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -602,23 +616,29 @@ impl LocalCas {
         self.root.join("summaries/latest.ptr").is_file()
     }
 
-    /// Hydrates cached `SummaryPack` and `UnitPack` snapshots into memory ONCE per process
+    /// Hydrates cached `SummaryPack` and `UnitPack` snapshots into memory lazily
     /// in parallel across CPU cores (O(1) pack reads instead of O(N) per-entry pack decodes!).
     fn ensure_hydrated(&self) {
         use rayon::prelude::*;
 
-        if self.hydrated.swap(true, Ordering::AcqRel) {
+        let need_sum = !self.summary_hydrated.swap(true, Ordering::AcqRel);
+        let need_unit = !self.unit_hydrated.swap(true, Ordering::AcqRel);
+        if !need_sum && !need_unit {
             return;
         }
-        let summary_ref = fs::read_to_string(self.root.join("summaries/latest.ptr"))
-            .ok()
-            .and_then(|pointer| {
-                let mut lines = pointer.lines();
-                let ph = ContentDigest::from_hex(lines.next()?).ok()?;
-                let oh = ContentDigest::from_hex(lines.next()?).ok()?;
-                Some((ph, oh))
-            });
-        let unit_refs: Vec<(ContentDigest, ContentDigest)> =
+        let summary_ref = if need_sum {
+            fs::read_to_string(self.root.join("summaries/latest.ptr"))
+                .ok()
+                .and_then(|pointer| {
+                    let mut lines = pointer.lines();
+                    let ph = ContentDigest::from_hex(lines.next()?).ok()?;
+                    let oh = ContentDigest::from_hex(lines.next()?).ok()?;
+                    Some((ph, oh))
+                })
+        } else {
+            None
+        };
+        let unit_refs: Vec<(ContentDigest, ContentDigest)> = if need_unit {
             fs::read_to_string(self.root.join("units/latest.ptr"))
                 .ok()
                 .map(|pointer| {
@@ -632,7 +652,10 @@ impl LocalCas {
                         })
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let (summary_map, unit_chunks) = rayon::join(
             || {
@@ -752,12 +775,10 @@ impl LocalCas {
         if guard.is_empty() {
             return Ok(None);
         }
-        let all_items: Vec<(ContentDigest, UnitFacts)> =
-            guard.iter().map(|(k, v)| (*k, v.clone())).collect();
-        drop(guard);
+        let all_items: Vec<(&ContentDigest, &UnitFacts)> = guard.iter().collect();
 
         const CHUNK_UNITS: usize = 256;
-        let chunks: Vec<&[(ContentDigest, UnitFacts)]> = all_items.chunks(CHUNK_UNITS).collect();
+        let chunks: Vec<&[(&ContentDigest, &UnitFacts)]> = all_items.chunks(CHUNK_UNITS).collect();
         let encoded: Result<Vec<(ContentDigest, ContentDigest)>, CacheError> = chunks
             .par_iter()
             .map(|chunk| {
@@ -771,6 +792,7 @@ impl LocalCas {
                 Ok((pack_hash, obj_digest))
             })
             .collect();
+        drop(guard);
 
         let refs = encoded?;
         let mut ptr_lines = String::new();
@@ -784,6 +806,21 @@ impl LocalCas {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("latest.ptr"), ptr_lines)?;
         Ok(last_pack)
+    }
+
+    /// Drops in-memory Stage 1 unit/CST maps once Stage 1 packs are flushed to disk,
+    /// resetting hydration flags so subsequent lookups re-hydrate cleanly from disk.
+    pub fn clear_in_memory_stage1_caches(&self) {
+        {
+            let mut unit_guard = self.unit_mem.lock().expect("unit_mem lock");
+            unit_guard.clear();
+            self.unit_hydrated.store(false, Ordering::Release);
+        }
+        {
+            let mut cst_guard = self.cst_mem.lock().expect("cst_mem lock");
+            cst_guard.clear();
+            self.cst_hydrated.store(false, Ordering::Release);
+        }
     }
 
     /// Flushes all in-memory summaries into a single binary MessagePack + zstd `SummaryPack` (`ADR-006 §1`).
@@ -1033,8 +1070,9 @@ impl LocalCas {
             fs::create_dir_all(&dir)?;
             fs::write(dir.join("latest.ptr"), format!("{p}\n{o}\n"))?;
         }
-        // Reset hydrated flag so next lookup loads the newly installed remote packs!
-        self.hydrated.store(false, Ordering::Release);
+        // Reset hydration flags so next lookup loads the newly installed remote packs!
+        self.summary_hydrated.store(false, Ordering::Release);
+        self.unit_hydrated.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1291,5 +1329,52 @@ mod tests {
             Fpack::decode(&pack),
             Err(PackError::InvalidFooter)
         ));
+    }
+
+    #[test]
+    fn clear_stage1_caches_rehydrates_unit_and_cst_packs_from_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("fouine-cache-rehydrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cas = LocalCas::new(&dir);
+
+        let path = RepoPath::new("src/demo.c").unwrap();
+        let ukey = ContentDigest::hash("test.unit", &[b"demo"]);
+        let facts = fouine_ir::UnitFacts {
+            file_id: fouine_core::FileId::from_path(&path),
+            path: path.clone(),
+            language: fouine_ir::LanguageId::C,
+            content_digest: ukey,
+            declarations: Vec::new(),
+            imports: fouine_ir::ImportScope::default(),
+            callables: fouine_core::DetMap::new(),
+            resources: Vec::new(),
+            suppressions: Vec::new(),
+            invalid_suppression_lines: Vec::new(),
+            ast_findings: Vec::new(),
+            spans: fouine_ir::SpanTable::default(),
+            skipped: None,
+            boundary_notices: Vec::new(),
+        };
+        cas.put_unit_facts(ukey, &facts).unwrap();
+        cas.flush_unit_pack().unwrap();
+
+        let ckey = ContentDigest::hash("test.cst", &[b"demo"]);
+        let cands = vec![AstFindingCandidate {
+            rule_id: "custom/test".into(),
+            message: "msg".into(),
+            callable_qname: "<cst:src/demo.c>".into(),
+            span: fouine_ir::SourceSpan::new(0, 4),
+            normalized_match: "test".into(),
+            origin: None,
+        }];
+        cas.put_cst_findings(ckey, cands.clone());
+        cas.flush_cst_pack().unwrap();
+
+        cas.clear_in_memory_stage1_caches();
+        assert_eq!(cas.get_unit_facts(ukey).as_ref(), Some(&facts));
+        assert_eq!(cas.get_cst_findings(ckey).as_ref(), Some(&cands));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

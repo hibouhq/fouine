@@ -11,7 +11,7 @@ use fouine_cache::{CacheManifest, LocalCas, StatEntry};
 use fouine_core::{ContentDigest, DetMap, FuelLimits, RepoPath, normalize_newlines};
 use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{AstFindingCandidate, ExtractionInput, LanguageFrontend, UnitFacts};
-use fouine_lang_cpp::CppFrontend;
+use fouine_lang_cpp::{CFrontend, CppFrontend};
 use fouine_lang_csharp::CSharpFrontend;
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
@@ -32,7 +32,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v5";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v14";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -462,6 +462,8 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
                 | "cxx"
                 | "h"
                 | "hpp"
+                | "hh"
+                | "hxx"
                 | "sql"
         )
     )
@@ -477,7 +479,8 @@ fn frontend_for_path(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "cs" => Some(Box::new(CSharpFrontend)),
         "kt" | "kts" => Some(Box::new(KotlinFrontend)),
         "php" | "phtml" => Some(Box::new(PhpFrontend)),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Box::new(CppFrontend)),
+        "c" | "h" => Some(Box::new(CFrontend)),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Box::new(CppFrontend)),
         "rb" => Some(Box::new(RubyFrontend)),
         _ => None,
     }
@@ -558,6 +561,9 @@ pub fn scan_workspace_in_memory(
     recomputed_units += cst_recomputed;
     cached_units += cst_cached;
     units.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Some(ref cas) = local_cas {
+        cas.clear_in_memory_stage1_caches();
+    }
 
     let (graph, solved) = if pack.taint_specs.is_empty() {
         (
@@ -570,8 +576,8 @@ pub fn scan_workspace_in_memory(
             .as_deref()
             .map(load_scip_overrides)
             .unwrap_or_default();
-        let graph = SymbolGraph::build_with_scip(
-            &units,
+        let graph = SymbolGraph::build_taking_callables_with_scip(
+            &mut units,
             config.limits.max_dispatch_targets,
             scip_overrides,
         );
@@ -998,6 +1004,7 @@ fn active_taint_languages(pack: &CompiledRulePack) -> fouine_core::DetSet<fouine
             fouine_ir::LanguageId::CSharp,
             fouine_ir::LanguageId::Kotlin,
             fouine_ir::LanguageId::Php,
+            fouine_ir::LanguageId::C,
             fouine_ir::LanguageId::Cpp,
             fouine_ir::LanguageId::Ruby,
         ]
@@ -1008,6 +1015,17 @@ fn active_taint_languages(pack: &CompiledRulePack) -> fouine_core::DetSet<fouine
         .iter()
         .flat_map(|s| s.languages.iter().copied())
         .collect()
+}
+
+fn is_active_taint_unit(
+    lang: fouine_ir::LanguageId,
+    path: &RepoPath,
+    taint_langs: &fouine_core::DetSet<fouine_ir::LanguageId>,
+) -> bool {
+    taint_langs.contains(&lang)
+        || (lang == fouine_ir::LanguageId::C
+            && fouine_ir::LanguageId::is_c_header_path(Some(path.as_str()))
+            && taint_langs.contains(&fouine_ir::LanguageId::Cpp))
 }
 
 fn pack_has_iac_rules(pack: &CompiledRulePack) -> bool {
@@ -1083,7 +1101,7 @@ fn extract_code_units(
             continue;
         };
         let lang = frontend.language_id();
-        if allow_cst_fast_path && !taint_langs.contains(&lang) {
+        if allow_cst_fast_path && !is_active_taint_unit(lang, path, &taint_langs) {
             let content_digest = ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]);
             if src.len() > config.limits.max_file_bytes {
                 let mut skipped = empty_unit_facts(path, lang, content_digest);
@@ -1166,13 +1184,15 @@ fn extract_code_units(
         &bp,
         |path, (src, key), _arena| {
             let frontend = frontend_for_path(path).expect("filtered frontend exists");
-            let lang_models = pack.taint_models.for_language(frontend.language_id());
+            let lang_models = pack
+                .taint_models
+                .models_for_unit(frontend.language_id(), path);
             let facts = frontend.extract_unit_facts(&ExtractionInput {
                 path,
                 normalized_source: src,
                 limits: config.limits,
                 known_rule_ids: Some(&known_ids),
-                taint_models: lang_models,
+                taint_models: lang_models.as_deref(),
             });
             (*key, facts)
         },
@@ -1229,7 +1249,11 @@ fn ts_language_for_path(path: &RepoPath) -> Option<(fouine_ir::LanguageId, tree_
             fouine_ir::LanguageId::Php,
             fouine_lang_php::tree_sitter_language(),
         )),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some((
+        "c" | "h" => Some((
+            fouine_ir::LanguageId::C,
+            fouine_lang_cpp::tree_sitter_language(),
+        )),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some((
             fouine_ir::LanguageId::Cpp,
             fouine_lang_cpp::tree_sitter_language(),
         )),
@@ -1253,18 +1277,15 @@ fn apply_cst_rules_to_units(
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let has_cst_or_taint_or_regex = pack
-        .rules
-        .iter()
-        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some() || r.regex_pattern.is_some());
-    let has_top_level_regex = pack
-        .rules
-        .iter()
-        .any(|r| r.rule_clause.is_none() && r.dynamic_taint.is_none() && r.regex_pattern.is_some());
+    let has_top_level_regex = pack.has_top_level_regex_rules();
+    let has_cst_or_taint_or_regex = pack.has_cst_or_dynamic_taint_rules() || has_top_level_regex;
     if !has_cst_or_taint_or_regex {
         let fast_count = units
             .iter()
-            .filter(|u| !taint_langs.contains(&u.language) && frontend_for_path(&u.path).is_some())
+            .filter(|u| {
+                !is_active_taint_unit(u.language, &u.path, taint_langs)
+                    && frontend_for_path(&u.path).is_some()
+            })
             .count();
         return (fast_count, 0);
     }
@@ -1280,8 +1301,8 @@ fn apply_cst_rules_to_units(
     let cst_only_cached = AtomicUsize::new(0);
 
     let run_one = |unit: &mut UnitFacts| {
-        let is_cst_only_code_unit =
-            !taint_langs.contains(&unit.language) && frontend_for_path(&unit.path).is_some();
+        let is_cst_only_code_unit = !is_active_taint_unit(unit.language, &unit.path, taint_langs)
+            && frontend_for_path(&unit.path).is_some();
         if unit.skipped.is_some() {
             if is_cst_only_code_unit {
                 cst_only_recomputed.fetch_add(1, Ordering::Relaxed);

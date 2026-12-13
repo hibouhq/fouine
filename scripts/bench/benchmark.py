@@ -37,7 +37,8 @@ SUPPORTED_OPENGREP_LANGS = {
     "kotlin": {".kt", ".kts"},
     "php": {".php"},
     "csharp": {".cs"},
-    "cpp": {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"},
+    "c": {".c", ".h"},
+    "cpp": {".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"},
     "ruby": {".rb"},
 }
 
@@ -461,15 +462,14 @@ def build_compatible_ruleset(
                     check=True,
                 )
         for lang in langs:
-            for dname in {"cpp": ["c", "cpp"]}.get(lang, [lang]):
-                cand = og_root / dname
-                if cand.is_dir() and cand not in source_dirs:
-                    source_dirs.append(cand)
+            cand = og_root / lang
+            if cand.is_dir() and cand not in source_dirs:
+                source_dirs.append(cand)
     elif mode == "fouine-compatible":
         if fouine_repo is None or not (fouine_repo / "rules").is_dir():
             raise FileNotFoundError("Could not locate `fouine/rules/` for --ruleset fouine-compatible.")
         for lang in langs:
-            for dname in {"cpp": ["c", "cpp"]}.get(lang, [lang]):
+            for dname in {"c": ["cpp"]}.get(lang, [lang]):
                 cand = fouine_repo / "rules" / dname
                 if cand.is_dir() and cand not in source_dirs:
                     source_dirs.append(cand)

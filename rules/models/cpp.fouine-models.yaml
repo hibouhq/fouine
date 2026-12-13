@@ -1,7 +1,7 @@
 apiVersion: fouine.hibou.dev/v1
 kind: TaintModelPack
 name: cpp-core-posix-libc
-languages: [cpp]
+languages: [c, cpp]
 
 param_sources:
   - category: env-or-cli
@@ -9,9 +9,20 @@ param_sources:
 
 sources:
   - category: env-or-cli
-    call_equals: [getenv, std::getenv, fgets, gets, scanf, getline, std::getline]
+    call_equals: [getenv, std::getenv]
+  - category: env-or-cli
+    call_equals: [getline, getdelim]
+    out_arg: 0
+  - category: env-or-cli
+    call_equals: [std::getline, scanf, std::scanf]
+    out_arg: 1
+  - category: env-or-cli
+    call_equals: [fgets, gets]
+    out_arg: 0
+    also_taint_return: true
   - category: http-input
-    call_equals: [recv, recvfrom, read]
+    call_equals: [recv, recvfrom, read, pread]
+    out_arg: 1
 
 sanitizers:
   - category: int-parse
@@ -25,8 +36,17 @@ propagators:
   - call_equals: [strcpy, strncpy, strcat, strncat, memcpy, memmove]
     from_arg: 1
     to_arg: 0
-  - call_equals: [sprintf, snprintf]
+  - call_equals: [sprintf]
+    from_arg: 1
+    to_arg: 0
+  - call_equals: [sprintf]
     from_arg: 2
+    to_arg: 0
+  - call_equals: [snprintf]
+    from_arg: 2
+    to_arg: 0
+  - call_equals: [snprintf]
+    from_arg: 3
     to_arg: 0
 
 sinks:
@@ -35,10 +55,19 @@ sinks:
     scan_all_args: true
   - category: sql-exec
     call_equals: [sqlite3_exec, mysql_query, PQexec, PQexecParams]
-    scan_all_args: true
+    arg_slot: 1
   - category: path-traversal
-    call_equals: [fopen, open, openat, remove, unlink, std::ifstream, std::ofstream]
+    call_equals: [fopen, open, remove, unlink, std::ifstream, std::ofstream]
+    arg_slot: 0
+  - category: path-traversal
+    call_equals: [openat, unlinkat]
+    arg_slot: 1
+  - category: buffer-overflow
+    call_equals: [strcpy, strcat]
+    arg_slot: 1
+  - category: buffer-overflow
+    call_equals: [gets]
     arg_slot: 0
   - category: buffer-overflow
-    call_equals: [strcpy, strcat, gets, sprintf]
+    call_equals: [sprintf]
     scan_all_args: true

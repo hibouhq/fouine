@@ -20,7 +20,7 @@ use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{
     AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts,
 };
-use fouine_lang_cpp::CppFrontend;
+use fouine_lang_cpp::{CFrontend, CppFrontend};
 use fouine_lang_csharp::CSharpFrontend;
 use fouine_lang_go::GoFrontend;
 use fouine_lang_java::JavaFrontend;
@@ -1290,7 +1290,9 @@ fn ts_language_for(path: &RepoPath) -> Option<tree_sitter::Language> {
         "cs" => Some(fouine_lang_csharp::tree_sitter_language()),
         "kt" | "kts" => Some(fouine_lang_kotlin::tree_sitter_language()),
         "php" | "phtml" => Some(fouine_lang_php::tree_sitter_language()),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(fouine_lang_cpp::tree_sitter_language()),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "hxx" => {
+            Some(fouine_lang_cpp::tree_sitter_language())
+        }
         "rb" => Some(fouine_lang_ruby::tree_sitter_language()),
         _ => None,
     }
@@ -1306,7 +1308,8 @@ fn frontend_for(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "cs" => Some(Box::new(CSharpFrontend)),
         "kt" | "kts" => Some(Box::new(KotlinFrontend)),
         "php" | "phtml" => Some(Box::new(PhpFrontend)),
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => Some(Box::new(CppFrontend)),
+        "c" | "h" => Some(Box::new(CFrontend)),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Box::new(CppFrontend)),
         "rb" => Some(Box::new(RubyFrontend)),
         _ => None,
     }
@@ -1986,7 +1989,7 @@ fn shift_region_for_edit(
 
 fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-buf.v6",
+        "fouine.lsp-buf.v16",
         &[
             text.as_bytes(),
             pack.rpack_digest.as_bytes(),
@@ -1997,7 +2000,7 @@ fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
 
 fn unit_cas_key(path: &RepoPath, text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-cas-unit.v1",
+        "fouine.lsp-cas-unit.v11",
         &[
             path.as_str().as_bytes(),
             text.as_bytes(),
@@ -2017,13 +2020,15 @@ fn extract_unit_with_cst(
 ) -> UnitFacts {
     if let Some(frontend) = frontend_for(path) {
         let known = pack.known_rule_ids();
-        let lang_models = pack.taint_models.for_language(frontend.language_id());
+        let lang_models = pack
+            .taint_models
+            .models_for_unit(frontend.language_id(), path);
         let mut facts = frontend.extract_unit_facts(&ExtractionInput {
             path,
             normalized_source: text,
             limits: FuelLimits::default(),
             known_rule_ids: Some(&known),
-            taint_models: lang_models,
+            taint_models: lang_models.as_deref(),
         });
         append_cst_and_dynamic_taint_findings(pack, config, path, text, &mut facts, existing_tree);
         return facts;
@@ -2057,42 +2062,51 @@ fn append_cst_and_dynamic_taint_findings(
     if facts.skipped.is_some() {
         return;
     }
-    let has_cst_or_taint = pack
-        .rules
-        .iter()
-        .any(|r| r.rule_clause.is_some() || r.dynamic_taint.is_some());
-    if !has_cst_or_taint {
+    let has_cst_or_taint = pack.has_cst_or_dynamic_taint_rules();
+    let has_regex = pack.has_top_level_regex_rules();
+    if !has_cst_or_taint && !has_regex {
         return;
     }
     let Some(ts_lang) = ts_language_for(path) else {
         return;
     };
-    if !pack.needs_cst_parse(facts.language, text, config.debug_disable_prefilter) {
-        return;
-    }
-
-    let parsed_tree;
-    let tree_ref = if let Some(existing) = existing_tree {
-        existing
+    let rel_path = path.as_str();
+    let mut all_matches = if has_regex {
+        pack.match_top_level_regex_rules(facts.language, Some(rel_path), text)
     } else {
-        let mut parser = Parser::new();
-        if parser.set_language(&ts_lang).is_err() {
-            return;
-        }
-        let Some(t) = parser.parse(text, None) else {
-            return;
-        };
-        parsed_tree = t;
-        &parsed_tree
+        Vec::new()
     };
+    if has_cst_or_taint
+        && pack.needs_cst_parse_for_path(
+            facts.language,
+            Some(rel_path),
+            text,
+            config.debug_disable_prefilter,
+        )
+    {
+        let parsed_tree;
+        let tree_ref = if let Some(existing) = existing_tree {
+            existing
+        } else {
+            let mut parser = Parser::new();
+            if parser.set_language(&ts_lang).is_err() {
+                return;
+            }
+            let Some(t) = parser.parse(text, None) else {
+                return;
+            };
+            parsed_tree = t;
+            &parsed_tree
+        };
 
-    let mut all_matches = pack.match_cst_rules(
-        tree_ref,
-        facts.language,
-        text,
-        config.debug_disable_prefilter,
-    );
-    all_matches.extend(pack.match_dynamic_taint_rules(tree_ref, facts.language, text));
+        all_matches.extend(pack.match_all_cst_and_dynamic_taint_rules(
+            tree_ref,
+            facts.language,
+            Some(rel_path),
+            text,
+            config.debug_disable_prefilter,
+        ));
+    }
     if all_matches.is_empty() {
         return;
     }
@@ -2761,5 +2775,56 @@ func RunShell(script string) ([]byte, error) {
         assert_eq!(lsp.last_scan_ms, Some(555));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lsp_evaluates_precompiled_top_level_regex_rules_with_zero_default_pack_overhead() {
+        assert!(
+            !CompiledRulePack::embedded_default().has_top_level_regex_rules(),
+            "embedded default rulepack must have zero top-level pattern-regex overhead"
+        );
+
+        let yaml = r#"rules:
+  - id: custom/rust-transmute
+    languages: [rust]
+    severity: WARNING
+    message: transmute usage
+    metadata:
+      cwe: ["CWE-704"]
+    pattern-regex: '\b(?:core::mem::|std::mem::)?transmute\b'
+  - id: custom/cpp-legacy-api
+    languages: [c, cpp]
+    severity: WARNING
+    message: legacy api in header
+    metadata:
+      cwe: ["CWE-676"]
+    pattern-regex: '\blegacy_unsafe_api\b'
+"#;
+        let pack = CompiledRulePack::compile_yaml_documents(&[("custom.yaml", yaml)]).unwrap();
+        assert!(pack.has_top_level_regex_rules());
+
+        let mut lsp = LspServerState::new("file:///ws", None);
+        lsp.pack = pack;
+        let rs_diags = lsp.did_open_or_change(
+            RepoPath::new("src/lib.rs").unwrap(),
+            "pub fn f(x: u64) -> [u8; 8] { unsafe { std::mem::transmute(x) } }\n".into(),
+        );
+        assert!(
+            rs_diags.iter().any(|d| d.code == "custom/rust-transmute"),
+            "expected live pattern-regex diagnostic on .rs buffer: {rs_diags:?}"
+        );
+
+        let h_diags = lsp.did_open_or_change(
+            RepoPath::new("include/api.h").unwrap(),
+            "void f(void) { legacy_unsafe_api(); }\n".into(),
+        );
+        assert_eq!(
+            h_diags
+                .iter()
+                .filter(|d| d.code == "custom/cpp-legacy-api")
+                .count(),
+            1,
+            "dual [c, cpp] pattern-regex rule on .h header must fire once cleanly: {h_diags:?}"
+        );
     }
 }

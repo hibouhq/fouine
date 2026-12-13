@@ -18,7 +18,7 @@
 
 ## Highlights
 
-- **Code, Infrastructure & Secrets in one pass** — Cross-file `FlowIR` taint analysis across **9 languages** (**Java, Go, Rust, JS/TS, Python, C#, Kotlin, PHP, C/C++**), AST pattern checks for **Ruby**, cross-resource graph analysis for **Helm** (tracing `values.yaml` overrides directly into `templates/*.yaml`), **Kubernetes / Kustomize**, **Terraform / OpenTofu**, and **Dockerfile**, plus streaming Aho-Corasick + regex + entropy secret detection.
+- **Code, Infrastructure & Secrets in one pass** — Cross-file `FlowIR` taint analysis across **10 languages** (**Java, Go, Rust, JS/TS, Python, C#, Kotlin, PHP, C, C++**), AST pattern checks for **Ruby**, cross-resource graph analysis for **Helm** (tracing `values.yaml` overrides directly into `templates/*.yaml`), **Kubernetes / Kustomize**, **Terraform / OpenTofu**, and **Dockerfile**, plus streaming Aho-Corasick + regex + entropy secret detection.
 - **CI-warmed cache, sub-second warm scans & `< 2 ms` live IDE edits** — CI builds a compact content-addressed summary pack (`~3–6 MB` even on a 2M-LOC Java monorepo; verified `~3.3 s` cold / `~148 ms` warm on `hibou`'s ~410k LOC). Pre-push CLI runs, PR pipelines, and `fouine lsp` hydrate from cache and re-evaluate **only** the functions or resources affected by your edit.
 - **Bit-for-bit deterministic under strict CPU/RAM caps** — No serial per-language stages and no multi-GB JVM heap spikes. `fouine` auto-detects container `cgroup` limits (`--jobs`, `--max-memory`) and spills to disk under pressure — guaranteeing `512M -j 1` and `16G -j 16` emit **identical SARIF**.
 - **First-class CWEs & unified rule IDs across Code and IaC** — Every SAST and IaC security rule pairs a canonical `H-<DOMAIN>-<NNN>` ID and kebab-case `name` slug with validated **MITRE CWE IDs** (`CWE-89`, `CWE-250`, …) across CLI, IDE hovers, and SARIF 2.1.0, powering unified `cwe:` queries, OWASP/Top-25 rollups, and gates in Hibou.
@@ -30,7 +30,7 @@
 
 | Domain | Targets | What `fouine` Analyzes |
 |---|---|---|
-| **Code SAST (Cross-file)** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)**, **Python**, **C#**, **Kotlin**, **PHP**, **C / C++** | AST patterns, receiver-first ANF `FlowIR`, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, and embedded YAML framework `TaintModelPack`s (`rules/models/`) |
+| **Code SAST (Cross-file)** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)**, **Python**, **C#**, **Kotlin**, **PHP**, **C**, **C++** | AST patterns, receiver-first ANF `FlowIR`, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, and embedded YAML framework `TaintModelPack`s (`rules/models/`) |
 | **Code SAST (AST)** | **Ruby** | Tree-sitter CST `SearchRule` pattern checks and inline suppressions |
 | **Infra / IaC** | **Helm charts**, **Kubernetes / Kustomize**, **Terraform / OpenTofu (HCL2)**, **Dockerfile / Containerfile** | Span-preserving Helm template rendering (`values*.yaml` ↔ `templates/*.yaml`), K8s workload ↔ `ServiceAccount` ↔ RBAC ↔ `NetworkPolicy` graphs, cross-module Terraform variable/output flow, multi-stage Dockerfiles |
 | **Secrets & Meta** | **Secrets (`SEC`)**, **Engine Meta (`META`)** | Streaming Aho-Corasick + regex + entropy detectors (`H-SEC-*`) with path/value noise filters; `H-META-001` (`invalid-suppression`) directive validation |

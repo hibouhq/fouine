@@ -100,6 +100,12 @@ impl<'a> CfgBuilder<'a> {
             .is_some_and(|b| matches!(b.terminator, Terminator::Return { .. }))
     }
 
+    pub fn is_terminated(&self, bid: BlockId) -> bool {
+        self.blocks
+            .get(bid.0 as usize)
+            .is_some_and(|b| !matches!(b.terminator, Terminator::Unreachable))
+    }
+
     pub fn finish(
         mut self,
         qualified_name: String,
@@ -108,7 +114,7 @@ impl<'a> CfgBuilder<'a> {
         tail_return: Option<Place>,
     ) -> CallableIr {
         let final_bb = self.cur_bb;
-        if !self.is_return_term(final_bb) {
+        if !self.is_terminated(final_bb) {
             self.set_term(final_bb, Terminator::Return { value: tail_return });
         }
         self.local_type_refs
@@ -234,4 +240,47 @@ pub fn prune_unused_type_refs(
         needed.extend(added);
     }
     local_type_refs.retain(|loc, _| needed.contains(loc));
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+#[inline]
+fn eq_ascii_icase(a: &str, lower: &str) -> bool {
+    a.eq_ignore_ascii_case(lower)
+}
+
+/// Zero-allocation generic guard callee matcher (allowlists / validation predicates) shared across
+/// language frontends. Matches only callee text (not arguments).
+#[inline]
+pub fn is_generic_guard_callee(callee: &str) -> bool {
+    let trimmed = callee.trim();
+    if contains_ascii_icase(trimmed, "allowlist")
+        || contains_ascii_icase(trimmed, "whitelist")
+        || contains_ascii_icase(trimmed, "is_valid")
+        || contains_ascii_icase(trimmed, "isvalid")
+        || contains_ascii_icase(trimmed, "validate")
+        || contains_ascii_icase(trimmed, "is_allowed")
+    {
+        return true;
+    }
+    let leaf = trimmed
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit("->")
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    eq_ascii_icase(leaf, "contains")
+        || eq_ascii_icase(leaf, "count")
+        || eq_ascii_icase(leaf, "regex_match")
 }

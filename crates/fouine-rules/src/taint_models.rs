@@ -87,12 +87,13 @@ pub fn resolve_sanitizer_bit(val: &serde_json::Value, repo_local_only: bool) -> 
         "path-clean" | "2" => 2,
         "html-escape" | "3" => 3,
         "url-allowlist" | "4" => 4,
-        "int-parse" | "5" => 5,
+        "int-parse" | "5" => fouine_ir::SANITIZER_INT_PARSE_BIT,
+        "bounds-check" | "6" => fouine_ir::SANITIZER_BOUNDS_CHECK_BIT,
         other => {
             if let Ok(n) = other.parse::<u32>() {
                 n & 31
             } else {
-                6 + (stable_u32("fouine.san-bit.v1", other) % 26)
+                7 + (stable_u32("fouine.san-bit.v1", other) % 25)
             }
         }
     })
@@ -159,6 +160,7 @@ pub fn compile_taint_model_pack_doc(
             "name",
             "description",
             "languages",
+            "qualifier_macros",
             "param_sources",
             "sources",
             "sanitizers",
@@ -176,9 +178,15 @@ pub fn compile_taint_model_pack_doc(
         });
     }
 
+    let qualifier_macros = str_vec(val.get("qualifier_macros"));
     let mut set = TaintModelSet::default();
     for lang in languages {
         let entry = set.by_language.entry(lang).or_default();
+        for q in &qualifier_macros {
+            if !entry.qualifier_macros.contains(q) {
+                entry.qualifier_macros.push(q.clone());
+            }
+        }
 
         if let Some(arr) = val.get("param_sources").and_then(|v| v.as_array()) {
             for item in arr {
@@ -232,6 +240,8 @@ pub fn compile_taint_model_pack_doc(
                         "receiver_suffixes",
                         "receiver_prefixes",
                         "member_prefixes",
+                        "out_arg",
+                        "also_taint_return",
                         "notes",
                     ],
                 )?;
@@ -250,6 +260,14 @@ pub fn compile_taint_model_pack_doc(
                     receiver_suffixes: str_vec(item.get("receiver_suffixes")),
                     receiver_prefixes: str_vec(item.get("receiver_prefixes")),
                     member_prefixes: str_vec(item.get("member_prefixes")),
+                    out_arg: item
+                        .get("out_arg")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u8::try_from(n).ok()),
+                    also_taint_return: item
+                        .get("also_taint_return")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 });
             }
         }
@@ -268,6 +286,7 @@ pub fn compile_taint_model_pack_doc(
                         "call_contains_all",
                         "method_names",
                         "receiver_equals",
+                        "arg_slot",
                         "in_place_arg",
                         "sanitize_on_receiver",
                         "notes",
@@ -297,6 +316,10 @@ pub fn compile_taint_model_pack_doc(
                     call_contains_all,
                     method_names: str_vec(item.get("method_names")),
                     receiver_equals: str_vec(item.get("receiver_equals")),
+                    arg_slot: item
+                        .get("arg_slot")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u8::try_from(n).ok()),
                     in_place_arg: item
                         .get("in_place_arg")
                         .and_then(|v| v.as_u64())

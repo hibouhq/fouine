@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use fouine_core::{
     AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, DetSet, FuelLimits, LocalId,
-    RepoPath, SkipReason,
+    RepoPath, SinkModelId, SkipReason,
 };
 use fouine_ir::{
     AccessPath, BasicBlock, CallableIr, CallableSummary, FlowCondition, FlowStmt, GuardKind,
-    GuardPolarity, LabelBitSet, Operand, Place, Projection, SanitizerBitSet, SummaryOrigin,
-    SummaryTarget, Terminator, type_matches_any_suffix,
+    GuardPolarity, LabelBitSet, Operand, Place, Projection, SANITIZER_BOUNDS_CHECK_BIT,
+    SANITIZER_INT_PARSE_BIT, SanitizerBitSet, SummaryOrigin, SummaryTarget, Terminator,
+    type_matches_any_suffix,
 };
 
 pub mod scc;
@@ -392,21 +393,13 @@ pub fn solve_scc(
         );
     }
 
-    let max_iters = if scc.members.len() == 1 && !scc.has_self_loop {
-        1
-    } else {
-        limits.max_scc_fixpoint_iterations.max(1)
-    };
+    let mut scc_seen_sinks: DetMap<CallableId, DetSet<TransitiveSinkKey>> = DetMap::new();
 
-    let mut converged = false;
-    for _iter in 0..max_iters {
-        let mut any_changed = false;
-        for cid in &scc.members {
-            let Some((path, ir)) = graph.callables.get(cid) else {
-                continue;
-            };
+    if scc.members.len() == 1 && !scc.has_self_loop {
+        let cid = scc.members[0];
+        if let Some((path, ir)) = graph.callables.get(&cid) {
             let next_summary = eval_callable_cfg(
-                *cid,
+                cid,
                 path,
                 ir,
                 graph,
@@ -414,20 +407,109 @@ pub fn solve_scc(
                 &local_summaries,
                 limits,
                 skipped_files,
+                scc_seen_sinks.entry(cid).or_default(),
             );
-            if let Some(current) = local_summaries.get_mut(cid)
-                && current.join_in_place(&next_summary)
-            {
-                any_changed = true;
+            if let Some(current) = local_summaries.get_mut(&cid) {
+                current.join_in_place(&next_summary);
             }
         }
-        if !any_changed {
-            converged = true;
-            break;
+        return local_summaries;
+    }
+
+    let member_set: DetSet<CallableId> = scc.members.iter().copied().collect();
+    let mut reverse_callers: DetMap<CallableId, Vec<CallableId>> = DetMap::new();
+    for &caller in &scc.members {
+        if let Some(callees) = graph.call_edges.get(&caller) {
+            for &callee in callees {
+                if member_set.contains(&callee) {
+                    reverse_callers.entry(callee).or_default().push(caller);
+                }
+            }
         }
     }
 
-    if !converged && (scc.members.len() > 1 || scc.has_self_loop) {
+    fn join_scc_summary_semantically(
+        current: &mut CallableSummary,
+        next: &CallableSummary,
+    ) -> bool {
+        let mut semantic_change = false;
+        if next.widened_by_fuel && !current.widened_by_fuel {
+            current.widened_by_fuel = true;
+            semantic_change = true;
+        }
+        for ((origin, target), cond) in &next.edges {
+            match current.edges.get_mut(&(origin.clone(), target.clone())) {
+                Some(existing) => {
+                    let joined = existing.join(cond);
+                    if joined.labels != existing.labels
+                        || joined.sanitized_by != existing.sanitized_by
+                    {
+                        semantic_change = true;
+                    }
+                    if joined != *existing {
+                        *existing = joined;
+                    }
+                }
+                None => {
+                    current
+                        .edges
+                        .insert((origin.clone(), target.clone()), cond.clone());
+                    semantic_change = true;
+                }
+            }
+        }
+        widen_summary_if_huge(current);
+        semantic_change
+    }
+
+    let max_evals = if scc.members.len() > 8 {
+        limits.max_scc_fixpoint_iterations.clamp(1, 8)
+    } else {
+        limits.max_scc_fixpoint_iterations.max(1)
+    };
+    let hard_limit = limits.max_scc_fixpoint_iterations.max(1);
+    let mut eval_counts: DetMap<CallableId, u32> = DetMap::new();
+    let mut dirty: DetSet<CallableId> = member_set;
+    let mut hit_limit = false;
+
+    while let Some(cid) = dirty.pop_first() {
+        let cnt = eval_counts.entry(cid).or_insert(0);
+        if *cnt >= max_evals {
+            if let Some(summary) = local_summaries.get_mut(&cid) {
+                summary.widened_by_fuel = true;
+            }
+            if *cnt >= hard_limit {
+                hit_limit = true;
+            }
+            continue;
+        }
+        *cnt += 1;
+
+        let Some((path, ir)) = graph.callables.get(&cid) else {
+            continue;
+        };
+        let next_summary = eval_callable_cfg(
+            cid,
+            path,
+            ir,
+            graph,
+            lower_summaries,
+            &local_summaries,
+            limits,
+            skipped_files,
+            scc_seen_sinks.entry(cid).or_default(),
+        );
+        if let Some(current) = local_summaries.get_mut(&cid)
+            && join_scc_summary_semantically(current, &next_summary)
+            && let Some(callers) = reverse_callers.get(&cid)
+        {
+            for &caller in callers {
+                dirty.insert(caller);
+            }
+        }
+    }
+
+    if hit_limit {
         for cid in &scc.members {
             if let Some(summary) = local_summaries.get_mut(cid) {
                 summary.widened_by_fuel = true;
@@ -628,12 +710,121 @@ fn join_place_state(dst: &mut PlaceState, src: &PlaceState) -> bool {
     changed
 }
 
+const MAX_EXACT_PATHS_PER_LOCAL: usize = 32;
+const MAX_TOTAL_PATHS_PER_LOCAL: usize = 48;
+const MAX_SUMMARY_EDGES: usize = 128;
+
+fn first_field_prefix(path: &AccessPath) -> AccessPath {
+    let slice = path.as_slice();
+    if slice.is_empty() {
+        AccessPath::empty()
+    } else if slice[0] == Projection::Deref && slice.len() >= 2 {
+        AccessPath::from_projections([slice[0].clone(), slice[1].clone()])
+    } else {
+        AccessPath::from_projections([slice[0].clone()])
+    }
+}
+
+fn choose_widened_path(paths: &DetMap<AccessPath, PlaceState>, path: AccessPath) -> AccessPath {
+    if paths.len() < MAX_EXACT_PATHS_PER_LOCAL || paths.contains_key(&path) {
+        return path;
+    }
+    if !path.is_empty() {
+        let depth1 = first_field_prefix(&path);
+        if paths.contains_key(&depth1) || paths.len() < MAX_TOTAL_PATHS_PER_LOCAL {
+            return depth1;
+        }
+    }
+    AccessPath::empty()
+}
+
+fn collapse_summary_edges(summary: &mut CallableSummary, keep_first_field: bool) {
+    let collapse = |p: &AccessPath| -> AccessPath {
+        if keep_first_field {
+            first_field_prefix(p)
+        } else {
+            AccessPath::empty()
+        }
+    };
+    let old_edges = std::mem::take(&mut summary.edges);
+    let mut sink_dedup: DetMap<TransitiveSinkKey, (SummaryTarget, FlowCondition)> = DetMap::new();
+    for ((origin, target), cond) in old_edges {
+        let new_origin = match origin {
+            SummaryOrigin::Param(idx, p) => SummaryOrigin::Param(idx, collapse(&p)),
+            SummaryOrigin::Receiver(p) => SummaryOrigin::Receiver(collapse(&p)),
+            other => other,
+        };
+        let new_target = match target {
+            SummaryTarget::Return(p) => SummaryTarget::Return(collapse(&p)),
+            SummaryTarget::ArgMut(idx, p) => SummaryTarget::ArgMut(idx, collapse(&p)),
+            SummaryTarget::ReceiverMut(p) => SummaryTarget::ReceiverMut(collapse(&p)),
+            other => other,
+        };
+        // Filter self-subsumed identity mutations created by path collapse.
+        if let (SummaryOrigin::Param(oi, op), SummaryTarget::ArgMut(ti, tp)) =
+            (&new_origin, &new_target)
+            && oi == ti
+            && tp.as_slice().starts_with(op.as_slice())
+        {
+            continue;
+        }
+        if let (SummaryOrigin::Receiver(op), SummaryTarget::ReceiverMut(tp)) =
+            (&new_origin, &new_target)
+            && tp.as_slice().starts_with(op.as_slice())
+        {
+            continue;
+        }
+        if !matches!(new_origin, SummaryOrigin::Source(..))
+            && let SummaryTarget::Sink(model, slot, scid, sanc) = new_target
+        {
+            let key = (
+                new_origin.clone(),
+                model,
+                slot,
+                cond.labels,
+                cond.sanitized_by,
+            );
+            match sink_dedup.get_mut(&key) {
+                Some((best_target, best_cond)) => {
+                    let SummaryTarget::Sink(_, _, b_cid, b_anc) = *best_target else {
+                        unreachable!()
+                    };
+                    if (cond.hop_rank, scid, sanc) < (best_cond.hop_rank, b_cid, b_anc) {
+                        *best_target = new_target;
+                    }
+                    *best_cond = best_cond.join(&cond);
+                }
+                None => {
+                    sink_dedup.insert(key, (new_target, cond));
+                }
+            }
+            continue;
+        }
+        summary.insert_edge(new_origin, new_target, cond);
+    }
+    for ((orig, _, _, _, _), (targ, cond)) in sink_dedup {
+        summary.insert_edge(orig, targ, cond);
+    }
+}
+
+fn widen_summary_if_huge(summary: &mut CallableSummary) {
+    if summary.edges.len() <= MAX_SUMMARY_EDGES {
+        return;
+    }
+    summary.widened_by_fuel = true;
+    collapse_summary_edges(summary, true);
+    if summary.edges.len() > MAX_SUMMARY_EDGES {
+        collapse_summary_edges(summary, false);
+    }
+}
+
 fn join_env(dst: &mut Env, src: &Env) -> bool {
     let mut changed = false;
     for (&local, src_paths) in src {
         let dst_paths = dst.entry(local).or_default();
         for (path, state) in src_paths {
-            let entry = dst_paths.entry(path.clone()).or_default();
+            let target_path = choose_widened_path(dst_paths, path.clone());
+            let entry = dst_paths.entry(target_path).or_default();
             if join_place_state(entry, state) {
                 changed = true;
             }
@@ -662,6 +853,19 @@ fn project_origin(origin: &SummaryOrigin, rel: &AccessPath) -> SummaryOrigin {
     }
 }
 
+fn is_shadowed_prefix(
+    paths: &DetMap<AccessPath, PlaceState>,
+    prefix_path: &AccessPath,
+    query_path: &AccessPath,
+) -> bool {
+    let ps = prefix_path.as_slice();
+    let qs = query_path.as_slice();
+    paths.keys().any(|other| {
+        let os = other.as_slice();
+        os.len() > ps.len() && os.starts_with(ps) && qs.starts_with(os)
+    })
+}
+
 fn lookup_place(env: &Env, place: &Place) -> PlaceState {
     let Some(paths) = env.get(&place.local) else {
         return PlaceState::new();
@@ -676,7 +880,9 @@ fn lookup_place(env: &Env, place: &Place) -> PlaceState {
     for (path, state) in paths {
         if path == &place.path || path.as_slice().starts_with(place.path.as_slice()) {
             join_place_state(&mut result, state);
-        } else if let Some(rel) = place.path.strip_prefix(path) {
+        } else if let Some(rel) = place.path.strip_prefix(path)
+            && !is_shadowed_prefix(paths, path, &place.path)
+        {
             for (origin, cond) in state {
                 let projected_origin = project_origin(origin, &rel);
                 let mut single = PlaceState::new();
@@ -711,9 +917,9 @@ fn clear_place_subtree(env: &mut Env, place: &Place) {
 fn set_place(env: &mut Env, place: &Place, state: PlaceState) {
     clear_place_subtree(env, place);
     if !state.is_empty() {
-        env.entry(place.local)
-            .or_default()
-            .insert(place.path.clone(), state);
+        let paths = env.entry(place.local).or_default();
+        let target_path = choose_widened_path(paths, place.path.clone());
+        join_place_state(paths.entry(target_path).or_default(), &state);
     }
 }
 
@@ -721,12 +927,9 @@ fn join_into_place(env: &mut Env, place: &Place, state: &PlaceState) {
     if state.is_empty() {
         return;
     }
-    let entry = env
-        .entry(place.local)
-        .or_default()
-        .entry(place.path.clone())
-        .or_default();
-    join_place_state(entry, state);
+    let paths = env.entry(place.local).or_default();
+    let target_path = choose_widened_path(paths, place.path.clone());
+    join_place_state(paths.entry(target_path).or_default(), state);
 }
 
 fn copy_place_subtree(env: &mut Env, src: &Place, dst: &Place) {
@@ -746,7 +949,9 @@ fn copy_place_subtree(env: &mut Env, src: &Place, dst: &Place) {
         for (path, state) in paths {
             if let Some(rel) = path.strip_prefix(&src.path) {
                 collected.push((rel, state.clone()));
-            } else if let Some(rel) = src.path.strip_prefix(path) {
+            } else if let Some(rel) = src.path.strip_prefix(path)
+                && !is_shadowed_prefix(paths, path, &src.path)
+            {
                 let mut projected = PlaceState::new();
                 for (origin, cond) in state {
                     let mut single = PlaceState::new();
@@ -762,7 +967,8 @@ fn copy_place_subtree(env: &mut Env, src: &Place, dst: &Place) {
         let dst_paths = env.entry(dst.local).or_default();
         for (rel, st) in collected {
             if !st.is_empty() {
-                let target_path = dst.path.append(&rel);
+                let raw_target = dst.path.append(&rel);
+                let target_path = choose_widened_path(dst_paths, raw_target);
                 let entry = dst_paths.entry(target_path).or_default();
                 join_place_state(entry, &st);
             }
@@ -806,6 +1012,28 @@ fn is_higher_order_combinator(method: &str) -> bool {
     )
 }
 
+type TransitiveSinkKey = (SummaryOrigin, SinkModelId, u8, LabelBitSet, SanitizerBitSet);
+
+fn guard_target_in_env(env: &Env, place: &Place, aliases: &DetMap<LocalId, Place>) -> bool {
+    if env.contains_key(&place.local) {
+        return true;
+    }
+    let mut cur_local = place.local;
+    for _ in 0..2 {
+        let Some(base) = aliases.get(&cur_local) else {
+            break;
+        };
+        if env.contains_key(&base.local) {
+            return true;
+        }
+        if base.local == cur_local {
+            break;
+        }
+        cur_local = base.local;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_callable_cfg(
     cid: CallableId,
@@ -816,6 +1044,7 @@ fn eval_callable_cfg(
     scc_summaries: &DetMap<CallableId, CallableSummary>,
     limits: FuelLimits,
     skipped_files: &mut Vec<(RepoPath, SkipReason, String)>,
+    seen_transitive_sinks: &mut DetSet<TransitiveSinkKey>,
 ) -> CallableSummary {
     let mut summary = CallableSummary {
         callable_id: Some(cid),
@@ -909,13 +1138,17 @@ fn eval_callable_cfg(
     let mut block_out: DetMap<BlockId, Env> = DetMap::new();
     let mut closure_locals: DetMap<LocalId, (CallableId, AnchorOrdinal, bool)> = DetMap::new();
     let mut aliases: DetMap<LocalId, Place> = DetMap::new();
+    let mut in_place_mutated_locals: DetSet<LocalId> = DetSet::new();
     // Ascending `BlockId` order (`DetSet::pop_first`) evaluates `entry < then < else < join`
     // in topological order, avoiding exponential LIFO re-traversal on long `if` chains.
     let mut worklist: DetSet<BlockId> = DetSet::new();
     worklist.insert(entry_id);
+    let mut visited_blocks: DetSet<BlockId> = DetSet::new();
+    visited_blocks.insert(entry_id);
     let mut iterations: u32 = 0;
     let max_block_steps = limits
         .max_scc_fixpoint_iterations
+        .clamp(1, 16)
         .saturating_mul(u32::try_from(ir.blocks.len().max(1)).unwrap_or(1));
 
     while let Some(bid) = worklist.pop_first() {
@@ -943,16 +1176,18 @@ fn eval_callable_cfg(
                 &mut env,
                 &mut closure_locals,
                 &mut aliases,
+                &mut in_place_mutated_locals,
                 &mut summary,
                 &block_out,
+                seen_transitive_sinks,
             );
         }
 
         let mut enqueue = |succ_id: BlockId, succ_env: &Env| {
+            let first_visit = visited_blocks.insert(succ_id);
             let entry = block_in.entry(succ_id).or_default();
-            let was_empty = entry.is_empty();
             let changed = join_env(entry, succ_env);
-            if changed || was_empty {
+            if changed || first_visit {
                 worklist.insert(succ_id);
             }
         };
@@ -980,8 +1215,13 @@ fn eval_callable_cfg(
                 true_block,
                 false_block,
             } => {
-                if let GuardKind::Allowlist | GuardKind::Sanitized(_) = guard {
+                if matches!(guard, GuardKind::Allowlist | GuardKind::Sanitized(_))
+                    && guard_target_in_env(&env, place, &aliases)
+                {
                     let san_bit = match guard {
+                        GuardKind::Sanitized(id) if id.0 == SANITIZER_BOUNDS_CHECK_BIT => {
+                            (1u64 << SANITIZER_BOUNDS_CHECK_BIT) | (1u64 << SANITIZER_INT_PARSE_BIT)
+                        }
                         GuardKind::Sanitized(id) => 1u64.wrapping_shl(id.0 & 63),
                         GuardKind::Allowlist => u64::MAX,
                         _ => 0,
@@ -1016,7 +1256,13 @@ fn eval_callable_cfg(
                 }
             }
             Terminator::Return { value } => {
-                record_return_and_mutations(ir, &env, value.as_ref(), &mut summary);
+                record_return_and_mutations(
+                    ir,
+                    &env,
+                    value.as_ref(),
+                    &in_place_mutated_locals,
+                    &mut summary,
+                );
             }
             Terminator::UnwindReturn | Terminator::Unreachable => {}
         }
@@ -1026,6 +1272,7 @@ fn eval_callable_cfg(
         }
     }
 
+    widen_summary_if_huge(&mut summary);
     summary
 }
 
@@ -1036,6 +1283,25 @@ fn apply_sanitizer_bits(
     aliases: Option<&DetMap<LocalId, Place>>,
 ) {
     let apply_one = |env: &mut Env, target: &Place| {
+        if !target.path.is_empty() {
+            let has_exact_or_child = env.get(&target.local).is_some_and(|paths| {
+                paths
+                    .keys()
+                    .any(|p| p.as_slice().starts_with(target.path.as_slice()))
+            });
+            if !has_exact_or_child {
+                let mut materialized = lookup_place(env, target);
+                if !materialized.is_empty() {
+                    for cond in materialized.values_mut() {
+                        cond.sanitized_by = cond.sanitized_by.union(bits);
+                    }
+                    env.entry(target.local)
+                        .or_default()
+                        .insert(target.path.clone(), materialized);
+                    return;
+                }
+            }
+        }
         if let Some(paths) = env.get_mut(&target.local) {
             for (path, state) in paths.iter_mut() {
                 if path.as_slice().starts_with(target.path.as_slice()) {
@@ -1083,6 +1349,25 @@ fn mirror_mutation_to_aliases(
     }
 }
 
+fn mark_in_place_mutation(
+    mutated: &mut DetSet<LocalId>,
+    target_place: &Place,
+    aliases: &DetMap<LocalId, Place>,
+) {
+    mutated.insert(target_place.local);
+    let mut cur = target_place.local;
+    for _ in 0..2 {
+        let Some(base) = aliases.get(&cur) else {
+            break;
+        };
+        mutated.insert(base.local);
+        if base.local == cur {
+            break;
+        }
+        cur = base.local;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_stmt(
     cid: CallableId,
@@ -1096,8 +1381,10 @@ fn apply_stmt(
     env: &mut Env,
     closure_locals: &mut DetMap<LocalId, (CallableId, AnchorOrdinal, bool)>,
     aliases: &mut DetMap<LocalId, Place>,
+    in_place_mutated_locals: &mut DetSet<LocalId>,
     summary: &mut CallableSummary,
     block_out: &DetMap<BlockId, Env>,
+    seen_transitive_sinks: &mut DetSet<TransitiveSinkKey>,
 ) {
     match stmt {
         FlowStmt::Assign { dst, src } => {
@@ -1153,6 +1440,8 @@ fn apply_stmt(
                     && base.local != dst.local
                 {
                     aliases.insert(dst.local, base.clone());
+                } else if base.local != dst.local {
+                    aliases.insert(dst.local, projected);
                 } else {
                     aliases.remove(&dst.local);
                 }
@@ -1166,7 +1455,10 @@ fn apply_stmt(
         } => {
             let st = lookup_place(env, src);
             let target_place = base.with_projection(projection.clone());
-            if matches!(projection, Projection::Field(_) | Projection::IndexConst(_)) {
+            if matches!(
+                projection,
+                Projection::Field(_) | Projection::IndexConst(_) | Projection::Deref
+            ) {
                 set_place(env, &target_place, st.clone());
             } else {
                 join_into_place(env, &target_place, &st);
@@ -1302,6 +1594,7 @@ fn apply_stmt(
                                     single.insert(caller_origin, composed_cond);
                                     join_into_place(env, &p, &single);
                                     mirror_mutation_to_aliases(env, &p, &single, aliases);
+                                    mark_in_place_mutation(in_place_mutated_locals, &p, aliases);
                                 }
                             }
                             SummaryTarget::ReceiverMut(_) => {}
@@ -1344,6 +1637,7 @@ fn apply_stmt(
                 },
             );
             join_into_place(env, place, &st);
+            mirror_mutation_to_aliases(env, place, &st, aliases);
             apply_scalar_sanitization_if_needed(env, place, resolved_types);
         }
         FlowStmt::PropagatorAnchor { src, dst, .. } => {
@@ -1351,15 +1645,22 @@ fn apply_stmt(
             join_into_place(env, dst, &st);
             if !st.is_empty() {
                 mirror_mutation_to_aliases(env, dst, &st, aliases);
+                mark_in_place_mutation(in_place_mutated_locals, dst, aliases);
             }
             apply_scalar_sanitization_if_needed(env, dst, resolved_types);
         }
         FlowStmt::SanitizerAnchor {
             place,
             sanitizer_bits,
+            exact,
             ..
         } => {
-            apply_sanitizer_bits(env, place, SanitizerBitSet(*sanitizer_bits), Some(aliases));
+            apply_sanitizer_bits(
+                env,
+                place,
+                SanitizerBitSet(*sanitizer_bits),
+                if *exact { None } else { Some(aliases) },
+            );
         }
         FlowStmt::SinkAnchor {
             place,
@@ -1378,6 +1679,17 @@ fn apply_stmt(
             }
             let st = lookup_place(env, place);
             for (origin, cond) in st {
+                if !matches!(origin, SummaryOrigin::Source(..))
+                    && !seen_transitive_sinks.insert((
+                        origin.clone(),
+                        *model_id,
+                        *arg_slot,
+                        cond.labels,
+                        cond.sanitized_by,
+                    ))
+                {
+                    continue;
+                }
                 summary.insert_edge(
                     origin,
                     SummaryTarget::Sink(*model_id, *arg_slot, cid, *anchor),
@@ -1386,7 +1698,7 @@ fn apply_stmt(
             }
         }
         FlowStmt::Return { value } => {
-            record_return_and_mutations(ir, env, value.as_ref(), summary);
+            record_return_and_mutations(ir, env, value.as_ref(), in_place_mutated_locals, summary);
         }
         FlowStmt::CallStatic {
             dst,
@@ -1417,7 +1729,9 @@ fn apply_stmt(
                 limits,
                 env,
                 aliases,
+                in_place_mutated_locals,
                 summary,
+                seen_transitive_sinks,
             );
         }
         FlowStmt::CallVirtual {
@@ -1444,7 +1758,9 @@ fn apply_stmt(
                     limits,
                     env,
                     aliases,
+                    in_place_mutated_locals,
                     summary,
+                    seen_transitive_sinks,
                 );
                 return;
             }
@@ -1474,7 +1790,9 @@ fn apply_stmt(
                             limits,
                             env,
                             aliases,
+                            in_place_mutated_locals,
                             summary,
+                            seen_transitive_sinks,
                         );
                     }
                 }
@@ -1511,7 +1829,9 @@ fn apply_stmt(
                 limits,
                 env,
                 aliases,
+                in_place_mutated_locals,
                 summary,
+                seen_transitive_sinks,
             );
         }
     }
@@ -1530,10 +1850,31 @@ fn apply_call_resolution(
     limits: FuelLimits,
     env: &mut Env,
     aliases: &DetMap<LocalId, Place>,
+    in_place_mutated_locals: &mut DetSet<LocalId>,
     caller_summary: &mut CallableSummary,
+    seen_transitive_sinks: &mut DetSet<TransitiveSinkKey>,
 ) {
-    let arg_states: Vec<PlaceState> = args.iter().map(|a| eval_operand(env, a)).collect();
-    let recv_state = receiver.map(|r| lookup_place(env, r)).unwrap_or_default();
+    let arg_has_env: Vec<bool> = args
+        .iter()
+        .map(|a| matches!(a, Operand::Place(p) if env.contains_key(&p.local)))
+        .collect();
+    let recv_has_env = receiver.is_some_and(|r| env.contains_key(&r.local));
+    let arg_states: Vec<PlaceState> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if arg_has_env[i] {
+                eval_operand(env, a)
+            } else {
+                PlaceState::new()
+            }
+        })
+        .collect();
+    let recv_state = if recv_has_env {
+        receiver.map(|r| lookup_place(env, r)).unwrap_or_default()
+    } else {
+        PlaceState::new()
+    };
 
     match resolution {
         DispatchResolution::Targets(targets) => {
@@ -1548,15 +1889,21 @@ fn apply_call_resolution(
                 };
 
                 for ((origin, target), edge_cond) in &callee_sum.edges {
+                    if matches!(origin, SummaryOrigin::Source(..))
+                        && matches!(target, SummaryTarget::Sink(..))
+                    {
+                        continue;
+                    }
                     let composed_origin_states: PlaceState = match origin {
                         SummaryOrigin::Param(idx, origin_path) => {
+                            let i = usize::from(*idx);
+                            if !arg_has_env.get(i).copied().unwrap_or(false) {
+                                continue;
+                            }
                             if origin_path.is_empty() {
-                                arg_states
-                                    .get(usize::from(*idx))
-                                    .cloned()
-                                    .unwrap_or_default()
+                                arg_states.get(i).cloned().unwrap_or_default()
                             } else {
-                                match args.get(usize::from(*idx)) {
+                                match args.get(i) {
                                     Some(Operand::Place(arg_p)) => {
                                         lookup_place(env, &arg_p.with_path(origin_path))
                                     }
@@ -1565,6 +1912,9 @@ fn apply_call_resolution(
                             }
                         }
                         SummaryOrigin::Receiver(origin_path) => {
+                            if !recv_has_env {
+                                continue;
+                            }
                             if origin_path.is_empty() {
                                 recv_state.clone()
                             } else if let Some(recv_p) = receiver {
@@ -1591,6 +1941,9 @@ fn apply_call_resolution(
                             st
                         }
                     };
+                    if composed_origin_states.is_empty() {
+                        continue;
+                    }
 
                     for (caller_origin, caller_cond) in composed_origin_states {
                         let composed_cond = if matches!(origin, SummaryOrigin::Source(..)) {
@@ -1622,6 +1975,17 @@ fn apply_call_resolution(
                                 );
                             }
                             SummaryTarget::Sink(sink_model, slot, sink_cid, sink_anc) => {
+                                if !matches!(caller_origin, SummaryOrigin::Source(..))
+                                    && !seen_transitive_sinks.insert((
+                                        caller_origin.clone(),
+                                        *sink_model,
+                                        *slot,
+                                        composed_cond.labels,
+                                        composed_cond.sanitized_by,
+                                    ))
+                                {
+                                    continue;
+                                }
                                 caller_summary.insert_edge(
                                     caller_origin,
                                     SummaryTarget::Sink(*sink_model, *slot, *sink_cid, *sink_anc),
@@ -1653,6 +2017,9 @@ fn apply_call_resolution(
             for (p, single) in pending_muts {
                 join_into_place(env, &p, &single);
                 mirror_mutation_to_aliases(env, &p, &single, aliases);
+                if !single.is_empty() {
+                    mark_in_place_mutation(in_place_mutated_locals, &p, aliases);
+                }
             }
 
             if let Some(dst_place) = dst {
@@ -1684,6 +2051,7 @@ fn record_return_and_mutations(
     ir: &CallableIr,
     env: &Env,
     return_place: Option<&Place>,
+    in_place_mutated_locals: &DetSet<LocalId>,
     summary: &mut CallableSummary,
 ) {
     if let Some(ret_place) = return_place
@@ -1713,9 +2081,17 @@ fn record_return_and_mutations(
     if let Some(recv) = ir.receiver_local
         && let Some(paths) = env.get(&recv)
     {
+        let recv_mutated = in_place_mutated_locals.contains(&recv);
         for (path, st) in paths {
-            if !path.is_empty() {
+            if !path.is_empty() || recv_mutated {
                 for (origin, cond) in st {
+                    if matches!(
+                        origin,
+                        SummaryOrigin::Receiver(orig_path)
+                            if path.as_slice().starts_with(orig_path.as_slice())
+                    ) {
+                        continue;
+                    }
                     summary.insert_edge(
                         origin.clone(),
                         SummaryTarget::ReceiverMut(path.clone()),
@@ -1728,15 +2104,22 @@ fn record_return_and_mutations(
 
     for (idx, param_local) in ir.params.iter().enumerate() {
         if let Some(paths) = env.get(param_local) {
+            let idx_u16 = u16::try_from(idx).unwrap_or(u16::MAX);
+            let param_mutated = in_place_mutated_locals.contains(param_local);
             for (path, st) in paths {
-                if !path.is_empty() {
+                if !path.is_empty() || param_mutated {
                     for (origin, cond) in st {
+                        if matches!(
+                            origin,
+                            SummaryOrigin::Param(orig_idx, orig_path)
+                                if *orig_idx == idx_u16
+                                    && path.as_slice().starts_with(orig_path.as_slice())
+                        ) {
+                            continue;
+                        }
                         summary.insert_edge(
                             origin.clone(),
-                            SummaryTarget::ArgMut(
-                                u16::try_from(idx).unwrap_or(u16::MAX),
-                                path.clone(),
-                            ),
+                            SummaryTarget::ArgMut(idx_u16, path.clone()),
                             cond.clone(),
                         );
                     }

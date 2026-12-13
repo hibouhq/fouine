@@ -305,7 +305,9 @@ fn language_matches_domain(domain: &str, langs: &[LanguageId]) -> bool {
         "CS" => langs == [LanguageId::CSharp],
         "KT" => langs == [LanguageId::Kotlin],
         "PHP" => langs == [LanguageId::Php],
-        "CPP" => langs == [LanguageId::Cpp],
+        "CPP" => langs
+            .iter()
+            .all(|l| matches!(l, LanguageId::Cpp | LanguageId::C)),
         "RB" => langs == [LanguageId::Ruby],
         "K8S" => langs
             .iter()

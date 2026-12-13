@@ -76,6 +76,13 @@ fn default_bundle_version() -> String {
     fouine_core::ENGINE_VERSION.into()
 }
 
+#[derive(Clone, Debug, Default)]
+struct TopLevelRegexIndex {
+    has_cst_or_dynamic_taint: bool,
+    by_lang: DetMap<LanguageId, Vec<(usize, regex::Regex)>>,
+    any_lang: Vec<(usize, regex::Regex)>,
+}
+
 /// Compiled binary `.rpack` bundle (`ADR-007 §1`, `ADR-014`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompiledRulePack {
@@ -104,6 +111,8 @@ pub struct CompiledRulePack {
     secret_matcher: OnceLock<SecretMatcher>,
     #[serde(skip)]
     known_ids_cache: OnceLock<DetSet<String>>,
+    #[serde(skip)]
+    top_level_regex_cache: OnceLock<TopLevelRegexIndex>,
 }
 
 impl PartialEq for CompiledRulePack {
@@ -285,9 +294,11 @@ impl CompiledRulePack {
             prefilters: OnceLock::new(),
             secret_matcher: OnceLock::new(),
             known_ids_cache: OnceLock::new(),
+            top_level_regex_cache: OnceLock::new(),
         };
         let _ = pack.ensure_prefilters();
         let _ = pack.ensure_secret_matcher();
+        let _ = pack.ensure_top_level_regex_index();
         pack
     }
 
@@ -561,6 +572,7 @@ impl CompiledRulePack {
         let pack: Self = serde_json::from_slice(&payload)?;
         let _ = pack.ensure_prefilters();
         let _ = pack.ensure_secret_matcher();
+        let _ = pack.ensure_top_level_regex_index();
         Ok(pack)
     }
 
@@ -590,6 +602,7 @@ impl CompiledRulePack {
                 LanguageId::CSharp,
                 LanguageId::Kotlin,
                 LanguageId::Php,
+                LanguageId::C,
                 LanguageId::Cpp,
                 LanguageId::Ruby,
                 LanguageId::Helm,
@@ -645,7 +658,7 @@ impl CompiledRulePack {
     ) -> bool {
         let has_matching_rule = self.rules.iter().any(|r| {
             (r.rule_clause.is_some() || r.dynamic_taint.is_some())
-                && r.languages.contains(&lang)
+                && LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
                 && rel_path.is_none_or(|p| r.matches_path(p))
         });
         if !has_matching_rule {
@@ -654,37 +667,44 @@ impl CompiledRulePack {
         if disable_prefilter {
             return true;
         }
-        let Some(pf) = self.ensure_prefilters().get(&lang) else {
-            return false;
-        };
-        let cands = pf.candidate_rules(source.as_bytes());
+        let cands = self.candidate_rule_set_for_path(lang, rel_path, source, false);
         if cands.is_empty() {
             return false;
         }
         self.rules.iter().any(|r| {
             (r.rule_clause.is_some() || r.dynamic_taint.is_some())
-                && r.languages.contains(&lang)
+                && LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
                 && cands.contains(&r.id)
                 && rel_path.is_none_or(|p| r.matches_path(p))
         })
     }
 
-    fn candidate_rule_set(
+    fn candidate_rule_set_for_path(
         &self,
         lang: LanguageId,
+        rel_path: Option<&str>,
         source: &str,
         disable_prefilter: bool,
     ) -> DetSet<RuleId> {
         if disable_prefilter {
             self.rules
                 .iter()
-                .filter(|r| r.languages.contains(&lang))
+                .filter(|r| LanguageId::rule_matches_unit(&r.languages, lang, rel_path))
                 .map(|r| r.id.clone())
                 .collect()
-        } else if let Some(prefilter) = self.ensure_prefilters().get(&lang) {
-            prefilter.candidate_rules(source.as_bytes())
         } else {
-            DetSet::new()
+            let pfs = self.ensure_prefilters();
+            let mut out = pfs
+                .get(&lang)
+                .map(|pf| pf.candidate_rules(source.as_bytes()))
+                .unwrap_or_default();
+            if lang == LanguageId::C
+                && LanguageId::is_c_header_path(rel_path)
+                && let Some(cpp_pf) = pfs.get(&LanguageId::Cpp)
+            {
+                out.extend(cpp_pf.candidate_rules(source.as_bytes()));
+            }
+            out
         }
     }
 
@@ -697,11 +717,14 @@ impl CompiledRulePack {
         source: &str,
         disable_prefilter: bool,
     ) -> Vec<CstMatch> {
-        let candidates = self.candidate_rule_set(lang, source, disable_prefilter);
+        let candidates = self.candidate_rule_set_for_path(lang, None, source, disable_prefilter);
         let active: Vec<(RuleId, RuleClause)> = self
             .rules
             .iter()
-            .filter(|r| r.languages.contains(&lang) && candidates.contains(&r.id))
+            .filter(|r| {
+                LanguageId::rule_matches_unit(&r.languages, lang, None)
+                    && candidates.contains(&r.id)
+            })
             .filter_map(|r| r.rule_clause.clone().map(|c| (r.id.clone(), c)))
             .collect();
 
@@ -718,7 +741,8 @@ impl CompiledRulePack {
         source: &str,
         disable_prefilter: bool,
     ) -> Vec<CstMatch> {
-        let candidates = self.candidate_rule_set(lang, source, disable_prefilter);
+        let candidates =
+            self.candidate_rule_set_for_path(lang, rel_path, source, disable_prefilter);
         if candidates.is_empty() {
             return Vec::new();
         }
@@ -726,7 +750,7 @@ impl CompiledRulePack {
         let mut active_cst: Vec<(RuleId, RuleClause)> = Vec::new();
         let mut active_dt: Vec<&CompiledRule> = Vec::new();
         for r in &self.rules {
-            if !r.languages.contains(&lang)
+            if !LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
                 || !candidates.contains(&r.id)
                 || !rel_path.is_none_or(|p| r.matches_path(p))
             {
@@ -753,6 +777,49 @@ impl CompiledRulePack {
         out
     }
 
+    fn ensure_top_level_regex_index(&self) -> &TopLevelRegexIndex {
+        self.top_level_regex_cache.get_or_init(|| {
+            let mut has_cst_or_dynamic_taint = false;
+            let mut by_lang: DetMap<LanguageId, Vec<(usize, regex::Regex)>> = DetMap::new();
+            let mut any_lang: Vec<(usize, regex::Regex)> = Vec::new();
+            for (idx, r) in self.rules.iter().enumerate() {
+                if r.rule_clause.is_some() || r.dynamic_taint.is_some() {
+                    has_cst_or_dynamic_taint = true;
+                    continue;
+                }
+                let Some(ref pat) = r.regex_pattern else {
+                    continue;
+                };
+                let Ok(re) = regex::Regex::new(pat) else {
+                    continue;
+                };
+                if r.languages.is_empty() {
+                    any_lang.push((idx, re));
+                } else {
+                    for &lang in &r.languages {
+                        by_lang.entry(lang).or_default().push((idx, re.clone()));
+                    }
+                }
+            }
+            TopLevelRegexIndex {
+                has_cst_or_dynamic_taint,
+                by_lang,
+                any_lang,
+            }
+        })
+    }
+
+    #[inline]
+    pub fn has_cst_or_dynamic_taint_rules(&self) -> bool {
+        self.ensure_top_level_regex_index().has_cst_or_dynamic_taint
+    }
+
+    #[inline]
+    pub fn has_top_level_regex_rules(&self) -> bool {
+        let idx = self.ensure_top_level_regex_index();
+        !idx.by_lang.is_empty() || !idx.any_lang.is_empty()
+    }
+
     /// Evaluates standalone top-level `pattern-regex` rules (rules with `regex_pattern.is_some()`
     /// and no CST `rule_clause` / `dynamic_taint`) directly on `source` without `tree-sitter`.
     pub fn match_top_level_regex_rules(
@@ -761,29 +828,42 @@ impl CompiledRulePack {
         rel_path: Option<&str>,
         source: &str,
     ) -> Vec<CstMatch> {
+        let idx = self.ensure_top_level_regex_index();
+        if idx.by_lang.is_empty() && idx.any_lang.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for r in &self.rules {
-            if r.rule_clause.is_some()
-                || r.dynamic_taint.is_some()
-                || !r.languages.contains(&lang)
-                || !rel_path.is_none_or(|p| r.matches_path(p))
-            {
-                continue;
+        let mut seen_rule_indices = DetSet::new();
+        let mut eval_bucket = |bucket: &[(usize, regex::Regex)]| {
+            for (rule_idx, re) in bucket {
+                if !seen_rule_indices.insert(*rule_idx) {
+                    continue;
+                }
+                let r = &self.rules[*rule_idx];
+                if !rel_path.is_none_or(|p| r.matches_path(p)) {
+                    continue;
+                }
+                for m in re.find_iter(source) {
+                    out.push(CstMatch {
+                        rule_id: r.id.clone(),
+                        span: fouine_ir::SourceSpan::new(m.start() as u32, m.end() as u32),
+                        normalized_match: m.as_str().trim().to_string(),
+                        bindings: DetMap::new(),
+                    });
+                }
             }
-            let Some(ref pat) = r.regex_pattern else {
-                continue;
-            };
-            let Ok(re) = regex::Regex::new(pat) else {
-                continue;
-            };
-            for m in re.find_iter(source) {
-                out.push(CstMatch {
-                    rule_id: r.id.clone(),
-                    span: fouine_ir::SourceSpan::new(m.start() as u32, m.end() as u32),
-                    normalized_match: m.as_str().trim().to_string(),
-                    bindings: DetMap::new(),
-                });
-            }
+        };
+        if !idx.any_lang.is_empty() {
+            eval_bucket(&idx.any_lang);
+        }
+        if let Some(bucket) = idx.by_lang.get(&lang) {
+            eval_bucket(bucket);
+        }
+        if lang == LanguageId::C
+            && LanguageId::is_c_header_path(rel_path)
+            && let Some(bucket) = idx.by_lang.get(&LanguageId::Cpp)
+        {
+            eval_bucket(bucket);
         }
         out
     }
@@ -811,12 +891,12 @@ impl CompiledRulePack {
         lang: LanguageId,
         source: &str,
     ) -> Vec<CstMatch> {
-        let candidates = self.candidate_rule_set(lang, source, false);
+        let candidates = self.candidate_rule_set_for_path(lang, None, source, false);
         let active_dt: Vec<&CompiledRule> = self
             .rules
             .iter()
             .filter(|r| {
-                r.languages.contains(&lang)
+                LanguageId::rule_matches_unit(&r.languages, lang, None)
                     && r.dynamic_taint.is_some()
                     && candidates.contains(&r.id)
             })
@@ -2536,7 +2616,8 @@ fn extract_languages(val: Option<&serde_json::Value>, kind: Option<&str>) -> Vec
                     "cs" | "csharp" | "c#" => LanguageId::CSharp,
                     "kt" | "kts" | "kotlin" => LanguageId::Kotlin,
                     "php" => LanguageId::Php,
-                    "c" | "cc" | "cpp" | "cxx" | "c++" => LanguageId::Cpp,
+                    "c" => LanguageId::C,
+                    "cc" | "cpp" | "cxx" | "c++" => LanguageId::Cpp,
                     "rb" | "ruby" => LanguageId::Ruby,
                     "helm" => LanguageId::Helm,
                     "k8s" | "kubernetes" | "yaml" => LanguageId::Kubernetes,
@@ -2628,7 +2709,7 @@ pub fn run_search_rules(
     let candidates: DetSet<RuleId> = if disable_prefilter {
         pack.rules
             .iter()
-            .filter(|r| r.languages.contains(&lang))
+            .filter(|r| LanguageId::rule_matches_unit(&r.languages, lang, None))
             .map(|r| r.id.clone())
             .collect()
     } else {
@@ -2637,7 +2718,9 @@ pub fn run_search_rules(
 
     let mut matches = Vec::new();
     for rule in &pack.rules {
-        if !rule.languages.contains(&lang) || !candidates.contains(&rule.id) {
+        if !LanguageId::rule_matches_unit(&rule.languages, lang, None)
+            || !candidates.contains(&rule.id)
+        {
             continue;
         }
         if let Some(ref pat) = rule.regex_pattern
