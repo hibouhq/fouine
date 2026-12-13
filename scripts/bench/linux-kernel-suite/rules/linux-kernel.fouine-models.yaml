@@ -1,0 +1,97 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: linux-kernel-c
+languages: [c]
+
+param_sources:
+  - category: user-ptr
+    param_raw_contains: ["__user"]
+
+sources:
+  - category: user-data
+    call_equals:
+      - copy_from_user
+      - __copy_from_user
+      - _copy_from_user
+      - get_user
+      - __get_user
+      - copy_struct_from_user
+    out_arg: 0
+  - category: user-data
+    call_equals:
+      - memdup_user
+      - memdup_user_nul
+      - vmemdup_user
+      - strndup_user
+      - nlmsg_data
+      - nla_data
+      - skb_network_header
+      - skb_transport_header
+
+sanitizers:
+  - category: bounds-check
+    call_equals:
+      - min
+      - min3
+      - clamp
+      - clamp_val
+      - array_size
+      - size_mul
+      - size_add
+      - check_mul_overflow
+      - check_add_overflow
+      - nla_len
+      - nla_ok
+      - access_ok
+  - category: bounds-check
+    call_equals: [min_t, clamp_t]
+    arg_slot: 1
+
+propagators:
+  - call_equals: [memcpy, memmove, __memcpy, strncpy, strlcpy, strscpy, strcpy]
+    from_arg: 1
+    to_arg: 0
+  - call_equals: [sprintf]
+    from_arg: 1
+    to_arg: 0
+  - call_equals: [sprintf]
+    from_arg: 2
+    to_arg: 0
+  - call_equals: [snprintf, scnprintf]
+    from_arg: 2
+    to_arg: 0
+  - call_equals: [snprintf, scnprintf]
+    from_arg: 3
+    to_arg: 0
+  - call_equals: [kasprintf]
+    from_arg: 1
+  - call_equals: [kasprintf]
+    from_arg: 2
+
+sinks:
+  - category: raw-user-deref
+    call_equals: [__ptr_deref]
+    arg_slot: 0
+    exact_place: true
+  - category: raw-user-deref
+    call_equals: [memcpy, memmove, memset, strcpy, kfree]
+    arg_slot: 0
+    exact_place: true
+  - category: alloc-size
+    call_equals: [kmalloc, kzalloc, kmalloc_array, kcalloc, kvmalloc, kvzalloc, vmalloc, vzalloc]
+    arg_slot: 0
+  - category: alloc-size
+    call_equals: [kmalloc_array, kcalloc]
+    arg_slot: 1
+  - category: memcpy-len
+    call_equals: [memcpy, memmove, __memcpy]
+    arg_slot: 2
+  - category: cmd-exec
+    call_equals: [call_usermodehelper, call_usermodehelper_setup, call_usermodehelper_exec]
+    scan_all_args: true
+  - category: fmt-str
+    call_equals: [printk, _printk, pr_err, pr_warn, pr_info, kasprintf]
+    arg_slot: 0
+  - category: fmt-str
+    call_equals: [dev_err, dev_warn, dev_info, seq_printf]
+    arg_slot: 1

@@ -1,0 +1,264 @@
+rules:
+  # --- Track A: Structural C Kernel Checks (Coccinelle / weggli / OpenGrep parity) ---
+  - id: is-err-ptr-err-mismatch
+    languages: [c]
+    severity: ERROR
+    message: IS_ERR() checked on one pointer while PTR_ERR() dereferences another (CWE-476).
+    metadata:
+      cwe: ["CWE-476"]
+    pattern-either:
+      - patterns:
+          - pattern: if (IS_ERR($X)) return PTR_ERR($Y);
+          - pattern-not: if (IS_ERR($X)) return PTR_ERR($X);
+      - patterns:
+          - pattern: if (IS_ERR($X)) return dev_err_probe($D, PTR_ERR($Y), ...);
+          - pattern-not: if (IS_ERR($X)) return dev_err_probe($D, PTR_ERR($X), ...);
+      - patterns:
+          - pattern: |
+              if (IS_ERR($X)) {
+                  ...
+                  return PTR_ERR($Y);
+              }
+          - pattern-not: |
+              if (IS_ERR($X)) {
+                  ...
+                  return PTR_ERR($X);
+              }
+          - pattern-not: |
+              if (IS_ERR($X)) {
+                  ...
+                  $Y = ...;
+                  ...
+                  return PTR_ERR($Y);
+              }
+      - patterns:
+          - pattern: |
+              if (IS_ERR($X)) {
+                  ...
+                  return dev_err_probe($D, PTR_ERR($Y), ...);
+              }
+          - pattern-not: |
+              if (IS_ERR($X)) {
+                  ...
+                  return dev_err_probe($D, PTR_ERR($X), ...);
+              }
+          - pattern-not: |
+              if (IS_ERR($X)) {
+                  ...
+                  $Y = ...;
+                  ...
+                  return dev_err_probe($D, PTR_ERR($Y), ...);
+              }
+
+  - id: sizeof-pointer-alloc
+    languages: [c]
+    severity: ERROR
+    message: Allocation passes sizeof(ptr) instead of sizeof(*ptr), under-allocating heap buffer (CWE-467).
+    metadata:
+      cwe: ["CWE-467"]
+    pattern-either:
+      - pattern: $P = kmalloc(sizeof($P), $G)
+      - pattern: $P = kzalloc(sizeof($P), $G)
+      - pattern: $P = kvmalloc(sizeof($P), $G)
+      - pattern: $P = kvzalloc(sizeof($P), $G)
+      - pattern: $P = devm_kmalloc($D, sizeof($P), $G)
+      - pattern: $P = devm_kzalloc($D, sizeof($P), $G)
+
+  - id: double-kfree
+    languages: [c]
+    severity: ERROR
+    message: Pointer freed twice via kfree() without reassignment (CWE-415).
+    metadata:
+      cwe: ["CWE-415"]
+    patterns:
+      - pattern: |
+          {
+              ...
+              kfree($P);
+              ...
+              kfree($P);
+              ...
+          }
+      - pattern-not: |
+          {
+              ...
+              kfree($P);
+              ...
+              $P = $VAL;
+              ...
+              kfree($P);
+              ...
+          }
+      - pattern-not: |
+          {
+              ...
+              kfree($P);
+              ...
+              return ...;
+              ...
+              kfree($P);
+              ...
+          }
+
+  - id: deref-before-null-check
+    languages: [c]
+    severity: WARNING
+    message: Pointer dereferenced before NULL check (CWE-476).
+    metadata:
+      cwe: ["CWE-476"]
+    pattern-either:
+      - patterns:
+          - pattern: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  if (!$P)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  if (!$P)
+                      ...
+                  ...
+                  $T $V = $P->$F;
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  spin_unlock(...);
+                  ...
+                  if (!$P)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  mutex_unlock(...);
+                  ...
+                  if (!$P)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  $P = $NEW;
+                  ...
+                  if (!$P)
+                      ...
+                  ...
+              }
+      - patterns:
+          - pattern: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  if ($P == NULL)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  if ($P == NULL)
+                      ...
+                  ...
+                  $T $V = $P->$F;
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  spin_unlock(...);
+                  ...
+                  if ($P == NULL)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  mutex_unlock(...);
+                  ...
+                  if ($P == NULL)
+                      ...
+                  ...
+              }
+          - pattern-not: |
+              {
+                  ...
+                  $T $V = $P->$F;
+                  ...
+                  $P = $NEW;
+                  ...
+                  if ($P == NULL)
+                      ...
+                  ...
+              }
+
+  - id: strncmp-untrusted-len
+    languages: [c]
+    severity: WARNING
+    message: strncmp() bounded by strlen() of the input string rather than the literal (CWE-125).
+    metadata:
+      cwe: ["CWE-125"]
+    pattern: strncmp($INPUT, $LIT, strlen($INPUT))
+
+  - id: unchecked-copy-from-user
+    languages: [c]
+    severity: WARNING
+    message: Return value of copy_from_user() is ignored (CWE-252).
+    metadata:
+      cwe: ["CWE-252"]
+    patterns:
+      - pattern: copy_from_user($DST, $SRC, $N);
+      - pattern-inside: |
+          {
+              ...
+          }
+      - pattern-not-inside: |
+          if (...)
+              ...
+      - pattern-not-inside: |
+          if (...) {
+              ...
+          }
+      - pattern-not: $RET = copy_from_user($DST, $SRC, $N);
+      - pattern-not: return copy_from_user($DST, $SRC, $N);
+
+  # --- Track C: Polyglot Kernel Tree Rules (Rust-for-Linux + Python build scripts) ---
+  - id: rust-transmute-audit
+    languages: [rust]
+    severity: WARNING
+    message: Unchecked std::mem::transmute in Rust code (CWE-704).
+    metadata:
+      cwe: ["CWE-704"]
+    pattern-regex: '\b(?:core::mem::|std::mem::)?transmute\b'
+
+  - id: python-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: Python kernel helper invokes subprocess with shell=True (CWE-78).
+    metadata:
+      cwe: ["CWE-78"]
+    pattern-either:
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: os.system($CMD)

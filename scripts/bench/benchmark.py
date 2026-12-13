@@ -850,7 +850,7 @@ def main() -> int:
         raise FileNotFoundError("Opengrep binary not found. Pass --opengrep-bin or --auto-install-opengrep.")
 
     strip_dirs = [d.strip() for d in args.strip_dirs.split(",") if d.strip()]
-    exclude_tests = ("opengrep" in scanners) and (not args.include_tests)
+    exclude_tests = (("opengrep" in scanners) or any(s.startswith("opengrep=") for s in args.baseline_sarif)) and (not args.include_tests)
     target_dir, target_meta, cleanup_target = prepare_target(
         args.target,
         args.ref,

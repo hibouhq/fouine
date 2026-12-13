@@ -1,0 +1,54 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  # --- Track B: Cross-File Kernel FlowIR Taint Rules ---
+  - kind: TaintRule
+    id: kernel/user-pointer-raw-deref
+    languages: [c]
+    cwe: [CWE-822]
+    severity: ERROR
+    message: Userspace __user pointer flows into direct kernel dereference without copy_from_user() (CWE-822).
+    sources: [user-ptr]
+    sinks: [raw-user-deref]
+    sanitizers: [int-parse]
+
+  - kind: TaintRule
+    id: kernel/user-unbounded-alloc
+    languages: [c]
+    cwe: [CWE-789]
+    severity: ERROR
+    message: Unbounded user-controlled length flows into kernel memory allocator (CWE-789).
+    sources: [user-data]
+    sinks: [alloc-size]
+    sanitizers: [bounds-check]
+
+  - kind: TaintRule
+    id: kernel/user-unbounded-memcpy
+    languages: [c]
+    cwe: [CWE-120]
+    severity: ERROR
+    message: Unbounded user-controlled length flows into kernel memcpy()/memmove() (CWE-120).
+    sources: [user-data]
+    sinks: [memcpy-len]
+    sanitizers: [bounds-check]
+
+  - kind: TaintRule
+    id: kernel/user-usermodehelper-exec
+    languages: [c]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: Untrusted user data flows into call_usermodehelper() execution (CWE-78).
+    sources: [user-data, user-ptr]
+    sinks: [cmd-exec]
+    sanitizers: [cmd-allowlist, int-parse]
+
+  - kind: TaintRule
+    id: kernel/user-format-string
+    languages: [c]
+    cwe: [CWE-134]
+    severity: ERROR
+    message: User-controlled string flows into kernel format string argument (CWE-134).
+    sources: [user-data, user-ptr]
+    sinks: [fmt-str]
+    sanitizers: [int-parse]
+

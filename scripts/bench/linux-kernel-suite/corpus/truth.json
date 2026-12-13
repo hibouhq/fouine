@@ -1,0 +1,162 @@
+{
+  "true_positives": [
+    {
+      "path": "drv_helper.c",
+      "line": 6,
+      "cwe": 822,
+      "id": "tp_cross_file_user_deref",
+      "spans": [
+        { "path": "drv_helper.c", "start_line": 3, "end_line": 8 },
+        { "path": "drv_ioctl.c", "start_line": 3, "end_line": 7 }
+      ]
+    },
+    {
+      "path": "drv_helper.c",
+      "line": 13,
+      "cwe": 789,
+      "id": "tp_unbounded_alloc",
+      "spans": [
+        { "path": "drv_helper.c", "start_line": 10, "end_line": 14 },
+        { "path": "drv_ioctl.c", "start_line": 9, "end_line": 17 }
+      ]
+    },
+    {
+      "path": "drv_helper.c",
+      "line": 19,
+      "cwe": 120,
+      "id": "tp_unbounded_memcpy",
+      "spans": [
+        { "path": "drv_helper.c", "start_line": 16, "end_line": 20 },
+        { "path": "drv_ioctl.c", "start_line": 45, "end_line": 53 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 58,
+      "cwe": 476,
+      "id": "tp_is_err_mismatch",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 55, "end_line": 60 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 72,
+      "cwe": 467,
+      "id": "tp_sizeof_ptr",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 69, "end_line": 74 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 84,
+      "cwe": 415,
+      "id": "tp_double_kfree",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 83, "end_line": 91 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 108,
+      "cwe": 134,
+      "id": "tp_user_fmt",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 103, "end_line": 109 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 119,
+      "cwe": 78,
+      "id": "tp_usermodehelper",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 111, "end_line": 120 }
+      ]
+    },
+    {
+      "path": "arm64_vendor_drv.c",
+      "line": 9,
+      "cwe": 789,
+      "id": "tp_arm64_unbounded_alloc",
+      "spans": [
+        { "path": "arm64_vendor_drv.c", "start_line": 4, "end_line": 12 }
+      ]
+    },
+    {
+      "path": "arm64_vendor_drv.c",
+      "line": 17,
+      "cwe": 467,
+      "id": "tp_arm64_sizeof_ptr",
+      "spans": [
+        { "path": "arm64_vendor_drv.c", "start_line": 14, "end_line": 19 }
+      ]
+    },
+    {
+      "path": "rust_drv.rs",
+      "line": 2,
+      "cwe": 704,
+      "id": "tp_rust_transmute",
+      "spans": [
+        { "path": "rust_drv.rs", "start_line": 1, "end_line": 3 }
+      ]
+    },
+    {
+      "path": "scripts_helper.py",
+      "line": 4,
+      "cwe": 78,
+      "id": "tp_py_shell_exec",
+      "spans": [
+        { "path": "scripts_helper.py", "start_line": 3, "end_line": 4 }
+      ]
+    }
+  ],
+  "false_positives": [
+    {
+      "path": "drv_ioctl.c",
+      "line": 27,
+      "cwe": 789,
+      "id": "tn_bounded_alloc",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 19, "end_line": 32 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 40,
+      "cwe": 789,
+      "id": "tn_min_t_alloc",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 34, "end_line": 43 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 65,
+      "cwe": 476,
+      "id": "tn_is_err_match",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 62, "end_line": 67 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 79,
+      "cwe": 467,
+      "id": "tn_sizeof_deref",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 76, "end_line": 81 }
+      ]
+    },
+    {
+      "path": "drv_ioctl.c",
+      "line": 100,
+      "cwe": 415,
+      "id": "tn_reassigned_kfree",
+      "spans": [
+        { "path": "drv_ioctl.c", "start_line": 93, "end_line": 101 }
+      ]
+    }
+  ]
+}
