@@ -3,7 +3,7 @@
 **Fast, deterministic SAST, Infrastructure-as-Code, and secret scanner in Rust — with a shared cross-file cache for CI, local pre-push, and live IDEs.**
 
 [![License: MPL-2.0](https://img.shields.io/badge/engine_license-MPL--2.0-blue)](LICENSE)
-[![Rules: Apache-2.0](https://img.shields.io/badge/rules_license-Apache--2.0-blue)](rules/LICENSE)
+[![Rules: Apache-2.0 AND MIT](https://img.shields.io/badge/rules_license-Apache--2.0_AND_MIT-blue)](THIRD_PARTY_NOTICES.md)
 [![Status: Alpha](https://img.shields.io/badge/status-alpha_implemented-brightgreen)](docs/adr/README.md)
 [![Built with Rust](https://img.shields.io/badge/built_with-Rust-dea584)](docs/adr/002-workspace-architecture-and-determinism.md)
 
@@ -113,19 +113,20 @@ fouine rules push artifactory.corp.internal/sec-oci/acme-rules:0.4.1 acme.rpack
 fouine rules verify ./my-rules
 ```
 
-### Benchmark & compare against other scanners (`fouine bench`)
+### Compare with other open-source scanners (`fouine bench`)
 
-When migrating from GitHub CodeQL (GHAS), SonarQube, Veracode, OpenGrep, or SpotBugs, compare findings offline inside your own environment by CWE family and enclosing function:
+Compare findings offline inside your own environment by CWE family and enclosing function. Baselines are SARIF 2.1.0 files:
 
 ```sh
 fouine bench compare \
   --candidate fouine.sarif \
-  --baseline codeql=codeql.sarif \
-  --baseline sonar=sonar-issues.json \
-  --baseline veracode=veracode-detailed.xml \
+  --baseline opengrep=opengrep.sarif \
+  --baseline spotbugs=spotbugs.sarif \
   --source-root . \
   --out-dir ./bench-report
 ```
+
+`fouine bench` knows a list of open-source scanners whose licence allows comparing and publishing results. For any other name it prints a licensing notice; see [`docs/LICENSING-NOTES.md`](docs/LICENSING-NOTES.md).
 
 ---
 
@@ -174,6 +175,8 @@ Offline and air-gapped environments can also point `fouine` at a local `file://`
 ## License
 
 - **Engine, CLI, Worker, and LSP (`crates/*`):** [Mozilla Public License 2.0 (`MPL-2.0`)](LICENSE).
-- **Rules, Framework Taint Models, and Fixtures ([`rules/`](rules/README.md)):** [Apache License 2.0 (`Apache-2.0`)](rules/LICENSE).
+- **Rules, Framework Taint Models, and Fixtures ([`rules/`](rules/README.md)):** [Apache License 2.0 (`Apache-2.0`)](rules/LICENSE), except the secret detector catalogue.
+- **Secret detector catalogue ([`rules/secrets/H-SEC-catalog.yaml`](rules/secrets/H-SEC-catalog.yaml)):** `Apache-2.0 AND MIT`. It is converted from Kingfisher, Betterleaks and OSV-SCALIBR rules; their notices are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and must travel with any copy of the binary, the rules or a compiled `.rpack`.
+- **Comparing with other tools:** read [`docs/LICENSING-NOTES.md`](docs/LICENSING-NOTES.md) before running or publishing a comparison.
 
 There is **no open-core tier**: cross-file taint, IaC graph analysis, distributed workers, remote caching, and IDE integration are all open source.

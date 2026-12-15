@@ -1,38 +1,36 @@
-# ADR-012: Multi-scanner differential benchmarking and shadow migration (`fouine bench` vs. CodeQL, SonarQube, Veracode, OpenGrep, SpotBugs, Trivy)
+# ADR-012: Multi-scanner differential comparison (`fouine bench` vs. open-source scanners: OpenGrep, SpotBugs, gosec, Trivy, KICS)
 
 ## Status
 
-Proposed (2026-12-07; amended 2026-12-12 with ephemeral on-the-fly parity harness `scripts/bench/benchmark.py`). Complements [ADR-011](011-verification-fuzzing-and-soundness-proofs.md)
-and directly supports [Hibou ADR-041 §18](https://github.com/hibouhq/hibou/blob/main/docs/adr/041-regulated-environments-replacing-veracode.md)
-(*parallel-run comparison to replace incumbent enterprise scanners*).
+Proposed (2026-12-07; amended 2026-12-12 with ephemeral on-the-fly parity harness `scripts/bench/benchmark.py`). Complements [ADR-011](011-verification-fuzzing-and-soundness-proofs.md).
+
+> **Amended 2026-12-15.** `fouine bench` compares SARIF reports from open-source scanners
+> only. The importers for other vendors' report formats were removed from the code and from
+> this record, and no rule-to-CWE table for a third-party product is shipped. The CLI prints
+> a licensing notice for any scanner that is not on its reviewed open-source list. See
+> [`docs/LICENSING-NOTES.md`](../LICENSING-NOTES.md).
 
 ## Context
 
-To benchmark against — and confidently replace — incumbent commercial or OSS scanners
-(**GitHub CodeQL / GitHub Advanced Security**, **SonarQube Developer/Enterprise**,
-**Veracode Static Analysis**, **OpenGrep**, **SpotBugs + Find Security Bugs**, **gosec**,
-**Trivy / KICS**) on a real 2,000,000 LOC enterprise monorepo, we need two things:
+To compare `fouine` with other open-source scanners (**OpenGrep**, **SpotBugs + Find
+Security Bugs**, **gosec**, **Trivy / KICS**) on a real 2,000,000 LOC monorepo, we need:
 
-1. **Fast engineering feedback ("what did CodeQL/Sonar/Veracode catch that `fouine`
-   missed, and *why*?")** so we can iteratively add missing framework models, XML
-   bindings, or rules until `fouine` matches or beats the incumbent on recall with lower
-   false positives and 10–50× lower runtime/RAM.
-2. **Audit-grade migration evidence ([Hibou ADR-041 §18](https://github.com/hibouhq/hibou/blob/main/docs/adr/041-regulated-environments-replacing-veracode.md))**
-   demonstrating to a CISO or external auditor on the organization's **actual codebase**
-   that retiring GHAS/CodeQL, Veracode, or SonarQube leaves **zero unexplained detection
-   gaps**.
+1. **Fast engineering feedback ("what did the other scanner catch that `fouine` missed,
+   and *why*?")** so we can iteratively add missing framework models, XML bindings, or
+   rules until `fouine` matches or beats it on recall with lower false positives and
+   lower runtime and RAM.
+2. **Evidence a team can keep** when it changes scanner: a scorecard, produced on its
+   **actual codebase**, that explains every detection gap.
 
-Naive SARIF diff scripts fail miserably at this because:
-- Scanners export incompatible schemas and quirks: **CodeQL** writes zero-padded multi-CWE
-  tags (`external/cwe/cwe-079`) and query-pack descriptors in `tool.extensions[]` (or is
-  exported from GitHub's `/code-scanning/alerts` REST API); **SonarQube** exports
-  `/api/issues/search` JSON (`javasecurity:S3649`); **Veracode** exports Detailed XML
-  (`detailedreport.xml`) or Pipeline Scan JSON.
+Naive SARIF diff scripts fail at this because:
+- Scanners use SARIF differently: some write zero-padded multi-CWE tags
+  (`external/cwe/cwe-079`) and put rule descriptors in `tool.extensions[]` rather than
+  `driver.rules`.
 - Even when two tools find the **exact same SQL injection**, Tool A reports the line of
   `String sql = "SELECT …" + id` (line 84), Tool B reports `stmt.executeQuery(sql)`
   (line 91), and Tool C reports the controller `@GetMapping` parameter (line 40) under
   `CWE-564` (Hibernate SQLi) instead of `CWE-89` (SQLi)!
-- Shadow runs on proprietary enterprise repositories are **sensitive security artifacts**:
+- Shadow runs on private repositories are **sensitive security artifacts**:
   even stripped of identifier names, vulnerability counts, framework combinations, and
   AST/call-graph shapes leak unpatched weakness inventories and structural fingerprints.
 
@@ -46,10 +44,8 @@ Ship built-in, strictly offline multi-scanner benchmarking and report correlatio
 # 1. Compare pre-existing reports locally inside your environment (zero network egress)
 fouine bench compare \
   --candidate fouine.sarif \
-  --baseline  codeql=codeql.sarif \
-  --baseline  sonar=sonar-issues.json \
-  --baseline  veracode=veracode-detailed.xml \
   --baseline  opengrep=opengrep.sarif \
+  --baseline  spotbugs=spotbugs.sarif \
   --source-root . \
   --out-dir ./bench-report/
 
@@ -57,24 +53,18 @@ fouine bench compare \
 fouine bench run \
   --target ./corpus-repo \
   --runner "fouine=fouine scan --sarif-output {out} {target}" \
-  --runner "codeql=codeql database create {scratch}/db --language=java --build-mode=none --source-root={target} && codeql database analyze {scratch}/db java-security-extended.qls --format=sarifv2.1.0 --output={out}" \
   --runner "opengrep=opengrep scan --enable-interfile --sarif-output={out} -f rules/ {target}" \
-  --runner "sonar=sonar-scanner -Dsonar.projectBaseDir={target} ..." \
   --cold-and-warm --out-dir ./bench-run/
 ```
 
-### 2. Multi-Vendor Report Importers (`NormalizedObservation`)
+### 2. SARIF Report Importer (`NormalizedObservation`)
 
-`fouine-bench` normalizes findings from both open and proprietary formats into one
+`fouine-bench` normalizes SARIF findings from any open-source scanner into one
 canonical `NormalizedObservation` record:
 
 | Producer Format | Importer Flag | Extracted Fields & Quirks Handled |
 |---|---|---|
-| **SARIF 2.1.0** (`fouine`, **CodeQL**, OpenGrep, Semgrep, SpotBugs+FSB, gosec, Trivy, KICS, Sighthound, Foxguard) | `name=path.sarif` | Reads `results[]`, `driver.rules` **and** `tool.extensions[]` (CodeQL packs), normalizes CodeQL's zero-padded multi-CWE tags (`external/cwe/cwe-079` → `79`), `codeFlows`, `suppressions`, and `uriBaseId` / SpotBugs source-root-relative paths |
-| **GitHub Code Scanning API JSON** (`gh api repos/{o}/{r}/code-scanning/alerts --paginate`, GHAS / CodeQL) | `ghas=alerts.json` | Maps `most_recent_instance.location`, `rule.tags` (`external/cwe/cwe-*`), `state` (`open`/`dismissed`), and `dismissed_reason` without needing raw SARIF artifacts |
-| **SonarQube Server / Cloud JSON** (`/api/issues/search?types=VULNERABILITY` + `/api/hotspots/search` + rule metadata dump) | `sonar=issues.json` | Maps `component` (`projectKey:src/…`) → `RepoPath`, `textRange.startLine`, `flows[].locations[]` → source/sink trace endpoints, and built-in Sonar `S-rule → CWE` table (`S3649 → CWE-89`, `S5131 → CWE-79`, `S2076 → CWE-78`, `S2083 → CWE-22`, `S5144 → CWE-918`, `S5135 → CWE-502`, `S2755 → CWE-611`, …) |
-| **Veracode Detailed XML & Pipeline Scan JSON** (`detailedreport.xml` / `results.json`) | `veracode=report.xml` | Maps `cweid`, `sourcefilepath` + `functionprototype` + `line` (resolving bytecode class/filename back to `RepoPath` via `fouine`'s Stage 1 Java `SymbolDecl` index!), and `mitigation_status` |
-| **GitLab SAST JSON** (`gl-sast-report.json`, e.g., GitLab Advanced SAST) | `gitlab=gl-sast.json` | Maps `vulnerabilities[].location`, `identifiers[type=cwe]`, and `tracking` flows |
+| **SARIF 2.1.0** (`fouine`, OpenGrep, SpotBugs+FSB, gosec, Trivy, KICS, Sighthound) | `name=path.sarif` | Reads `results[]`, `driver.rules` **and** `tool.extensions[]` (query packs), normalizes zero-padded multi-CWE tags (`external/cwe/cwe-079` → `79`), `codeFlows`, `suppressions`, and `uriBaseId` / SpotBugs source-root-relative paths |
 
 ### 3. Semantic Correlation: CWE Weakness Families + Enclosing Callable Matching
 
@@ -95,7 +85,7 @@ findings using `fouine`'s Stage 1 AST symbol index on `--source-root`:
      same AST statement) + matching source callable when both tools emit flows.
    - **Tier 2 — Same Enclosing Callable Match:** Same `CWE Family` + both findings fall
      inside the **exact same `CallableId`** (`OrderDao.findOrders`) — catching cases
-     where Veracode flags the `StringBuilder` line and `fouine` flags `executeQuery` 12
+     where one tool flags the `StringBuilder` line and `fouine` flags `executeQuery` 12
      lines below!
    - **Tier 3 — Cross-Callable Trace Endpoint Match:** Tool A reported at the controller
      entrypoint (without sink location) or sink helper, and that callable appears in Tool
@@ -103,7 +93,7 @@ findings using `fouine`'s Stage 1 AST symbol index on `--source-root`:
 
 ### 4. Automated Root-Cause Gap Classifier (Telling Us *Exactly* What to Fix!)
 
-For every **`Baseline-Only` (`baseline \ fouine`)** finding where SonarQube or Veracode
+For every **`Baseline-Only` (`baseline \ fouine`)** finding where the baseline scanner
 reported an issue and `fouine` did not, `fouine bench compare` queries `fouine`'s own
 `UnitFacts` and `CallableSummary` on that callable and **automatically diagnoses the
 likely cause**:
@@ -114,7 +104,7 @@ likely cause**:
 | `UNMODELED_SINK_API` | Baseline sink line calls external method `M` (e.g., `EntityManager.createNativeQuery`), and `M` has no `SinkAnchor` in `UnitFacts` | Add `M` to `fouine-rules` framework sink models (5-line YAML fix!) |
 | `UNMODELED_SOURCE_API` | `fouine` **did** place a `SinkAnchor` on the sink line, and intra/inter-procedural walk reached an external call/annotation `S` with no `SourceAnchor` | Add `S` to framework source models |
 | `BROKEN_CALL_OR_DI_EDGE` | Both baseline `flows[]` source and sink exist as anchors in `fouine`, but `SymbolGraph` has no call edge between hop `k` and `k+1` (e.g., reflection, XML bean, dynamic event bus, megamorphic cap) | Inspect hop `k → k+1` dispatch/DI resolver or add propagator model |
-| `SANITIZED_IN_FOUINE` | `fouine` traced the exact source → sink path, **and** blocked it via `SanitizerBitSet` (e.g., `PreparedStatement`, `Integer.parseInt`, enum guard) | Likely **Sonar/Veracode False Positive** — verify & record as precision win! |
+| `SANITIZED_IN_FOUINE` | `fouine` traced the exact source → sink path, **and** blocked it via `SanitizerBitSet` (e.g., `PreparedStatement`, `Integer.parseInt`, enum guard) | Likely a **baseline false positive** — verify & record as precision win! |
 | `DEAD_OR_TEST_EXCLUDED` | File was excluded by test/generated scope rules while baseline scanned it | Align scope configuration |
 
 ### 5. Confidentiality Boundary: Why `--anonymize` / AST-Shape Export Is Explicitly Rejected
@@ -133,9 +123,9 @@ benchmark reports safe for public GitHub issues or external sharing:
 2. **Hard operational boundary instead of false anonymization:**
    - **Private shadow runs never leave the corporate boundary:** `fouine bench compare`
      has zero network code (`fouine-bench` cannot import `fouine-cache` / `reqwest` per
-     [ADR-002](002-workspace-architecture-and-determinism.md)). Reports on proprietary
+     [ADR-002](002-workspace-architecture-and-determinism.md)). Reports on private
      repositories are inspected strictly inside the organization's own environment (and
-     retained internally for auditors under [Hibou ADR-041](https://github.com/hibouhq/hibou/blob/main/docs/adr/041-regulated-environments-replacing-veracode.md)).
+     retained internally for auditors).
    - **Public benchmarks use 100% open-source repositories:** Published `fouine`
      benchmarks run exclusively on public OSS projects (`Keycloak`, `Apache Fineract`,
      `Spring PetClinic`, `OWASP BenchmarkJava`, `Juliet`, `hibou-sample-project`, and
@@ -158,7 +148,7 @@ optional transient systemd/cgroup scope (`systemd-run --user --scope -p MemoryMa
 ### 7. Ephemeral Apples-to-Apples Parity Harness (`scripts/bench/benchmark.py`)
 
 For continuous head-to-head parity and throughput regression testing against upstream rule
-packs (`opengrep-rules`, `fouine/rules`, or future scanner adapters such as `codeql`) on
+packs (`opengrep-rules`, `fouine/rules`, or future scanner adapters) on
 arbitrary local directories or shallow-cloned large OSS repositories (`moby/moby`,
 `spring-projects/spring-framework`):
 
@@ -179,9 +169,8 @@ arbitrary local directories or shallow-cloned large OSS repositories (`moby/moby
 
 ## Consequences
 
-- Replacing CodeQL, SonarQube, or Veracode stops being a leap of faith: teams run both in
-  shadow mode inside their own boundary, drive unexplained `baseline \ fouine` gaps to
-  zero using `UNMODELED_*` diagnostics, and keep the comparative scorecard internally as
-  audit evidence for [Hibou ADR-041](https://github.com/hibouhq/hibou/blob/main/docs/adr/041-regulated-environments-replacing-veracode.md).
+- Changing scanner stops being a leap of faith: teams run both in shadow mode inside
+  their own boundary, drive unexplained `baseline \ fouine` gaps to zero using
+  `UNMODELED_*` diagnostics, and keep the comparative scorecard internally.
 - Refusing pseudo-anonymized AST/graph exports eliminates accidental disclosure of
   proprietary software structure, dependency stack, or unpatched vulnerability counts.

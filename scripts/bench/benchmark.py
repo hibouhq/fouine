@@ -74,7 +74,7 @@ TEST_FILENAME_RE = re.compile(
     r"(?:_test\.go$|(?:Test|Tests|TestCase)\.java$|^test_.*\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|_spec\.rb$)"
 )
 IGNORE_FILES = {".gitignore", ".semgrepignore", ".fouineignore"}
-COMPARE_CAPABLE_BASELINES = {"codeql", "opengrep", "sonar", "veracode", "ghas"}
+COMPARE_CAPABLE_BASELINES = {"codeql", "opengrep"}
 TEST_FILE_RE = re.compile(r"(?:_test\.go$|(?:Test|Tests|TestCase)\.java$|[._-]test\.|/tests?/|/__tests__/|/testdata/)")
 
 

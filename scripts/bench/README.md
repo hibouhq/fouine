@@ -8,7 +8,7 @@ Reusable, scanner-agnostic runner ([benchmark.py](./benchmark.py)) to measure wa
 - **On-the-fly compatible rule discovery (`--ruleset`):**
   - `opengrep-compatible` *(default)*: Clones/reuses `opengrep-rules`, auto-detects target languages, excludes unsupported clauses (`join`, `extract`, cross-language `metavariable-pattern`, etc.), compiles every rule through `fouine rules compile --namespace custom` (filtering PCRE backtracking regexes and missing-CWE rules automatically) and validates through `opengrep scan --validate`.
   - `fouine-compatible`: Runs Fouine's own Apache-2.0 YAML rules filtered for cross-engine compatibility.
-  - `fouine-builtin`: Runs Fouine's full embedded rules + cross-file taint models (use when comparing against CodeQL, SonarQube, Veracode, etc.).
+  - `fouine-builtin`: Runs Fouine's full embedded rules + cross-file taint models (use when comparing against another open-source scanner; see [`docs/LICENSING-NOTES.md`](../../docs/LICENSING-NOTES.md)).
   - `custom:<dir>`: Filters any external YAML rule pack on the fly.
 - **Scanner-agnostic (`--scanners`, `--custom-scanner`, `--baseline-sarif`):** Built-in runners for `fouine`, `opengrep`, and `codeql`, plus command templates (`--custom-scanner`) and offline SARIF baselines (`--baseline-sarif`) wired into `fouine bench compare` for `ADR-012` CWE-family gap diagnosis.
 

@@ -11,9 +11,8 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 
 use fouine_bench::{
-    RunnerSpec, compare_observations, execute_bench_run, parse_ghas_alerts,
-    parse_sarif_observations, parse_sonarqube_issues, parse_veracode_xml,
-    render_bench_run_markdown, render_scorecard_markdown,
+    RunnerSpec, compare_observations, execute_bench_run, is_reviewed_open_source_scanner,
+    parse_sarif_observations, render_bench_run_markdown, render_scorecard_markdown,
 };
 use fouine_cache::{Fpack, LocalCas, RemoteAccess, RemoteCasClient, RemoteEndpoint};
 use fouine_core::{ContentDigest, DetSet, FuelLimits, RepoPath};
@@ -163,7 +162,7 @@ enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Strictly offline multi-scanner differential benchmarking (`CodeQL`, `SonarQube`, `Veracode`, `OpenGrep`).
+    /// Strictly offline differential comparison of SARIF reports from open-source scanners.
     Bench {
         #[command(subcommand)]
         action: BenchAction,
@@ -318,7 +317,7 @@ enum BenchAction {
     Compare {
         #[arg(long)]
         candidate: PathBuf,
-        /// One or more `<kind>=<path>` baselines (`codeql=`, `ghas=`, `sonar=`, `veracode=`, `opengrep=`).
+        /// One or more `<scanner>=<path.sarif>` SARIF 2.1.0 baselines (`opengrep=`, `spotbugs=`, `trivy=`, ...).
         #[arg(long = "baseline", required = true)]
         baselines: Vec<String>,
         #[arg(long, default_value = ".")]
@@ -1023,14 +1022,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 for spec in baselines {
                     let (kind, path_str) = spec
                         .split_once('=')
-                        .ok_or("baseline must be formatted as <kind>=<path>")?;
+                        .ok_or("baseline must be formatted as <scanner>=<path.sarif>")?;
+                    if !is_reviewed_open_source_scanner(kind) {
+                        eprintln!(
+                            "fouine: notice: `{kind}` is not on the list of open-source scanners reviewed for comparison. Its terms may restrict comparing, benchmarking or publishing its output; this command grants no such right. See docs/LICENSING-NOTES.md."
+                        );
+                    }
                     let body = fs::read_to_string(path_str)?;
-                    let base_obs = match kind.to_ascii_lowercase().as_str() {
-                        "ghas" => parse_ghas_alerts(&body)?,
-                        "sonar" | "sonarqube" => parse_sonarqube_issues(&body)?,
-                        "veracode" => parse_veracode_xml(&body),
-                        _ => parse_sarif_observations(kind, &body)?,
-                    };
+                    let base_obs = parse_sarif_observations(kind, &body)?;
                     for obs in &base_obs {
                         if fouine_worker::is_workspace_file_eligible(&source_root, &obs.path, &[])
                             && source_root.join(obs.path.as_str()).is_file()
@@ -1092,6 +1091,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     let (name, cmd) = r
                         .split_once('=')
                         .ok_or("runner must be formatted as <name>=<command>")?;
+                    if !is_reviewed_open_source_scanner(name) {
+                        eprintln!(
+                            "fouine: notice: `{name}` is not on the list of open-source scanners reviewed for comparison. Its terms may restrict benchmarking it or publishing the result; this command grants no such right. See docs/LICENSING-NOTES.md."
+                        );
+                    }
                     specs.push(RunnerSpec {
                         name: name.to_string(),
                         command_template: cmd.to_string(),

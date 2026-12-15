@@ -14,8 +14,7 @@ use fouine_arch_test::{
     audit_no_hardcoded_security_rules_with_corpus, validate_crate_dag,
 };
 use fouine_bench::{
-    GapDiagnosis, compare_observations, parse_ghas_alerts, parse_sarif_observations,
-    parse_sonarqube_issues, parse_veracode_xml,
+    GapDiagnosis, compare_observations, is_reviewed_open_source_scanner, parse_sarif_observations,
 };
 use fouine_cache::{LocalCas, RemoteAccess, RemoteEndpoint};
 use fouine_core::{DetMap, DetSet, FuelLimits, LineIndex, RepoPath, RuleId};
@@ -1118,14 +1117,16 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
         );
     }
 
-    // 3. Verify `fouine-bench` multi-vendor correlation & automated root-cause gap classifier!
-    let codeql_sarif = r#"{
+    // 3. Verify `fouine-bench` SARIF correlation & automated root-cause gap classifier.
+    //    Baselines are synthetic SARIF: rule metadata under `tool.extensions[]` with
+    //    zero-padded CWE tags in one, plain `driver.rules` in the other.
+    let extension_sarif = r#"{
         "version": "2.1.0",
         "runs": [{
             "tool": {
-                "driver": { "name": "CodeQL", "rules": [] },
+                "driver": { "name": "example-scanner", "rules": [] },
                 "extensions": [{
-                    "name": "codeql/java-queries",
+                    "name": "example/java-queries",
                     "rules": [{
                         "id": "java/sql-injection",
                         "properties": { "tags": ["external/cwe/cwe-089"] }
@@ -1138,14 +1139,21 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
             }]
         }]
     }"#;
-    let sonar_json = r#"{
-        "issues": [
-            { "rule": "javasecurity:S3649", "component": "acme:src/main/java/com/acme/JdbcUserRepo.java", "textRange": { "startLine": 7 } },
-            { "rule": "javasecurity:S2755", "component": "acme:src/main/java/com/acme/XmlParser.java", "textRange": { "startLine": 12 } }
-        ]
+    let driver_sarif = r#"{
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": { "name": "example-driver-scanner", "rules": [
+                    { "id": "example.sqli", "properties": { "tags": ["external/cwe/cwe-089"] } },
+                    { "id": "example.xxe", "properties": { "tags": ["external/cwe/cwe-611"] } }
+                ] }
+            },
+            "results": [
+                { "ruleId": "example.sqli", "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/main/java/com/acme/JdbcUserRepo.java" }, "region": { "startLine": 7 } } }] },
+                { "ruleId": "example.xxe", "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/main/java/com/acme/XmlParser.java" }, "region": { "startLine": 12 } } }] }
+            ]
+        }]
     }"#;
-    let veracode_xml = r#"<detailedreport><flaw cweid="89" sourcefilepath="src/main/java/com/acme" sourcefile="JdbcUserRepo.java" line="7" /></detailedreport>"#;
-    let ghas_json = r#"[{"rule":{"id":"java/sql-injection","tags":["external/cwe/cwe-089"]},"state":"open","most_recent_instance":{"location":{"path":"src/main/java/com/acme/JdbcUserRepo.java","start_line":7}}}]"#;
 
     let corpus = polyglot_corpus();
     let fouine_out = scan_workspace_in_memory(&corpus, &pack, &ScanConfig::default());
@@ -1160,47 +1168,37 @@ fn gate6_rules_corpus_helm_hibou_chart_and_bench_compare() {
         .flat_map(|r| r.cwe_ids.iter().copied())
         .collect();
 
-    let codeql_obs = parse_sarif_observations("codeql", codeql_sarif).unwrap();
-    let sonar_obs = parse_sonarqube_issues(sonar_json).unwrap();
-    let vera_obs = parse_veracode_xml(veracode_xml);
-    let ghas_obs = parse_ghas_alerts(ghas_json).unwrap();
+    // Licensing notice: only allowlisted open-source scanners pass without one.
+    assert!(is_reviewed_open_source_scanner("OpenGrep"));
+    assert!(is_reviewed_open_source_scanner("fouine"));
+    assert!(!is_reviewed_open_source_scanner("some-unlisted-tool"));
 
-    let rep_codeql = compare_observations(
-        "codeql",
+    let extension_obs = parse_sarif_observations("opengrep", extension_sarif).unwrap();
+    let rep_extension = compare_observations(
+        "opengrep",
         &cand,
-        &codeql_obs,
+        &extension_obs,
         &fouine_out.units,
         &supported_cwes,
     );
-    assert_eq!(rep_codeql.matched.len(), 1);
-    assert!(rep_codeql.baseline_only.is_empty());
+    assert_eq!(rep_extension.matched.len(), 1);
+    assert!(rep_extension.baseline_only.is_empty());
 
-    let rep_ghas =
-        compare_observations("ghas", &cand, &ghas_obs, &fouine_out.units, &supported_cwes);
-    assert_eq!(rep_ghas.matched.len(), 1);
-
-    let rep_vera = compare_observations(
-        "veracode",
-        &cand,
-        &vera_obs,
-        &fouine_out.units,
-        &supported_cwes,
-    );
-    assert_eq!(rep_vera.matched.len(), 1);
-
+    let driver_obs = parse_sarif_observations("spotbugs", driver_sarif).unwrap();
+    assert_eq!(driver_obs.len(), 2);
     let mut cwes_without_xxe = supported_cwes.clone();
     cwes_without_xxe.remove(&611);
-    let rep_sonar = compare_observations(
-        "sonar",
+    let rep_driver = compare_observations(
+        "spotbugs",
         &cand,
-        &sonar_obs,
+        &driver_obs,
         &fouine_out.units,
         &cwes_without_xxe,
     );
-    assert_eq!(rep_sonar.matched.len(), 1);
-    assert_eq!(rep_sonar.baseline_only.len(), 1);
+    assert_eq!(rep_driver.matched.len(), 1);
+    assert_eq!(rep_driver.baseline_only.len(), 1);
     assert_eq!(
-        rep_sonar.baseline_only[0].diagnosis,
+        rep_driver.baseline_only[0].diagnosis,
         GapDiagnosis::NoRuleForCwe
     );
 

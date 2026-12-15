@@ -33,7 +33,7 @@ form a complete, implementation-ready specification for `hibouhq/fouine`.
 |---|---|---|
 | [010](010-sarif-contract-and-hibou-presence-proofs.md) | SARIF 2.1.0 contract, `#nosec` / `fouine:disable` justifications, Hibou `H-<DOMAIN>-<NNN>` rule IDs, flow fingerprints, and Hibou ADR-034/036 coverage proofs | Proposed (2026-12-07; amended by ADR-016) |
 | [011](011-verification-fuzzing-and-soundness-proofs.md) | Verification, mutation-equivalence fuzzing, and soundness proofs (7 automated CI gates proving generated code is valid) | Proposed (2026-12-07; amended by ADR-016) |
-| [012](012-multi-scanner-differential-benchmarking.md) | Multi-scanner differential benchmarking and shadow migration (`fouine bench` vs. CodeQL/GHAS, SonarQube, Veracode, OpenGrep, SpotBugs, Trivy) | Proposed (2026-12-07) |
+| [012](012-multi-scanner-differential-benchmarking.md) | Multi-scanner differential comparison (`fouine bench` vs. open-source scanners: OpenGrep, SpotBugs, gosec, Trivy, KICS) | Proposed (2026-12-07) |
 | [013](013-licensing-supply-chain-and-roadmap.md) | Licensing (`MPL-2.0` engine + `Apache-2.0` rules/schemas), reproducible supply chain, and `M0`–`M5` implementation roadmap | Accepted (2026-12-07) |
 | [016](016-rule-identity-naming-spec-and-unified-suppressions.md) | Unified Hibou rule identity (`H-<DOMAIN>-<NNN>`), complete rule naming spec, rule superseding, and unified suppression contract | Accepted (2026-12-11) |
 

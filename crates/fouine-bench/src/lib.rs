@@ -88,8 +88,8 @@ pub fn cwe_family(cwes: &[u32]) -> String {
     }
 }
 
-/// Parses SARIF 2.1.0 (`fouine`, CodeQL incl. `tool.extensions[]` & zero-padded CWEs,
-/// OpenGrep, Semgrep, SpotBugs+FSB, gosec, Trivy, KICS).
+/// Parses SARIF 2.1.0: rule metadata from `driver.rules` and `tool.extensions[]`,
+/// zero-padded CWE tags, `codeFlows` and `suppressions`.
 pub fn parse_sarif_observations(
     producer: &str,
     json_str: &str,
@@ -104,7 +104,7 @@ pub fn parse_sarif_observations(
 
     for run in runs {
         let mut rule_cwes: DetMap<String, Vec<u32>> = DetMap::new();
-        // Read driver.rules AND tool.extensions[].rules (CodeQL query packs!).
+        // Read driver.rules AND tool.extensions[].rules (query packs shipped as extensions).
         let mut components = Vec::new();
         if let Some(driver) = run.get("tool").and_then(|t| t.get("driver")) {
             components.push(driver);
@@ -233,182 +233,43 @@ pub fn parse_sarif_observations(
     Ok(out)
 }
 
-/// Parses GitHub Code Scanning Alerts REST API JSON (`gh api repos/{o}/{r}/code-scanning/alerts`).
-pub fn parse_ghas_alerts(json_str: &str) -> Result<Vec<NormalizedObservation>, String> {
-    let val: Value =
-        serde_json::from_str(json_str).map_err(|e| format!("invalid GHAS JSON: {e}"))?;
-    let Some(arr) = val.as_array() else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for alert in arr {
-        let rule_id = alert
-            .get("rule")
-            .and_then(|r| r.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("codeql")
-            .to_string();
-        let mut cwes = Vec::new();
-        if let Some(tags) = alert
-            .get("rule")
-            .and_then(|r| r.get("tags"))
-            .and_then(|t| t.as_array())
-        {
-            for tag in tags {
-                if let Some(ts) = tag.as_str()
-                    && ts.to_ascii_lowercase().contains("cwe")
-                    && let Some(c) = normalize_cwe_string(ts)
-                {
-                    cwes.push(c);
-                }
-            }
-        }
-        let loc = alert
-            .get("most_recent_instance")
-            .and_then(|m| m.get("location"));
-        let raw_path = loc
-            .and_then(|l| l.get("path"))
-            .and_then(|p| p.as_str())
-            .unwrap_or("unknown");
-        let Ok(path) = RepoPath::new(raw_path) else {
-            continue;
-        };
-        let line = loc
-            .and_then(|l| l.get("start_line"))
-            .and_then(|n| n.as_u64())
-            .unwrap_or(1) as u32;
-        let suppressed = alert.get("state").and_then(|s| s.as_str()) == Some("dismissed");
-        let fam = cwe_family(&cwes);
-        out.push(NormalizedObservation {
-            producer: "ghas".into(),
-            rule_id,
-            cwe_ids: cwes,
-            cwe_family: fam,
-            path,
-            line,
-            callable_hint: None,
-            trace_files: Vec::new(),
-            suppressed,
-        });
-    }
-    Ok(out)
-}
+/// Scanners whose licence permits running, comparing and publishing results
+/// (`docs/LICENSING-NOTES.md` §3). Anything else is treated as not reviewed.
+const OPEN_SOURCE_SCANNERS: &[&str] = &[
+    "bandit",
+    "betterleaks",
+    "checkov",
+    "cppcheck",
+    "eslint",
+    "findsecbugs",
+    "flawfinder",
+    "fouine",
+    "gitleaks",
+    "gosec",
+    "govulncheck",
+    "grype",
+    "hadolint",
+    "infer",
+    "joern",
+    "kics",
+    "kingfisher",
+    "opengrep",
+    "osv-scanner",
+    "pmd",
+    "shellcheck",
+    "sighthound",
+    "spotbugs",
+    "staticcheck",
+    "tfsec",
+    "trivy",
+    "trufflehog",
+];
 
-/// Parses SonarQube `/api/issues/search` JSON (`ADR-012 §2`).
-pub fn parse_sonarqube_issues(json_str: &str) -> Result<Vec<NormalizedObservation>, String> {
-    let val: Value =
-        serde_json::from_str(json_str).map_err(|e| format!("invalid SonarQube JSON: {e}"))?;
-    let Some(issues) = val.get("issues").and_then(|i| i.as_array()) else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for issue in issues {
-        let rule_id = issue
-            .get("rule")
-            .and_then(|r| r.as_str())
-            .unwrap_or("sonar")
-            .to_string();
-        let comp = issue
-            .get("component")
-            .and_then(|c| c.as_str())
-            .unwrap_or("unknown");
-        let rel_path = comp.split_once(':').map(|(_, p)| p).unwrap_or(comp);
-        let Ok(path) = RepoPath::new(rel_path) else {
-            continue;
-        };
-        let line = issue
-            .get("textRange")
-            .and_then(|t| t.get("startLine"))
-            .or_else(|| issue.get("line"))
-            .and_then(|n| n.as_u64())
-            .unwrap_or(1) as u32;
-        let cwes = sonar_rule_to_cwes(&rule_id);
-        let fam = cwe_family(&cwes);
-        out.push(NormalizedObservation {
-            producer: "sonar".into(),
-            rule_id,
-            cwe_ids: cwes,
-            cwe_family: fam,
-            path,
-            line,
-            callable_hint: None,
-            trace_files: Vec::new(),
-            suppressed: issue.get("status").and_then(|s| s.as_str()) == Some("RESOLVED"),
-        });
-    }
-    Ok(out)
-}
-
-fn sonar_rule_to_cwes(rule: &str) -> Vec<u32> {
-    let code = rule.rsplit(':').next().unwrap_or(rule);
-    match code {
-        "S3649" => vec![89],
-        "S5131" => vec![79],
-        "S2076" => vec![78],
-        "S2083" => vec![22],
-        "S5144" => vec![918],
-        "S5135" => vec![502],
-        "S2755" => vec![611],
-        "S4790" | "S5547" => vec![327],
-        _ => Vec::new(),
-    }
-}
-
-/// Parses Veracode Detailed XML (`<flaw cweid="89" sourcefilepath="..." line="42" .../>`).
-pub fn parse_veracode_xml(xml_str: &str) -> Vec<NormalizedObservation> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml_str[pos..].find("<flaw ") {
-        let start = pos + rel;
-        let end = xml_str[start..]
-            .find('>')
-            .map(|e| start + e + 1)
-            .unwrap_or(xml_str.len());
-        let tag = &xml_str[start..end];
-        let cwe_opt = xml_attr(tag, "cweid").and_then(|s| s.parse::<u32>().ok());
-        let dir = xml_attr(tag, "sourcefilepath").unwrap_or_default();
-        let file = xml_attr(tag, "sourcefile").unwrap_or_default();
-        let joined = if dir.is_empty() {
-            file
-        } else if file.is_empty() || dir.ends_with(&file) {
-            dir
-        } else {
-            format!("{}/{}", dir.trim_end_matches('/'), file)
-        };
-        let line = xml_attr(tag, "line")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1);
-        let func = xml_attr(tag, "functionprototype");
-        let suppressed = xml_attr(tag, "mitigation_status").as_deref() == Some("accepted");
-
-        if let Ok(path) = RepoPath::new(joined) {
-            let cwes: Vec<u32> = cwe_opt.into_iter().collect();
-            let fam = cwe_family(&cwes);
-            out.push(NormalizedObservation {
-                producer: "veracode".into(),
-                rule_id: cwes
-                    .first()
-                    .map(|c| format!("CWE-{c}"))
-                    .unwrap_or_else(|| "veracode".into()),
-                cwe_ids: cwes,
-                cwe_family: fam,
-                path,
-                line,
-                callable_hint: func,
-                trace_files: Vec::new(),
-                suppressed,
-            });
-        }
-        pos = end;
-    }
-    out
-}
-
-fn xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let pat = format!("{attr}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')?;
-    Some(tag[start..start + end].to_string())
+/// True when `kind` names a scanner on the open-source allowlist. The CLI prints a
+/// licensing notice for every other baseline or runner name; it grants and checks nothing.
+pub fn is_reviewed_open_source_scanner(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    OPEN_SOURCE_SCANNERS.contains(&kind.as_str())
 }
 
 /// Three-tier semantic correlation + automated root-cause gap classifier (`ADR-012 §3–§4`).

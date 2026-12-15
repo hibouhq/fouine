@@ -84,7 +84,7 @@ fouine worker    # Stateless distributed worker claiming file-fact and SCC-summa
 fouine lsp       # Long-lived stdio Language Server (Salsa incremental DB hydrated from local/remote CAS)
 fouine rules     # Compile, verify, and test OpenGrep/native YAML rule packs (.rpack)
 fouine cache     # Pull, push, inspect, verify, and garbage-collect local and remote CAS packfiles
-fouine bench     # Offline multi-scanner differential benchmark & gap analyzer (CodeQL, SonarQube, Veracode, SARIF)
+fouine bench     # Offline differential comparison & gap analyzer over SARIF reports from open-source scanners
 ```
 
 `hibou scan` ([Hibou ADR-035](https://github.com/hibouhq/hibou/blob/main/docs/adr/035-bundled-scanners-and-coverage-policy.md))

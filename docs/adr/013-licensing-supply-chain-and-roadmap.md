@@ -108,5 +108,6 @@ remaining frontends (`M2`–`M4`):
   exit gates rather than big-bang integration at the end.
 - Putting `fouine-bench` ([ADR-012](012-multi-scanner-differential-benchmarking.md)) in
   **`M1`** means as soon as Java works, teams can run offline shadow comparisons inside
-  their own boundary against CodeQL/SonarQube/Veracode and author clean-room synthetic
+  their own boundary, where their agreement with the other vendor permits it
+  ([licensing notes](../LICENSING-NOTES.md)), and author clean-room synthetic
   fixtures in `fouine` while `M2`–`M5` proceed.

@@ -317,7 +317,8 @@ Can Fouine replace SonarQube and Veracode?
        mapping into the same `FlowIR`;
      - Grow `rules/` and `rules/models/*.fouine-models.yaml` **empirically** using
        `fouine bench compare` ([ADR-012](012-multi-scanner-differential-benchmarking.md))
-       against OWASP Benchmark, Juliet, SecBench, and real SonarQube/Veracode/CodeQL reports
+       against OWASP Benchmark, Juliet, SecBench, and reports from open-source scanners
+       (never from a commercial tool's findings: see [licensing notes](../LICENSING-NOTES.md))
        — adding declarative YAML models (zero Rust code!) wherever `UNMODELED_SINK_API` /
        `UNMODELED_SOURCE_API` appears.
   2. **Good:** Ship **Tier-2 CST-only `SearchRule` support** (`tree-sitter` grammar + YAML
