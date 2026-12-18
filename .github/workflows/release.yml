@@ -26,13 +26,15 @@ jobs:
             asset: fouine-linux-arm64
             bin: fouine
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
             asset: fouine-darwin-amd64
             bin: fouine
+            macos_arch: x86_64
           - target: aarch64-apple-darwin
             os: macos-15
             asset: fouine-darwin-arm64
             bin: fouine
+            macos_arch: arm64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             asset: fouine-windows-amd64.exe
@@ -50,7 +52,7 @@ jobs:
 
       - name: Install musl tools (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update && sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends musl-tools
 
       - name: Build reproducible release binary (`ADR-013 §2`)
         shell: bash
@@ -59,6 +61,9 @@ jobs:
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+          fi
           cargo build --locked --release --target "${{ matrix.target }}" -p fouine-cli
 
       - name: Stage release binary
@@ -66,11 +71,19 @@ jobs:
         run: |
           mkdir -p dist
           cp "./target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            actual_arch="$(lipo -archs "dist/${{ matrix.asset }}")"
+            [ "$actual_arch" = "${{ matrix.macos_arch }}" ] || {
+              echo "expected Mach-O arch ${{ matrix.macos_arch }}, got $actual_arch" >&2
+              exit 1
+            }
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
+          compression-level: 1
 
   publish:
     name: Checksums, Rules Pack, SLSA Provenance & Cosign
@@ -85,34 +98,31 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: 1.100.1
-
       - name: Prepare release artifacts directory
         run: |
           mkdir -p release-artifacts
           cp LICENSE THIRD_PARTY_NOTICES.md release-artifacts/
           cp rules/LICENSE release-artifacts/RULES_LICENSE
 
-      # Wave 1: download cross-platform binaries in parallel with compiling the rule pack
-      # and installing cosign.
+      # Wave 1: download cross-platform binaries in parallel with installing cosign.
       - parallel:
           - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
             with:
               path: release-artifacts
               merge-multiple: true
 
-          - name: Compile first-party Apache-2.0 rule pack
-            env:
-              FOUINE_VERSION: ${{ github.ref_name }}
-            run: |
-              VERSION="${GITHUB_REF_NAME#v}"
-              cargo run --locked --release -p fouine-cli -- \
-                rules compile ./rules --bundle-version "$VERSION" -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
-
           - name: Install Sigstore cosign
             uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify & compile first-party Apache-2.0 rule pack
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x release-artifacts/fouine-linux-amd64
+          ./release-artifacts/fouine-linux-amd64 --version
+          ./release-artifacts/fouine-linux-amd64 rules verify ./rules
+          ./release-artifacts/fouine-linux-amd64 \
+            rules compile ./rules --bundle-version "$VERSION" -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
 
       - name: Generate SHA256SUMS
         run: |

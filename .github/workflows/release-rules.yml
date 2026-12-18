@@ -36,12 +36,18 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           VERSION="${GITHUB_REF_NAME#rules/v}"
           mkdir -p release-artifacts
+          cp THIRD_PARTY_NOTICES.md release-artifacts/
+          cp rules/LICENSE release-artifacts/RULES_LICENSE
           cargo run --locked --release -p fouine-cli -- rules verify ./rules
           cargo run --locked --release -p fouine-cli -- rules compile ./rules \
             --bundle-version "$VERSION" \
             -o "release-artifacts/fouine-default-${VERSION}.rpack"
           cd release-artifacts
-          sha256sum * > SHA256SUMS
+          sha256sum \
+            "fouine-default-${VERSION}.rpack" \
+            RULES_LICENSE \
+            THIRD_PARTY_NOTICES.md \
+            > SHA256SUMS
 
       - name: Push SemVer OCI rulepack & :index to GHCR (`ADR-014 §4.1`)
         env:
