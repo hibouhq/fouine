@@ -19,19 +19,24 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            archive: tar.gz
+            asset: fouine-linux-amd64
+            bin: fouine
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            archive: tar.gz
+            asset: fouine-linux-arm64
+            bin: fouine
           - target: x86_64-apple-darwin
             os: macos-15-intel
-            archive: tar.gz
+            asset: fouine-darwin-amd64
+            bin: fouine
           - target: aarch64-apple-darwin
             os: macos-15
-            archive: tar.gz
+            asset: fouine-darwin-arm64
+            bin: fouine
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            archive: zip
+            asset: fouine-windows-amd64.exe
+            bin: fouine.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,18 +61,11 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src"
           cargo build --locked --release --target "${{ matrix.target }}" -p fouine-cli
 
-      - name: Package release archive
+      - name: Stage release binary
         shell: bash
         run: |
           mkdir -p dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "dist/fouine-${{ github.ref_name }}-${{ matrix.target }}.zip" \
-              "./target/${{ matrix.target }}/release/fouine.exe" LICENSE
-          else
-            tar -czf "dist/fouine-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-              -C "./target/${{ matrix.target }}/release" fouine \
-              -C "${{ github.workspace }}" LICENSE
-          fi
+          cp "./target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -92,9 +90,12 @@ jobs:
           toolchain: 1.100.1
 
       - name: Prepare release artifacts directory
-        run: mkdir -p release-artifacts
+        run: |
+          mkdir -p release-artifacts
+          cp LICENSE THIRD_PARTY_NOTICES.md release-artifacts/
+          cp rules/LICENSE release-artifacts/RULES_LICENSE
 
-      # Wave 1: download cross-platform tarballs in parallel with compiling the rule pack
+      # Wave 1: download cross-platform binaries in parallel with compiling the rule pack
       # and installing cosign.
       - parallel:
           - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -116,7 +117,17 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd release-artifacts
-          sha256sum * > SHA256SUMS
+          sha256sum \
+            fouine-linux-amd64 \
+            fouine-linux-arm64 \
+            fouine-darwin-amd64 \
+            fouine-darwin-arm64 \
+            fouine-windows-amd64.exe \
+            "fouine-rules-${{ github.ref_name }}.rpack" \
+            LICENSE \
+            RULES_LICENSE \
+            THIRD_PARTY_NOTICES.md \
+            > SHA256SUMS
 
       # Wave 2: SLSA Build L3 provenance attestation and cosign blob signing run in parallel.
       - parallel:
@@ -124,9 +135,7 @@ jobs:
             uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
             with:
               subject-path: |
-                release-artifacts/*.tar.gz
-                release-artifacts/*.zip
-                release-artifacts/*.rpack
+                release-artifacts/fouine-*
                 release-artifacts/SHA256SUMS
 
           - name: Sign checksums with keyless Sigstore cosign
