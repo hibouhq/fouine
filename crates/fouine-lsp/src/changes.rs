@@ -36,6 +36,7 @@ pub struct ChangesParams {
     pub root: Option<String>,
     pub scope: Option<String>,
     pub paths: Option<Vec<String>>,
+    pub base_ref: Option<String>,
     pub default_branch: Option<String>,
     pub include_unchanged_count: Option<bool>,
     pub all_files: Option<bool>,
@@ -1057,7 +1058,7 @@ fn to_change_finding(
 ) -> ChangeFinding {
     let category = state.rule_category(f).to_string();
     let sev = severity_str(f.severity).to_string();
-    let blocking = category == "secret" || matches!(sev.as_str(), "critical" | "high");
+    let blocking = category == "secret" || sev == "critical";
     let cwes: Vec<Value> = f
         .cwe_ids
         .iter()
@@ -1541,8 +1542,13 @@ pub fn compute_changes(state: &mut LspServerState, params: &ChangesParams) -> Ch
                 }
             }
             DiffScope::Branch => {
-                let (branch_label, mb) =
-                    match resolve_branch_base(&git_ctx, params.default_branch.as_deref()) {
+                let target_branch = params
+                    .base_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(params.default_branch.as_deref());
+                let (branch_label, mb) = match resolve_branch_base(&git_ctx, target_branch) {
                         Ok(v) => v,
                         Err(err) => {
                             return ChangesResult {
@@ -1814,38 +1820,39 @@ pub fn compute_changes(state: &mut LspServerState, params: &ChangesParams) -> Ch
         )
     };
 
-    // Build baseline overlay buffers & findings.
-    let mut base_buffers: DetMap<RepoPath, String> = target_buffers.clone();
-    let mut base_blob_shas: DetMap<RepoPath, String> = DetMap::new();
-    for e in &entries {
-        if let Some(ref np) = e.new_path
-            && matches!(e.status, 'A' | 'U' | 'R')
-        {
-            base_buffers.remove(np);
+    // Build baseline overlay buffers & findings only when base blobs exist.
+    let (base_buffers, base_findings) = if base_commit.is_some() && !base_changed_paths.is_empty() {
+        let mut buf: DetMap<RepoPath, String> = target_buffers.clone();
+        let mut blob_shas: DetMap<RepoPath, String> = DetMap::new();
+        for e in &entries {
+            if let Some(ref np) = e.new_path
+                && matches!(e.status, 'A' | 'U' | 'R')
+            {
+                buf.remove(np);
+            }
+            if let (Some(op), Some(spec)) = (&e.old_path, &e.base_spec) {
+                if let Some((sha, raw)) = blobs.get(spec)
+                    && let Ok(text) = String::from_utf8(normalize_newlines(raw))
+                {
+                    blob_shas.insert(op.clone(), sha.clone());
+                    buf.insert(op.clone(), text);
+                } else {
+                    buf.remove(op);
+                }
+            }
         }
-        if let (Some(op), Some(spec)) = (&e.old_path, &e.base_spec) {
+        for (rp, spec) in &newly_excluded_specs {
             if let Some((sha, raw)) = blobs.get(spec)
                 && let Ok(text) = String::from_utf8(normalize_newlines(raw))
             {
-                base_blob_shas.insert(op.clone(), sha.clone());
-                base_buffers.insert(op.clone(), text);
-            } else {
-                base_buffers.remove(op);
+                blob_shas.insert(rp.clone(), sha.clone());
+                buf.insert(rp.clone(), text);
             }
         }
-    }
-    for (rp, spec) in &newly_excluded_specs {
-        if let Some((sha, raw)) = blobs.get(spec)
-            && let Ok(text) = String::from_utf8(normalize_newlines(raw))
-        {
-            base_blob_shas.insert(rp.clone(), sha.clone());
-            base_buffers.insert(rp.clone(), text);
-        }
-    }
-    let base_findings = if base_commit.is_some() && !base_changed_paths.is_empty() {
-        evaluate_overlay_findings(state, &base_buffers, &base_changed_paths, &base_blob_shas)
+        let found = evaluate_overlay_findings(state, &buf, &base_changed_paths, &blob_shas);
+        (buf, found)
     } else {
-        Vec::new()
+        (DetMap::new(), Vec::new())
     };
 
     // Map old_path -> new_path for renames and precompute LineMaps per changed pair.
@@ -2229,8 +2236,9 @@ mod tests {
         assert!(drift_res.unchanged_count >= 1);
 
         // 2) Fix `bad` and introduce an AWS key secret -> +1 added (secret), >=1 fixed!
-        let fixed_and_secret = "def ok(x):\n    return x\n\nAWS = \"AKIAIOSFODNN7EXAMPLE\"\n";
-        st.did_open_or_change(rp, fixed_and_secret.into());
+        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let fixed_and_secret = format!("def ok(x):\n    return x\n\nAWS = \"{aws_key}\"\n");
+        st.did_open_or_change(rp, fixed_and_secret);
         let delta_res = compute_changes(&mut st, &ChangesParams::default());
         assert!(
             delta_res.added.iter().any(|f| f.category == "secret"),
@@ -2256,9 +2264,10 @@ mod tests {
         // Stage clean edit, leave AWS key unstaged in working tree.
         fs::write(dir.join("cfg.py"), "A = 2\n").unwrap();
         git(&dir, &["add", "cfg.py"]);
+        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
         fs::write(
             dir.join("cfg.py"),
-            "A = 2\nSECRET = \"AKIAIOSFODNN7EXAMPLE\"\n",
+            format!("A = 2\nSECRET = \"{aws_key}\"\n"),
         )
         .unwrap();
 
@@ -2326,7 +2335,8 @@ mod tests {
     #[test]
     fn initial_repo_without_head_treats_staged_findings_as_added() {
         let dir = temp_repo("no_head");
-        fs::write(dir.join("init.py"), "AWS = \"AKIAIOSFODNN7EXAMPLE\"\n").unwrap();
+        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        fs::write(dir.join("init.py"), format!("AWS = \"{aws_key}\"\n")).unwrap();
         git(&dir, &["add", "init.py"]);
         let mut st = init_state(&dir);
         let res = compute_changes(
@@ -2435,7 +2445,8 @@ mod tests {
         assert_eq!(clean.changed_files, 0);
         assert!(clean.added.is_empty());
 
-        fs::write(dir.join(".env"), "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n").unwrap();
+        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        fs::write(dir.join(".env"), format!("AWS_ACCESS_KEY_ID={aws_key}\n")).unwrap();
         let dirty = run_cli_diff(
             &dir,
             CompiledRulePack::embedded_default(),

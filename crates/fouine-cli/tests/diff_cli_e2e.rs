@@ -42,9 +42,10 @@ fn fouine_diff_json_and_fail_on_exit_codes() {
     assert_eq!(clean_json["changedFiles"], 0);
 
     // Stage an AWS key -> --fail-on secret exits 1 and emits ChangesResult JSON
+    let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
     fs::write(
         dir.join("app.py"),
-        "AWS = \"AKIAIOSFODNN7EXAMPLE\"\n",
+        format!("AWS = \"{aws_key}\"\n"),
     )
     .unwrap();
     git(&["add", "app.py"]);

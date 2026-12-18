@@ -1206,6 +1206,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     root: None,
                     scope: Some(scope.to_string()),
                     paths: (!paths.is_empty()).then_some(paths),
+                    base_ref: None,
                     default_branch,
                     include_unchanged_count: Some(true),
                     all_files: Some(all_files),
