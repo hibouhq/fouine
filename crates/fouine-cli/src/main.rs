@@ -167,6 +167,41 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+    /// Show security findings added or fixed in uncommitted, staged, or branch changes.
+    Diff {
+        /// Workspace directory (defaults to `.`).
+        #[arg(default_value = ".")]
+        workspace: PathBuf,
+        /// Compare working tree + open edits against HEAD (default).
+        #[arg(long, conflicts_with_all = ["staged", "branch"])]
+        uncommitted: bool,
+        /// Compare strictly git index blobs against HEAD.
+        #[arg(long, conflicts_with_all = ["uncommitted", "branch"])]
+        staged: bool,
+        /// Compare working tree against merge-base with <BASE> (defaults to repo default branch).
+        #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["uncommitted", "staged"])]
+        branch: Option<String>,
+        /// Restrict diff to matching paths or globs.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Lift the 200-file interactive cap for large refactors.
+        #[arg(long)]
+        all_files: bool,
+        /// Output format: text, json, or sarif.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Exit 1 when any added finding matches: secret, critical, high, or any.
+        #[arg(long)]
+        fail_on: Option<String>,
+        #[arg(long, env = "FOUINE_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long, env = "FOUINE_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long = "exclude")]
+        exclude_paths: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1112,6 +1147,125 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Commands::Diff {
+            workspace,
+            uncommitted: _,
+            staged,
+            branch,
+            paths,
+            all_files,
+            format,
+            fail_on,
+            cache_dir,
+            no_cache,
+            config,
+            exclude_paths,
+        } => {
+            let resolved = resolve_scan_setup(&ResolveOptions {
+                workspace_root: &workspace,
+                config_path: config.as_deref(),
+                managed: false,
+                rpacks: &[],
+                extra_rpacks: &[],
+                rules_version: None,
+                rules_dir: None,
+                no_default_rules: false,
+                no_repo_rules: false,
+                no_repo_ignore: false,
+                allow_repo_ignore: false,
+                cli_exclude_paths: &exclude_paths,
+                cli_exclude_rules: &[],
+                rpack_cache_dir: None,
+            })?;
+            let effective_cache_dir = if no_cache {
+                None
+            } else {
+                Some(cache_dir.unwrap_or_else(LocalCas::default_user_cache_dir))
+            };
+            let (scope, default_branch) = if staged {
+                ("staged", None)
+            } else if let Some(b) = branch {
+                (
+                    "branch",
+                    if b.trim().is_empty() {
+                        None
+                    } else {
+                        Some(b)
+                    },
+                )
+            } else {
+                ("uncommitted", None)
+            };
+            let res = fouine_lsp::changes::run_cli_diff(
+                &workspace,
+                resolved.pack,
+                resolved.exclude_paths,
+                resolved.ignores,
+                effective_cache_dir,
+                &fouine_lsp::changes::ChangesParams {
+                    root: None,
+                    scope: Some(scope.to_string()),
+                    paths: (!paths.is_empty()).then_some(paths),
+                    default_branch,
+                    include_unchanged_count: Some(true),
+                    all_files: Some(all_files),
+                },
+            );
+            if !res.error.is_empty() {
+                if format.eq_ignore_ascii_case("json") {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    eprintln!("fouine diff: {}", res.error);
+                }
+                return Ok(ExitCode::from(2));
+            }
+            match format.to_ascii_lowercase().as_str() {
+                "json" => println!("{}", serde_json::to_string_pretty(&res)?),
+                "sarif" => {
+                    let findings_val: Vec<serde_json::Value> = res
+                        .added
+                        .iter()
+                        .map(|f| {
+                            serde_json::json!({
+                                "ruleId": f.rule_id,
+                                "level": if f.severity == "low" { "note" } else if f.severity == "medium" { "warning" } else { "error" },
+                                "message": { "text": f.title },
+                                "locations": [{
+                                    "physicalLocation": {
+                                        "artifactLocation": { "uri": f.path },
+                                        "region": {
+                                            "startLine": f.range.start.line + 1,
+                                            "startColumn": f.range.start.character + 1
+                                        }
+                                    }
+                                }],
+                                "partialFingerprints": { "hibou/matchBasedId/v1": f.match_based_id }
+                            })
+                        })
+                        .collect();
+                    let sarif = serde_json::json!({
+                        "version": "2.1.0",
+                        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                        "runs": [{
+                            "tool": { "driver": { "name": "fouine", "version": fouine_core::ENGINE_VERSION } },
+                            "results": findings_val
+                        }]
+                    });
+                    println!("{}", serde_json::to_string_pretty(&sarif)?);
+                }
+                "text" | "" => print!("{}", fouine_lsp::changes::format_text(&res)),
+                other => {
+                    eprintln!("fouine diff: unknown --format `{other}` (expected text, json, or sarif)");
+                    return Ok(ExitCode::from(2));
+                }
+            }
+            if let Some(ref threshold) = fail_on
+                && fouine_lsp::changes::matches_fail_on(&res, threshold)
+            {
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

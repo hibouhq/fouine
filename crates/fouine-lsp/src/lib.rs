@@ -41,8 +41,15 @@ use fouine_worker::{
     ScanConfig, is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered,
 };
 
+pub mod changes;
+
 pub const FOUINE_LSP_PROTOCOL: u32 = 1;
-const FOUINE_REQUESTS: &[&str] = &["fouine/status", "fouine/findings", "fouine/rescan"];
+const FOUINE_REQUESTS: &[&str] = &[
+    "fouine/status",
+    "fouine/findings",
+    "fouine/rescan",
+    "fouine/changes",
+];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +148,8 @@ pub struct LspServerState {
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
     pub cached_summary_keys: DetMap<CallableId, ContentDigest>,
     pub cached_summaries: DetMap<CallableId, CallableSummary>,
+    pub baseline_unit_cache: DetMap<(RepoPath, String), (ContentDigest, UnitFacts)>,
+    pub baseline_secret_cache: DetMap<(RepoPath, String), (ContentDigest, Vec<Finding>)>,
     pub last_diagnostics: DetMap<RepoPath, Vec<LspDiagnostic>>,
     pub last_findings: Vec<Finding>,
     pub pack: CompiledRulePack,
@@ -173,6 +182,8 @@ impl LspServerState {
             cached_ir_digests: DetMap::new(),
             cached_summary_keys: DetMap::new(),
             cached_summaries: DetMap::new(),
+            baseline_unit_cache: DetMap::new(),
+            baseline_secret_cache: DetMap::new(),
             last_diagnostics: DetMap::new(),
             last_findings: Vec::new(),
             pack: CompiledRulePack::builtin_default(),
@@ -450,7 +461,9 @@ impl LspServerState {
             }
             ContentDigest::hash("fouine.lsp-iac.v1", &parts)
         };
-        let mut iac_units = if let Some((cached_digest, cached)) = &self.cached_iac
+        let mut iac_units = if !self.buffers.keys().any(is_iac_path) {
+            Vec::new()
+        } else if let Some((cached_digest, cached)) = &self.cached_iac
             && *cached_digest == iac_digest
         {
             cached.clone()
@@ -1842,6 +1855,20 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                     )?;
                 }
             }
+            "fouine/changes" => {
+                if let Some(req_id) = id {
+                    let params: changes::ChangesParams = msg
+                        .get("params")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let result = state.changes_json(&params);
+                    write_lsp_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                    )?;
+                }
+            }
             "shutdown" => {
                 shutdown_requested = true;
                 if let Some(req_id) = id {
@@ -2484,6 +2511,7 @@ mod tests {
                 "params": { "textDocument": { "uri": file_uri } }
             }),
             json!({ "jsonrpc": "2.0", "id": 6, "method": "fouine/rescan" }),
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "fouine/changes", "params": { "scope": "uncommitted" } }),
             json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown" }),
             json!({ "jsonrpc": "2.0", "method": "exit" }),
         ]);
@@ -2502,6 +2530,12 @@ mod tests {
             init["result"]["capabilities"]["experimental"]["fouine"]["protocol"],
             1
         );
+        let reqs = init["result"]["capabilities"]["experimental"]["fouine"]["requests"]
+            .as_array()
+            .unwrap();
+        assert!(reqs.iter().any(|r| r == "fouine/changes"));
+        let chg = msgs.iter().find(|m| m["id"] == 8).unwrap();
+        assert!(chg["result"]["domains"].is_array());
         assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
         assert_eq!(
             init["result"]["capabilities"]["textDocumentSync"]["save"],
