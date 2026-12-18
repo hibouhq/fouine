@@ -1185,14 +1185,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let (scope, default_branch) = if staged {
                 ("staged", None)
             } else if let Some(b) = branch {
-                (
-                    "branch",
-                    if b.trim().is_empty() {
-                        None
-                    } else {
-                        Some(b)
-                    },
-                )
+                ("branch", if b.trim().is_empty() { None } else { Some(b) })
             } else {
                 ("uncommitted", None)
             };
@@ -1256,7 +1249,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
                 "text" | "" => print!("{}", fouine_lsp::changes::format_text(&res)),
                 other => {
-                    eprintln!("fouine diff: unknown --format `{other}` (expected text, json, or sarif)");
+                    eprintln!(
+                        "fouine diff: unknown --format `{other}` (expected text, json, or sarif)"
+                    );
                     return Ok(ExitCode::from(2));
                 }
             }

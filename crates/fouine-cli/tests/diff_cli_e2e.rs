@@ -43,11 +43,7 @@ fn fouine_diff_json_and_fail_on_exit_codes() {
 
     // Stage an AWS key -> --fail-on secret exits 1 and emits ChangesResult JSON
     let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
-    fs::write(
-        dir.join("app.py"),
-        format!("AWS = \"{aws_key}\"\n"),
-    )
-    .unwrap();
+    fs::write(dir.join("app.py"), format!("AWS = \"{aws_key}\"\n")).unwrap();
     git(&["add", "app.py"]);
 
     let hit = Command::new(fouine_bin())

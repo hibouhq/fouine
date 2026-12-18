@@ -17,9 +17,7 @@ use fouine_taint::{
     Finding, FindingSeverity, SymbolGraph, TaintSolveOutput, compute_scc_summary_key,
     condense_scc_dag, solve_scc, stitch_findings,
 };
-use fouine_worker::{
-    is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered,
-};
+use fouine_worker::{is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered};
 
 use super::{
     LspRange, LspServerState, byte_col_to_utf16, dedup_findings, extract_unit_with_cst,
@@ -142,7 +140,12 @@ enum DiffScope {
 
 impl DiffScope {
     fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.unwrap_or("uncommitted").trim().to_ascii_lowercase().as_str() {
+        match raw
+            .unwrap_or("uncommitted")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "" | "uncommitted" => Ok(Self::Uncommitted),
             "staged" => Ok(Self::Staged),
             "branch" => Ok(Self::Branch),
@@ -423,10 +426,7 @@ fn parse_status_entries(
             if new_rp.is_none() && old_rp.is_none() {
                 continue;
             }
-            let base_spec = ctx
-                .head_commit
-                .as_ref()
-                .map(|h| format!("{h}:{old_part}"));
+            let base_spec = ctx.head_commit.as_ref().map(|h| format!("{h}:{old_part}"));
             entries.push(ChangedEntry {
                 old_path: old_rp,
                 new_path: new_rp,
@@ -468,10 +468,7 @@ fn parse_status_entries(
                 target_spec: None,
             });
         } else {
-            let base_spec = ctx
-                .head_commit
-                .as_ref()
-                .map(|h| format!("{h}:{path_part}"));
+            let base_spec = ctx.head_commit.as_ref().map(|h| format!("{h}:{path_part}"));
             entries.push(ChangedEntry {
                 old_path: Some(rp.clone()),
                 new_path: Some(rp),
@@ -575,8 +572,10 @@ fn resolve_branch_base(
             candidates.push(format!("origin/{b}"));
         }
     }
-    if let Ok(sym) = run_git_text(&ctx.toplevel, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        && !sym.is_empty()
+    if let Ok(sym) = run_git_text(
+        &ctx.toplevel,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) && !sym.is_empty()
     {
         candidates.push(sym);
     }
@@ -656,7 +655,11 @@ fn read_git_blobs_batch(
         batch_in.push_str(spec);
         batch_in.push('\n');
     }
-    let raw = run_git(toplevel, &["cat-file", "--batch"], Some(batch_in.as_bytes()))?;
+    let raw = run_git(
+        toplevel,
+        &["cat-file", "--batch"],
+        Some(batch_in.as_bytes()),
+    )?;
     let mut out = DetMap::new();
     let mut pos = 0usize;
     for spec in &wanted {
@@ -1158,7 +1161,8 @@ fn evaluate_overlay_findings(
                 continue;
             }
             if let Some(sha) = blob_shas.get(p)
-                && let Some((pack_d, facts)) = state.baseline_unit_cache.get(&(p.clone(), sha.clone()))
+                && let Some((pack_d, facts)) =
+                    state.baseline_unit_cache.get(&(p.clone(), sha.clone()))
                 && *pack_d == state.pack.rpack_digest
             {
                 code_units.push(facts.clone());
@@ -1289,7 +1293,8 @@ fn evaluate_overlay_findings(
             continue;
         }
         if let Some(sha) = blob_shas.get(p)
-            && let Some((pack_d, found)) = state.baseline_secret_cache.get(&(p.clone(), sha.clone()))
+            && let Some((pack_d, found)) =
+                state.baseline_secret_cache.get(&(p.clone(), sha.clone()))
             && *pack_d == state.pack.rpack_digest
         {
             findings.extend(found.iter().cloned());
@@ -1549,28 +1554,28 @@ pub fn compute_changes(state: &mut LspServerState, params: &ChangesParams) -> Ch
                     .filter(|s| !s.is_empty())
                     .or(params.default_branch.as_deref());
                 let (branch_label, mb) = match resolve_branch_base(&git_ctx, target_branch) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            return ChangesResult {
-                                root: root_str,
-                                scope: scope.as_str().to_string(),
-                                base_ref: String::new(),
-                                base_commit: None,
-                                head_commit: git_ctx.head_commit,
-                                changed_files: 0,
-                                unstaged_files: 0,
-                                config_modified: false,
-                                truncated: false,
-                                stale: false,
-                                domains: build_domain_summaries(&[], &[], &[], false),
-                                added: Vec::new(),
-                                fixed: Vec::new(),
-                                unverified: Vec::new(),
-                                unchanged_count: 0,
-                                error: err,
-                            };
-                        }
-                    };
+                    Ok(v) => v,
+                    Err(err) => {
+                        return ChangesResult {
+                            root: root_str,
+                            scope: scope.as_str().to_string(),
+                            base_ref: String::new(),
+                            base_commit: None,
+                            head_commit: git_ctx.head_commit,
+                            changed_files: 0,
+                            unstaged_files: 0,
+                            config_modified: false,
+                            truncated: false,
+                            stale: false,
+                            domains: build_domain_summaries(&[], &[], &[], false),
+                            added: Vec::new(),
+                            fixed: Vec::new(),
+                            unverified: Vec::new(),
+                            unchanged_count: 0,
+                            error: err,
+                        };
+                    }
+                };
                 let mut diff_args = vec!["diff", "--name-status", "-M", "-z", &mb];
                 if !git_ctx.prefix.is_empty() {
                     diff_args.push("--");
@@ -1578,7 +1583,9 @@ pub fn compute_changes(state: &mut LspServerState, params: &ChangesParams) -> Ch
                 }
                 let raw = run_git(&git_ctx.toplevel, &diff_args, None).unwrap_or_default();
                 let mut entries = parse_diff_name_status(&git_ctx, &raw, Some(&mb), false);
-                if let Ok(wt) = parse_status_entries(&git_ctx, &ws_root, &state.config.exclude_paths) {
+                if let Ok(wt) =
+                    parse_status_entries(&git_ctx, &ws_root, &state.config.exclude_paths)
+                {
                     for e in wt {
                         if e.status == 'U' {
                             entries.push(e);
@@ -1677,9 +1684,7 @@ pub fn compute_changes(state: &mut LspServerState, params: &ChangesParams) -> Ch
     // baseline-tracked supported files that became excluded on disk so their
     // baseline findings can be fetched and classified as `unverified`.
     let mut newly_excluded_specs: DetMap<RepoPath, String> = DetMap::new();
-    if config_modified
-        && let Some(ref base_sha) = base_commit
-    {
+    if config_modified && let Some(ref base_sha) = base_commit {
         let mut ls_args = vec!["ls-tree", "-r", "-z", "--name-only", base_sha];
         if !git_ctx.prefix.is_empty() {
             ls_args.push("--");
@@ -2397,7 +2402,11 @@ mod tests {
         let mut st = init_state(&dir);
         let res = compute_changes(&mut st, &ChangesParams::default());
         assert_eq!(res.changed_files, 0, "expected nested git repo skipped");
-        assert!(res.added.is_empty(), "expected no findings from nested repo: {:?}", res.added);
+        assert!(
+            res.added.is_empty(),
+            "expected no findings from nested repo: {:?}",
+            res.added
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
