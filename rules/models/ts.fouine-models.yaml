@@ -82,3 +82,13 @@ sinks:
   - category: ssti-template
     arg_slot: 0
     call_equals: [ejs.render, pug.render, handlebars.compile, nunjucks.renderString]
+
+return_types:
+  - receiver_types: [Document, document]
+    method_names: [getElementById, querySelector]
+    return_types: [Element, HTMLElement]
+  - receiver_types: [Document, document]
+    method_names: [createElement]
+    return_types: [HTMLElement, Element]
+  - call_equals: [pg.Pool, new Pool]
+    return_types: [Pool]

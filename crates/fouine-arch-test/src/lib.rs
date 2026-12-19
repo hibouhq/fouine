@@ -11,7 +11,7 @@ pub fn crate_layer(name: &str) -> Option<u8> {
         "fouine-taint" | "fouine-rules" | "fouine-lang-java" | "fouine-lang-go"
         | "fouine-lang-rust" | "fouine-lang-ts" | "fouine-lang-python" | "fouine-lang-csharp"
         | "fouine-lang-kotlin" | "fouine-lang-php" | "fouine-lang-cpp" | "fouine-lang-ruby"
-        | "fouine-iac" => Some(2),
+        | "fouine-lang-shell" | "fouine-iac" => Some(2),
         "fouine-cache" | "fouine-scheduler" | "fouine-sarif" => Some(3),
         "fouine-worker" | "fouine-lsp" | "fouine-bench" | "fouine-cli" | "fouine-arch-test" => {
             Some(4)

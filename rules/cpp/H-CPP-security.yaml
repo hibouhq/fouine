@@ -1,0 +1,32 @@
+rules:
+  - id: H-CPP-005
+    concern: security
+    name: double-free
+    languages: [c, cpp]
+    severity: ERROR
+    message: Pointer passed to free() twice without reassignment or early exit in between (CWE-415).
+    metadata:
+      cwe: CWE-415
+    patterns:
+      - pattern: |
+          free($PTR);
+          ...
+          free($PTR);
+      - pattern-not: |
+          free($PTR);
+          ...
+          $PTR = $EXPR;
+          ...
+          free($PTR);
+      - pattern-not: |
+          free($PTR);
+          ...
+          return ...;
+          ...
+          free($PTR);
+      - pattern-not: |
+          free($PTR);
+          ...
+          goto $LBL;
+          ...
+          free($PTR);

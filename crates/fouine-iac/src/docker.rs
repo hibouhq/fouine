@@ -7,9 +7,29 @@ use fouine_core::{
     extract_suppressions,
 };
 use fouine_ir::{
-    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode, SourceSpan,
-    SpanTable, UnitFacts,
+    EmbeddedScriptTarget, EmbeddedSnippet, FileSpan, ImportScope, LanguageId, OriginSpan,
+    ResourceEdge, ResourceNode, ShellDialect, SourceSpan, SpanTable, UnitFacts,
+    script::{
+        classify_extension, classify_interpreter_spec, classify_program_name, classify_shebang,
+    },
 };
+use fouine_lang_shell::{HostScriptContext, analyze_shell_with_context};
+
+const DOCKER_PREDEFINED_ARGS: &[&str] = &[
+    "TARGETPLATFORM",
+    "TARGETOS",
+    "TARGETARCH",
+    "TARGETVARIANT",
+    "BUILDPLATFORM",
+    "BUILDOS",
+    "BUILDARCH",
+    "BUILDVARIANT",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
 
 #[derive(Clone, Debug)]
 struct DockerStage {
@@ -21,6 +41,26 @@ struct DockerStage {
     user_span: Option<SourceSpan>,
     inherited_from: Option<String>,
     args: DetMap<String, String>,
+    arg_spans: DetMap<String, SourceSpan>,
+    envs: DetSet<String>,
+    env_spans: DetMap<String, SourceSpan>,
+    shell_target: EmbeddedScriptTarget,
+    is_closed_scratch: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeredocBlock<'a> {
+    dest_hint: Option<String>,
+    lines: Vec<(&'a str, u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+struct DockerInstruction<'a> {
+    logical: String,
+    span: SourceSpan,
+    raw_lines: Vec<(&'a str, u32, u32)>,
+    escape_is_backslash: bool,
+    heredocs: Vec<HeredocBlock<'a>>,
 }
 
 fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
@@ -188,8 +228,9 @@ fn detect_heredoc_delim(logical_line: &str) -> Option<String> {
 }
 
 /// Collect logical Dockerfile instructions, honoring optional `# escape=` header,
-/// joining line continuations, skipping embedded comments, and skipping heredoc bodies.
-fn collect_dockerfile_instructions(src: &str) -> Vec<(String, SourceSpan)> {
+/// joining line continuations, skipping embedded comments, and capturing heredoc bodies
+/// with exact host byte offsets for polyglot embedded script analysis (`ADR-022`).
+fn collect_dockerfile_instructions(src: &str) -> Vec<DockerInstruction<'_>> {
     let mut out = Vec::new();
     let mut escape_char = b'\\';
     let mut saw_instruction = false;
@@ -229,6 +270,11 @@ fn collect_dockerfile_instructions(src: &str) -> Vec<(String, SourceSpan)> {
         let mut logical = String::new();
         let mut cur_content = content;
         let mut span_end = line_start + content.len();
+        let mut raw_lines = vec![(
+            content,
+            line_start as u32,
+            (line_start + content.len()) as u32,
+        )];
         loop {
             let trimmed_end = cur_content.trim_end();
             let esc_bytes = trimmed_end.as_bytes();
@@ -251,6 +297,11 @@ fn collect_dockerfile_instructions(src: &str) -> Vec<(String, SourceSpan)> {
                     offset += next_raw.len();
                     i += 1;
                     let next_content = next_raw.trim_end_matches(['\r', '\n']);
+                    raw_lines.push((
+                        next_content,
+                        next_start as u32,
+                        (next_start + next_content.len()) as u32,
+                    ));
                     let next_trimmed = next_content.trim();
                     if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
                         continue;
@@ -274,22 +325,326 @@ fn collect_dockerfile_instructions(src: &str) -> Vec<(String, SourceSpan)> {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
+        let mut heredocs = Vec::new();
         if matches!(upper_head.as_str(), "RUN" | "COPY" | "ADD")
             && let Some(delim) = detect_heredoc_delim(&logical)
         {
+            let dest_hint = if matches!(upper_head.as_str(), "COPY" | "ADD") {
+                logical
+                    .split_whitespace()
+                    .rev()
+                    .find(|tok| !tok.starts_with("--") && !tok.contains("<<"))
+                    .map(unquote_docker_token)
+                    .map(String::from)
+            } else {
+                None
+            };
+            let mut body_lines = Vec::new();
             while i < lines.len() {
                 let body_raw = lines[i];
+                let bstart = offset;
                 offset += body_raw.len();
                 i += 1;
-                if body_raw.trim_end_matches(['\r', '\n']).trim() == delim {
+                let bcontent = body_raw.trim_end_matches(['\r', '\n']);
+                if bcontent.trim() == delim {
                     break;
                 }
+                body_lines.push((bcontent, bstart as u32, (bstart + bcontent.len()) as u32));
+            }
+            if !body_lines.is_empty() {
+                heredocs.push(HeredocBlock {
+                    dest_hint,
+                    lines: body_lines,
+                });
             }
         }
 
-        out.push((logical, SourceSpan::new(line_start as u32, span_end as u32)));
+        out.push(DockerInstruction {
+            logical,
+            span: SourceSpan::new(line_start as u32, span_end as u32),
+            raw_lines,
+            escape_is_backslash: escape_char == b'\\',
+            heredocs,
+        });
     }
     out
+}
+
+fn parse_env_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return keys;
+    }
+    if trimmed.contains('=') {
+        let mut rest = trimmed;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            let Some(eq_pos) = rest.find('=') else {
+                break;
+            };
+            let key = rest[..eq_pos].trim();
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                keys.push(key.to_string());
+            }
+            let after_eq = &rest[eq_pos + 1..];
+            if let Some(q) = after_eq.as_bytes().first().copied()
+                && matches!(q, b'"' | b'\'')
+            {
+                let mut idx = 1usize;
+                let ab = after_eq.as_bytes();
+                let mut esc = false;
+                while idx < ab.len() {
+                    if esc {
+                        esc = false;
+                        idx += 1;
+                        continue;
+                    }
+                    if ab[idx] == b'\\' && q == b'"' {
+                        esc = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if ab[idx] == q {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+                rest = &after_eq[idx..];
+            } else {
+                let end = after_eq
+                    .bytes()
+                    .position(|b| b.is_ascii_whitespace())
+                    .unwrap_or(after_eq.len());
+                rest = &after_eq[end..];
+            }
+        }
+    } else if let Some(first) = trimmed.split_whitespace().next()
+        && !first.is_empty()
+        && first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        keys.push(first.to_string());
+    }
+    keys
+}
+
+/// Detects `python3 -c '...'`, `node -e "..."`, `ruby -e '...'`, `php -r '...'`, or `bash -c '...'`
+/// on a single-line `RUN` body and returns `(target, quoted_inner_text, host_start, host_end)`.
+fn extract_inline_interpreter_code<'a>(
+    src: &'a str,
+    run_span: SourceSpan,
+    raw_args: &str,
+) -> Option<(EmbeddedScriptTarget, &'a str, u32, u32)> {
+    let span_text = src.get(run_span.start_byte as usize..run_span.end_byte as usize)?;
+    if span_text.contains('\n') {
+        return None;
+    }
+    let after_run_rel = span_text.find(raw_args.trim_start())?;
+    let body = &span_text[after_run_rel..];
+    let body_host_start = run_span.start_byte + after_run_rel as u32;
+
+    let mut pos = 0usize;
+    let bytes = body.as_bytes();
+    let read_token = |p: &mut usize| -> Option<(&str, usize, usize)> {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+        if *p >= bytes.len() {
+            return None;
+        }
+        let s = *p;
+        if matches!(bytes[*p], b'\'' | b'"') {
+            let q = bytes[*p];
+            *p += 1;
+            let mut esc = false;
+            while *p < bytes.len() {
+                if esc {
+                    esc = false;
+                    *p += 1;
+                    continue;
+                }
+                if bytes[*p] == b'\\' && q == b'"' {
+                    esc = true;
+                    *p += 1;
+                    continue;
+                }
+                if bytes[*p] == q {
+                    *p += 1;
+                    break;
+                }
+                *p += 1;
+            }
+            Some((&body[s..*p], s, *p))
+        } else {
+            while *p < bytes.len() && !bytes[*p].is_ascii_whitespace() {
+                *p += 1;
+            }
+            Some((&body[s..*p], s, *p))
+        }
+    };
+
+    let (prog_tok, _, _) = read_token(&mut pos)?;
+    let target = classify_program_name(prog_tok)?;
+    let flag_wanted = match target {
+        EmbeddedScriptTarget::Language(LanguageId::Python) => "-c",
+        EmbeddedScriptTarget::Language(LanguageId::TypeScript) => "-e",
+        EmbeddedScriptTarget::Language(LanguageId::Ruby) => "-e",
+        EmbeddedScriptTarget::Language(LanguageId::Php) => "-r",
+        EmbeddedScriptTarget::Shell { .. } => "-c",
+        _ => return None,
+    };
+    while let Some((tok, _, _)) = read_token(&mut pos) {
+        if tok == flag_wanted {
+            let (code_tok, cs, ce) = read_token(&mut pos)?;
+            if code_tok.len() >= 2
+                && ((code_tok.starts_with('\'') && code_tok.ends_with('\''))
+                    || (code_tok.starts_with('"') && code_tok.ends_with('"')))
+            {
+                let inner_s = body_host_start + cs as u32 + 1;
+                let inner_e = body_host_start + ce as u32 - 1;
+                let inner = src.get(inner_s as usize..inner_e as usize)?;
+                return Some((target, inner, inner_s, inner_e));
+            }
+            return None;
+        }
+        if !tok.starts_with('-') {
+            return None;
+        }
+    }
+    None
+}
+
+fn build_docker_host_context(
+    path: &RepoPath,
+    stage: Option<&DockerStage>,
+    global_args: &DetMap<String, String>,
+    global_arg_spans: &DetMap<String, SourceSpan>,
+    all_stages: &[DockerStage],
+    stage_idx: Option<usize>,
+    target: &EmbeddedScriptTarget,
+) -> HostScriptContext {
+    let mut defined_env: DetSet<String> = DOCKER_PREDEFINED_ARGS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(st) = stage {
+        defined_env.extend(st.args.keys().cloned());
+        defined_env.extend(st.envs.iter().cloned());
+    }
+    let mut out_of_scope_vars: DetMap<String, (String, Option<FileSpan>)> = DetMap::new();
+    let stage_name = stage.map_or("global", |s| s.name.as_str());
+    for k in global_args.keys() {
+        if !defined_env.contains(k) {
+            let origin = global_arg_spans.get(k).map(|&span| FileSpan {
+                path: path.clone(),
+                span,
+            });
+            out_of_scope_vars.insert(
+                k.clone(),
+                (
+                    format!(
+                        "Pre-FROM ARG `{k}` is out of scope in stage `{stage_name}`; re-declare `ARG {k}` after FROM"
+                    ),
+                    origin,
+                ),
+            );
+        }
+    }
+    for (idx, other) in all_stages.iter().enumerate() {
+        if Some(idx) == stage_idx {
+            continue;
+        }
+        for k in other.args.keys() {
+            if !defined_env.contains(k) && !out_of_scope_vars.contains_key(k) {
+                let origin = other.arg_spans.get(k).map(|&span| FileSpan {
+                    path: path.clone(),
+                    span,
+                });
+                out_of_scope_vars.insert(
+                    k.clone(),
+                    (
+                        format!(
+                            "ARG `{k}` is scoped to stage `{}` and not defined in stage `{stage_name}`",
+                            other.name
+                        ),
+                        origin,
+                    ),
+                );
+            }
+        }
+        for k in &other.envs {
+            if !defined_env.contains(k) && !out_of_scope_vars.contains_key(k) {
+                let origin = other.env_spans.get(k).map(|&span| FileSpan {
+                    path: path.clone(),
+                    span,
+                });
+                out_of_scope_vars.insert(
+                    k.clone(),
+                    (
+                        format!(
+                            "ENV `{k}` is scoped to stage `{}` and not defined in stage `{stage_name}`",
+                            other.name
+                        ),
+                        origin,
+                    ),
+                );
+            }
+        }
+    }
+    let (dialect, explicit_dialect, default_pipefail) = match target {
+        EmbeddedScriptTarget::Shell {
+            dialect,
+            explicit_dialect,
+            default_pipefail,
+        } => (Some(*dialect), *explicit_dialect, *default_pipefail),
+        _ => (None, false, false),
+    };
+    HostScriptContext {
+        host_path: Some(path.clone()),
+        dialect,
+        explicit_dialect,
+        default_pipefail,
+        closed_host_env: stage.is_some_and(|s| s.is_closed_scratch),
+        defined_env,
+        allowed_env_prefixes: Vec::new(),
+        out_of_scope_vars,
+        tainted_env: DetMap::new(),
+    }
+}
+
+fn default_docker_shell_target() -> EmbeddedScriptTarget {
+    EmbeddedScriptTarget::shell(ShellDialect::PosixSh, true, false)
+}
+
+fn resolve_run_head_interpreter(head: &str) -> Option<EmbeddedScriptTarget> {
+    let trimmed = head.trim_start();
+    let mut toks = trimmed.split_whitespace();
+    let first = toks.next()?;
+    if first.starts_with("--") {
+        // Skip RUN flags like `--mount=...`, `--network=...`.
+        for t in toks {
+            if t.starts_with("--") || t.contains("<<") {
+                continue;
+            }
+            return classify_program_name(t);
+        }
+        return None;
+    }
+    classify_program_name(first)
+}
+
+fn strip_leading_shebang_line<'a>(lines: &'a [(&'a str, u32, u32)]) -> &'a [(&'a str, u32, u32)] {
+    if lines
+        .first()
+        .is_some_and(|(t, _, _)| t.trim_start().starts_with("#!"))
+    {
+        &lines[1..]
+    } else {
+        lines
+    }
 }
 
 /// Multi-stage Dockerfile / Containerfile DAG extractor (`ADR-008 §4`, `ADR-014`):
@@ -324,6 +679,29 @@ pub fn analyze_dockerfile_for_target(
     limits: FuelLimits,
     known_rule_ids: Option<&DetSet<String>>,
 ) -> UnitFacts {
+    analyze_dockerfile_for_target_with_snippets(
+        path,
+        src,
+        target_stage,
+        build_args,
+        platform,
+        limits,
+        known_rule_ids,
+    )
+    .0
+}
+
+/// Target-aware Dockerfile analysis that also returns embedded shell and polyglot script snippets
+/// (`RUN <<EOF`, `COPY <<EOF /path.py`, `RUN python3 -c '...'`, etc.) with exact host spans (`ADR-022`).
+pub fn analyze_dockerfile_for_target_with_snippets(
+    path: &RepoPath,
+    src: &str,
+    target_stage: Option<&str>,
+    build_args: &DetMap<String, String>,
+    platform: Option<&str>,
+    limits: FuelLimits,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> (UnitFacts, Vec<EmbeddedSnippet>) {
     let sup = extract_suppressions(src, known_rule_ids, SuppressionPolicy::RequireJustification);
     let mut unit = UnitFacts {
         file_id: FileId::from_path(path),
@@ -347,13 +725,33 @@ pub fn analyze_dockerfile_for_target(
     };
 
     let mut global_args: DetMap<String, String> = DetMap::new();
+    let mut global_arg_spans: DetMap<String, SourceSpan> = DetMap::new();
     let mut stages: Vec<DockerStage> = Vec::new();
     let mut aliases: DetMap<String, usize> = DetMap::new();
+    let mut snippets: Vec<EmbeddedSnippet> = Vec::new();
+    struct PendingShellCheck<'a> {
+        res_idx: usize,
+        stage_idx_opt: Option<usize>,
+        stage_shell: EmbeddedScriptTarget,
+        raw_joined: String,
+        span: SourceSpan,
+        raw_lines: Vec<(&'a str, u32, u32)>,
+        escape_is_backslash: bool,
+        heredocs: Vec<HeredocBlock<'a>>,
+    }
+    let mut pending_shell_checks: Vec<PendingShellCheck<'_>> = Vec::new();
     let mut instr_ordinal = 0usize;
     let mut truncated = false;
     let mut instr_stage_idx: Vec<(usize, usize)> = Vec::new();
 
-    for (line, span) in collect_dockerfile_instructions(src) {
+    for DockerInstruction {
+        logical: line,
+        span,
+        raw_lines,
+        escape_is_backslash,
+        heredocs,
+    } in collect_dockerfile_instructions(src)
+    {
         let mut parts = line.split_whitespace();
         let Some(instr_raw) = parts.next() else {
             continue;
@@ -390,13 +788,33 @@ pub fn analyze_dockerfile_for_target(
                 } else {
                     aliases.get(&base_lower).copied()
                 };
-                let (inherited_user, inherited_user_known, inherited_from) = match parent_idx {
+                let (
+                    inherited_user,
+                    inherited_user_known,
+                    inherited_from,
+                    inherited_envs,
+                    inherited_env_spans,
+                    inherited_shell,
+                    inherited_scratch,
+                ) = match parent_idx {
                     Some(index) => (
                         stages[index].user.clone(),
                         stages[index].user_known,
                         Some(stages[index].name.clone()),
+                        stages[index].envs.clone(),
+                        stages[index].env_spans.clone(),
+                        stages[index].shell_target.clone(),
+                        stages[index].is_closed_scratch,
                     ),
-                    None => (None, false, None),
+                    None => (
+                        None,
+                        false,
+                        None,
+                        DetSet::new(),
+                        DetMap::new(),
+                        default_docker_shell_target(),
+                        base_lower == "scratch",
+                    ),
                 };
                 // Only explicit aliases participate in FROM resolution.
                 let stage_name = if let Some(alias) = explicit_alias {
@@ -414,6 +832,11 @@ pub fn analyze_dockerfile_for_target(
                     user_span: parent_idx.and_then(|i| stages[i].user_span),
                     inherited_from,
                     args: DetMap::new(),
+                    arg_spans: DetMap::new(),
+                    envs: inherited_envs,
+                    env_spans: inherited_env_spans,
+                    shell_target: inherited_shell,
+                    is_closed_scratch: inherited_scratch,
                 });
             }
             "ARG" => {
@@ -424,8 +847,10 @@ pub fn analyze_dockerfile_for_target(
                     let effective = build_args.get(key).cloned().unwrap_or(val);
                     if let Some(cur) = stages.last_mut() {
                         cur.args.insert(key.to_string(), effective);
+                        cur.arg_spans.insert(key.to_string(), span);
                     } else {
                         global_args.insert(key.to_string(), effective);
+                        global_arg_spans.insert(key.to_string(), span);
                     }
                 } else if let Some(key) = rest.first() {
                     let key = key.trim();
@@ -436,9 +861,11 @@ pub fn analyze_dockerfile_for_target(
                             .or_else(|| global_args.get(key).cloned())
                             .unwrap_or_default();
                         cur.args.insert(key.to_string(), effective);
+                        cur.arg_spans.insert(key.to_string(), span);
                     } else {
                         let effective = build_args.get(key).cloned().unwrap_or_default();
                         global_args.insert(key.to_string(), effective);
+                        global_arg_spans.insert(key.to_string(), span);
                     }
                 }
                 if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
@@ -490,7 +917,61 @@ pub fn analyze_dockerfile_for_target(
                     cur.user_known = known;
                 }
             }
+            "SHELL" => {
+                let raw = rest.join(" ");
+                if let Some(cur) = stages.last_mut()
+                    && let Some(target) = classify_interpreter_spec(&raw)
+                {
+                    cur.shell_target = target;
+                }
+                if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
+                    truncated = true;
+                    continue;
+                }
+                let (stage_label, stage_idx_opt) = if let Some(cur) = stages.last() {
+                    (cur.name.clone(), Some(stages.len() - 1))
+                } else {
+                    ("0".into(), None)
+                };
+                let mut attrs = DetMap::new();
+                attrs.insert("instruction".into(), instr.clone());
+                attrs.insert("args".into(), sanitize_instruction_args(&instr, &raw));
+                attrs.insert("stage".into(), stage_label.clone());
+                instr_ordinal += 1;
+                let res_idx = unit.resources.len();
+                unit.resources.push(ResourceNode {
+                    id: format!("stage:{stage_label}:{instr}:{instr_ordinal}"),
+                    kind: "DockerInstruction".into(),
+                    name: format!("{instr}:{instr_ordinal}"),
+                    namespace: None,
+                    deployment_unit: Some(path.as_str().to_string()),
+                    attributes: attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: Some(OriginSpan {
+                        template_span: FileSpan {
+                            path: path.clone(),
+                            span,
+                        },
+                        value_origin: None,
+                        helper_chain: Vec::new(),
+                    }),
+                });
+                if let Some(si) = stage_idx_opt {
+                    instr_stage_idx.push((res_idx, si));
+                }
+            }
             _ => {
+                if instr == "ENV"
+                    && let Some(cur) = stages.last_mut()
+                {
+                    let raw_env = rest.join(" ");
+                    for key in parse_env_keys(&raw_env) {
+                        cur.envs.insert(key.clone());
+                        cur.env_spans.insert(key, span);
+                    }
+                }
                 if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
                     truncated = true;
                     continue;
@@ -500,11 +981,11 @@ pub fn analyze_dockerfile_for_target(
                     let expanded = if matches!(instr.as_str(), "COPY" | "ADD") {
                         expand_docker_args(&raw_joined, &cur.args)
                     } else {
-                        raw_joined
+                        raw_joined.clone()
                     };
                     (cur.name.clone(), expanded, Some(stages.len() - 1))
                 } else {
-                    ("0".into(), raw_joined, None)
+                    ("0".into(), raw_joined.clone(), None)
                 };
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
@@ -558,8 +1039,226 @@ pub fn analyze_dockerfile_for_target(
                 if let Some(si) = stage_idx_opt {
                     instr_stage_idx.push((res_idx, si));
                 }
+                if matches!(instr.as_str(), "RUN" | "COPY" | "ADD")
+                    && (instr == "RUN" || !heredocs.is_empty())
+                {
+                    let cur_shell = stages
+                        .last()
+                        .map(|s| s.shell_target.clone())
+                        .unwrap_or_else(default_docker_shell_target);
+                    pending_shell_checks.push(PendingShellCheck {
+                        res_idx,
+                        stage_idx_opt,
+                        stage_shell: cur_shell,
+                        raw_joined,
+                        span,
+                        raw_lines,
+                        escape_is_backslash,
+                        heredocs,
+                    });
+                }
             }
         }
+    }
+
+    // Analyze embedded RUN scripts and COPY/ADD heredocs once all stage scopes are known
+    // (so sibling-stage out-of-scope ARG/ENV detection works in both directions).
+    for PendingShellCheck {
+        res_idx,
+        stage_idx_opt,
+        stage_shell,
+        raw_joined,
+        span,
+        raw_lines,
+        escape_is_backslash,
+        heredocs,
+    } in pending_shell_checks
+    {
+        let instr = unit.resources[res_idx]
+            .attributes
+            .get("instruction")
+            .cloned()
+            .unwrap_or_default();
+        let stage = stage_idx_opt.and_then(|i| stages.get(i));
+
+        if !heredocs.is_empty() {
+            for hdoc in &heredocs {
+                let first_line = hdoc.lines.first().map(|(t, _, _)| *t).unwrap_or("");
+                let target = if let Some((t, _)) = classify_shebang(first_line) {
+                    t
+                } else if instr == "RUN" {
+                    resolve_run_head_interpreter(&raw_joined).unwrap_or_else(|| stage_shell.clone())
+                } else if let Some(ref dest) = hdoc.dest_hint {
+                    RepoPath::new(dest.trim_start_matches('/'))
+                        .ok()
+                        .and_then(|rp| rp.extension().and_then(classify_extension))
+                        .unwrap_or_else(|| EmbeddedScriptTarget::Unsupported("data".into()))
+                } else {
+                    EmbeddedScriptTarget::Unsupported("data".into())
+                };
+                match &target {
+                    EmbeddedScriptTarget::Shell { dialect, .. } => {
+                        let snippet = EmbeddedSnippet::from_host_lines(
+                            LanguageId::Shell,
+                            Some(*dialect),
+                            &hdoc.lines,
+                            span,
+                            false,
+                        );
+                        if instr == "RUN" {
+                            let host = build_docker_host_context(
+                                path,
+                                stage,
+                                &global_args,
+                                &global_arg_spans,
+                                &stages,
+                                stage_idx_opt,
+                                &target,
+                            );
+                            let remaining =
+                                limits.max_graph_nodes.saturating_sub(unit.resources.len());
+                            let rep = analyze_shell_with_context(&snippet, &host, remaining);
+                            if rep.has_curl_pipe_shell {
+                                unit.resources[res_idx]
+                                    .attributes
+                                    .insert("has_curl_pipe_shell".into(), "true".into());
+                            }
+                            if rep.has_unquoted_eval {
+                                unit.resources[res_idx]
+                                    .attributes
+                                    .insert("has_unquoted_eval".into(), "true".into());
+                            }
+                            unit.resources.extend(rep.issue_nodes);
+                        }
+                        snippets.push(snippet);
+                    }
+                    EmbeddedScriptTarget::Language(lang) => {
+                        let body = strip_leading_shebang_line(&hdoc.lines);
+                        if !body.is_empty() {
+                            snippets.push(EmbeddedSnippet::from_host_lines(
+                                *lang, None, body, span, false,
+                            ));
+                        }
+                    }
+                    EmbeddedScriptTarget::Unsupported(_) => {}
+                }
+            }
+            continue;
+        }
+
+        // Skip JSON exec-form `RUN ["executable", "arg1", ...]` without skipping shell `[`/`[[`.
+        let is_exec_form = {
+            let t = raw_joined.trim();
+            t.starts_with('[') && t.ends_with(']') && serde_json::from_str::<Vec<String>>(t).is_ok()
+        };
+        if instr != "RUN" || is_exec_form {
+            continue;
+        }
+        // Check inline interpreter invocations (`RUN python3 -c '...'`, `RUN node -e '...'`, etc.).
+        if let Some((inline_target, code_inner, hs, he)) =
+            extract_inline_interpreter_code(src, span, &raw_joined)
+        {
+            match &inline_target {
+                EmbeddedScriptTarget::Language(lang) => {
+                    snippets.push(EmbeddedSnippet::from_host_lines(
+                        *lang,
+                        None,
+                        &[(code_inner, hs, he)],
+                        span,
+                        false,
+                    ));
+                    continue;
+                }
+                EmbeddedScriptTarget::Shell { dialect, .. } => {
+                    let snip = EmbeddedSnippet::from_host_lines(
+                        LanguageId::Shell,
+                        Some(*dialect),
+                        &[(code_inner, hs, he)],
+                        span,
+                        false,
+                    );
+                    let host = build_docker_host_context(
+                        path,
+                        stage,
+                        &global_args,
+                        &global_arg_spans,
+                        &stages,
+                        stage_idx_opt,
+                        &inline_target,
+                    );
+                    let remaining = limits.max_graph_nodes.saturating_sub(unit.resources.len());
+                    let rep = analyze_shell_with_context(&snip, &host, remaining);
+                    unit.resources.extend(rep.issue_nodes);
+                    snippets.push(snip);
+                    continue;
+                }
+                EmbeddedScriptTarget::Unsupported(_) => continue,
+            }
+        }
+
+        // Standard shell-form `RUN ...`: evaluate under stage's active `SHELL` (default `/bin/sh`).
+        let EmbeddedScriptTarget::Shell { dialect, .. } = stage_shell else {
+            continue;
+        };
+        let host_lines: Vec<(&str, u32, u32)> = if escape_is_backslash && !raw_lines.is_empty() {
+            let mut lines_out = raw_lines;
+            let (first_txt, first_s, first_e) = lines_out[0];
+            let lead_ws = first_txt.len() - first_txt.trim_start().len();
+            let after_lead = &first_txt[lead_ws..];
+            if after_lead.len() >= 3 && after_lead[..3].eq_ignore_ascii_case("RUN") {
+                let after_kw = &after_lead[3..];
+                let ws_after_kw = after_kw.len() - after_kw.trim_start().len();
+                let strip_bytes = lead_ws + 3 + ws_after_kw;
+                lines_out[0] = (
+                    &first_txt[strip_bytes..],
+                    first_s.saturating_add(strip_bytes as u32).min(first_e),
+                    first_e,
+                );
+            }
+            lines_out
+        } else if let Some(raw_span_str) = src.get(span.start_byte as usize..span.end_byte as usize)
+            && !raw_span_str.contains('\n')
+            && let Some(pos) = raw_span_str.find(raw_joined.trim_start())
+        {
+            let hstart = span.start_byte + pos as u32;
+            vec![(
+                raw_joined.trim_start(),
+                hstart,
+                hstart + raw_joined.trim_start().len() as u32,
+            )]
+        } else {
+            vec![(raw_joined.as_str(), span.start_byte, span.end_byte)]
+        };
+        let snip = EmbeddedSnippet::from_host_lines(
+            LanguageId::Shell,
+            Some(dialect),
+            &host_lines,
+            span,
+            false,
+        );
+        let host = build_docker_host_context(
+            path,
+            stage,
+            &global_args,
+            &global_arg_spans,
+            &stages,
+            stage_idx_opt,
+            &stage_shell,
+        );
+        let remaining = limits.max_graph_nodes.saturating_sub(unit.resources.len());
+        let rep = analyze_shell_with_context(&snip, &host, remaining);
+        if rep.has_curl_pipe_shell {
+            unit.resources[res_idx]
+                .attributes
+                .insert("has_curl_pipe_shell".into(), "true".into());
+        }
+        if rep.has_unquoted_eval {
+            unit.resources[res_idx]
+                .attributes
+                .insert("has_unquoted_eval".into(), "true".into());
+        }
+        unit.resources.extend(rep.issue_nodes);
+        snippets.push(snip);
     }
 
     let stage_count = stages.len();
@@ -656,7 +1355,7 @@ pub fn analyze_dockerfile_for_target(
         ));
     }
 
-    unit
+    (unit, snippets)
 }
 
 fn empty_docker_unit(path: &RepoPath, src: &str, lang: LanguageId) -> UnitFacts {

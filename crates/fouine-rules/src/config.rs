@@ -277,6 +277,7 @@ fn self_domain_prefixes(domain: &str) -> &'static [&'static str] {
         "PHP" => &["php-"],
         "CPP" => &["cpp-", "c-"],
         "RB" => &["rb-", "ruby-"],
+        "SH" => &["sh-", "shell-", "bash-"],
         "K8S" => &["k8s-", "kubernetes-", "helm-"],
         "TF" => &["tf-", "terraform-", "hcl-"],
         "DOCKER" => &["docker-", "dockerfile-"],
@@ -303,6 +304,15 @@ fn language_matches_domain(domain: &str, langs: &[LanguageId]) -> bool {
             .iter()
             .all(|l| matches!(l, LanguageId::Cpp | LanguageId::C)),
         "RB" => langs == [LanguageId::Ruby],
+        "SH" => {
+            langs.contains(&LanguageId::Shell)
+                && langs.iter().all(|l| {
+                    matches!(
+                        l,
+                        LanguageId::Shell | LanguageId::Dockerfile | LanguageId::Kubernetes
+                    )
+                })
+        }
         "K8S" => langs
             .iter()
             .all(|l| matches!(l, LanguageId::Kubernetes | LanguageId::Helm)),

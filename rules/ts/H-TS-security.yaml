@@ -111,3 +111,12 @@ rules:
     metadata:
       cwe: CWE-614
     pattern: "httpOnly: false"
+  - id: H-TS-022
+    concern: security
+    name: dom-innerhtml-template
+    languages: [ts]
+    severity: WARNING
+    message: Interpolated template literal assigned directly to innerHTML can introduce DOM XSS (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern: "$EL.innerHTML = `...${$X}...`"

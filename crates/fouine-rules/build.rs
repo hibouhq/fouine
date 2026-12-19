@@ -282,6 +282,7 @@ fn is_active_code_or_iac_domain(domain: &str) -> bool {
             | "PHP"
             | "CPP"
             | "RB"
+            | "SH"
             | "K8S"
             | "TF"
             | "DOCKER"
@@ -306,6 +307,7 @@ fn collect_langs(item: &serde_json::Value, kind: Option<&str>) -> Vec<String> {
                     "c" => "c",
                     "cc" | "cpp" | "cxx" | "c++" => "cpp",
                     "rb" | "ruby" => "ruby",
+                    "sh" | "shell" | "bash" | "zsh" | "ksh" | "dash" | "ash" => "shell",
                     "helm" => "helm",
                     "k8s" | "kubernetes" | "yaml" => "kubernetes",
                     "tf" | "terraform" | "hcl" => "terraform",
@@ -340,6 +342,12 @@ fn domain_matches_langs(domain: &str, langs: &[String]) -> bool {
         "PHP" => langs == ["php"],
         "CPP" => langs.iter().all(|l| l == "cpp" || l == "c"),
         "RB" => langs == ["ruby"],
+        "SH" => {
+            langs.iter().any(|l| l == "shell")
+                && langs
+                    .iter()
+                    .all(|l| l == "shell" || l == "dockerfile" || l == "kubernetes")
+        }
         "K8S" => langs.iter().all(|l| l == "kubernetes" || l == "helm"),
         "TF" => langs == ["terraform"],
         "DOCKER" => langs == ["dockerfile"],
@@ -372,6 +380,7 @@ fn validate_name(rel: &str, id: &str, domain: &str, name: &str) {
         "PHP" => &["php-"],
         "CPP" => &["cpp-", "c-"],
         "RB" => &["rb-", "ruby-"],
+        "SH" => &["sh-", "shell-", "bash-"],
         "K8S" => &["k8s-", "kubernetes-", "helm-"],
         "TF" => &["tf-", "terraform-", "hcl-"],
         "DOCKER" => &["docker-", "dockerfile-"],

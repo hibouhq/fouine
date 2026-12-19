@@ -81,6 +81,7 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-CPP-002 | [sql-injection](../rules/cpp/H-CPP-taint.yaml) | security | — |
 | H-CPP-003 | [path-traversal](../rules/cpp/H-CPP-taint.yaml) | security | — |
 | H-CPP-004 | [buffer-overflow](../rules/cpp/H-CPP-taint.yaml) | security | — |
+| H-CPP-005 | [double-free](../rules/cpp/H-CPP-security.yaml) | security | — |
 | H-CS-001 | [sql-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-002 | [command-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-003 | [path-traversal](../rules/csharp/H-CS-taint.yaml) | security | — |
@@ -131,6 +132,10 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-JAVA-021 | [cookie-insecure](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-022 | [cookie-not-httponly](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-023 | [script-engine-eval](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-024 | [weak-random](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-025 | [trust-manager-skip-verify](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-026 | [ldap-object-deserialization](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-027 | [gcm-static-iv](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-KT-001 | [sql-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-002 | [command-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-003 | [path-traversal](../rules/kotlin/H-KT-taint.yaml) | security | — |
@@ -183,6 +188,11 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-RUST-013 | [jwt-unverified](../rules/rust/H-RUST-security.yaml) | security | — |
 | H-RUST-014 | [world-writable-permissions](../rules/rust/H-RUST-security.yaml) | security | — |
 | H-RUST-015 | [predictable-temp-path](../rules/rust/H-RUST-security.yaml) | security | — |
+| H-SH-001 | [dynamic-eval-execution](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-002 | [host-input-command-injection](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-003 | [undefined-or-out-of-scope-variable](../rules/shell/H-SH-security.yaml) | reliability | — |
+| H-SH-004 | [bashism-in-posix-script](../rules/shell/H-SH-security.yaml) | reliability | — |
+| H-SH-005 | [curl-insecure-tls](../rules/shell/H-SH-security.yaml) | security | — |
 | H-TS-001 | [sql-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-002 | [command-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-003 | [reflected-xss](../rules/ts/H-TS-taint.yaml) | security | — |
@@ -204,6 +214,7 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-TS-019 | [child-process-shell-true](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-020 | [cors-wildcard](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-021 | [cookie-insecure](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-022 | [dom-innerhtml-template](../rules/ts/H-TS-security.yaml) | security | — |
 
 ## Secret detectors
 

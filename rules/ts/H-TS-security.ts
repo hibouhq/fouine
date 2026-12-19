@@ -48,5 +48,15 @@ export function testCases(code: string, tok: string, html: string) {
     httpOnly: false,
   };
 
+  const el = document.createElement("div");
+  // ruleid: H-TS-022
+  el.innerHTML = `<p>${html}</p>`;
+  // ruleid: H-TS-022
+  el.innerHTML = `${code}`;
+  // ok: H-TS-022
+  el.textContent = `<p>${html}</p>`;
+  // ok: H-TS-022
+  el.innerHTML = `<p>static</p>`;
+
   return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts };
 }

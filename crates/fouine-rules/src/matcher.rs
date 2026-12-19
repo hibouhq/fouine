@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Tree};
 
 use fouine_core::{DetMap, DetSet, RuleId};
-use fouine_ir::SourceSpan;
+use fouine_ir::{ReturnTypeModel, SourceSpan, type_matches_any_suffix};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +30,8 @@ pub enum PatToken {
     Wildcard,
     Ellipsis(Option<String>),
     Literal(String),
+    /// In-memory only (never serialized): matches an identifier only when NOT preceded by `.`, `::`, or `->`.
+    UnqualifiedImportedIdent(String),
     AnyString,
     StringMetavar(String),
     StringRegex(String),
@@ -74,6 +76,10 @@ pub enum RuleClause {
         metavariable: String,
         clause: Box<RuleClause>,
     },
+    MetavariableType {
+        metavariable: String,
+        types: Vec<String>,
+    },
     FocusMetavariable(String),
 }
 
@@ -98,7 +104,7 @@ fn cached_regex_is_match(pattern: &str, hay1: &str, hay2: Option<&str>) -> bool 
 
 fn parse_string_regex_literal(quoted: &str) -> Option<String> {
     let quote = quoted.chars().next()?;
-    if !matches!(quote, '"' | '\'') || !quoted.ends_with(quote) || quoted.len() < 6 {
+    if !matches!(quote, '"' | '\'' | '`') || !quoted.ends_with(quote) || quoted.len() < 6 {
         return None;
     }
     let inner = &quoted[quote.len_utf8()..quoted.len() - quote.len_utf8()];
@@ -346,6 +352,132 @@ pub fn tokenize_pattern(snippet: &str) -> Vec<PatToken> {
         if bytes[i..].starts_with(b"...") {
             out.push(PatToken::Ellipsis(None));
             i += 3;
+            continue;
+        }
+        // JS/TS template literal `` `...` `` (static or interpolated `${...}`)
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            let mut has_interp = false;
+            let mut interp_depth = 0usize;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if escaped {
+                    escaped = false;
+                    i += snippet[i..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                if nb == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if interp_depth == 0 {
+                    if nb == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i..].starts_with(b"${") {
+                        has_interp = true;
+                        interp_depth = 1;
+                        i += 2;
+                        continue;
+                    }
+                } else if nb == b'{' {
+                    interp_depth += 1;
+                } else if nb == b'}' {
+                    interp_depth -= 1;
+                }
+                i += snippet[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            let raw_tpl = &snippet[start..i];
+            if !has_interp {
+                let inner_unquoted = if raw_tpl.len() >= 2 && raw_tpl.ends_with('`') {
+                    Some(&raw_tpl[1..raw_tpl.len() - 1])
+                } else {
+                    None
+                };
+                if inner_unquoted == Some("...") {
+                    out.push(PatToken::AnyString);
+                } else if let Some(inner) = inner_unquoted
+                    && inner.starts_with('$')
+                    && inner.len() > 1
+                    && inner != "$_"
+                    && inner[1..]
+                        .bytes()
+                        .all(|ch_b| ch_b.is_ascii_alphanumeric() || ch_b == b'_')
+                {
+                    out.push(PatToken::StringMetavar(inner.to_string()));
+                } else if let Some(re) = parse_string_regex_literal(raw_tpl) {
+                    out.push(PatToken::StringRegex(re));
+                } else {
+                    out.push(PatToken::Literal(raw_tpl.to_string()));
+                }
+                continue;
+            }
+            // Interpolated template pattern: `` `...${$X}...` `` -> [` Literal("`"), ..., Literal("${"), $X, Literal("}"), ..., Literal("`") `]
+            let body = raw_tpl
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .unwrap_or(raw_tpl);
+            out.push(PatToken::Literal("`".into()));
+            let bbytes = body.as_bytes();
+            let mut bi = 0usize;
+            let mut seg_start = 0usize;
+            while bi < bbytes.len() {
+                if bbytes[bi..].starts_with(b"...") {
+                    let seg = body[seg_start..bi].trim();
+                    if !seg.is_empty() {
+                        out.push(PatToken::Literal(seg.to_string()));
+                    }
+                    out.push(PatToken::Ellipsis(None));
+                    bi += 3;
+                    seg_start = bi;
+                    continue;
+                }
+                if bbytes[bi..].starts_with(b"${") {
+                    let seg = body[seg_start..bi].trim();
+                    if !seg.is_empty() {
+                        out.push(PatToken::Literal(seg.to_string()));
+                    }
+                    out.push(PatToken::Literal("${".into()));
+                    bi += 2;
+                    let expr_start = bi;
+                    let mut depth = 1usize;
+                    while bi < bbytes.len() && depth > 0 {
+                        if bbytes[bi] == b'{' {
+                            depth += 1;
+                        } else if bbytes[bi] == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        bi += body[bi..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    let expr = &body[expr_start..bi];
+                    out.extend(tokenize_pattern(expr));
+                    out.push(PatToken::Literal("}".into()));
+                    if bi < bbytes.len() && bbytes[bi] == b'}' {
+                        bi += 1;
+                    }
+                    seg_start = bi;
+                    continue;
+                }
+                bi += body[bi..].chars().next().map_or(1, char::len_utf8);
+            }
+            let tail = body[seg_start..].trim();
+            if !tail.is_empty() {
+                out.push(PatToken::Literal(tail.to_string()));
+            }
+            out.push(PatToken::Literal("`".into()));
+            continue;
+        }
+        // Template substitution opener `${`
+        if bytes[i..].starts_with(b"${") {
+            out.push(PatToken::Literal("${".into()));
+            i += 2;
             continue;
         }
         // Variadic metavariable `$...ARGS` or standard metavariable `$VAR` / `$_`
@@ -732,6 +864,11 @@ fn collect_leaf_tokens<'a>(tree: &'a Tree, src: &'a str) -> Vec<SrcToken<'a>> {
                 kind,
                 "string_literal" | "interpreted_string_literal" | "raw_string_literal" | "string"
             )
+            || (kind == "template_string"
+                && (0..node.named_child_count()).all(|i| {
+                    node.named_child(i)
+                        .is_none_or(|c| c.kind() != "template_substitution")
+                }))
         {
             let s = node.start_byte();
             let e = node.end_byte();
@@ -744,12 +881,69 @@ fn collect_leaf_tokens<'a>(tree: &'a Tree, src: &'a str) -> Vec<SrcToken<'a>> {
                             .get(prev_end..s)
                             .is_some_and(|gap| gap.contains(&b'\n'));
                     prev_end = e;
-                    out.push(SrcToken {
-                        text: trimmed,
-                        start: s,
-                        end: e,
-                        newline_before,
-                    });
+                    if kind == "word" && node.child_count() == 0 {
+                        let lead = txt.len() - txt.trim_start().len();
+                        let base = s + lead;
+                        let bytes = trimmed.as_bytes();
+                        let mut i = 0usize;
+                        let mut first_sub = true;
+                        while i < bytes.len() {
+                            if bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                                continue;
+                            }
+                            let sub_start = i;
+                            if let Some(first_ch) = trimmed[i..].chars().next()
+                                && (first_ch.is_alphanumeric() || first_ch == '_')
+                            {
+                                for ch in trimmed[i..].chars() {
+                                    if ch.is_alphanumeric() || ch == '_' {
+                                        i += ch.len_utf8();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else if matches!(
+                                bytes.get(i..i + 2),
+                                Some(
+                                    b"=="
+                                        | b"!="
+                                        | b"<="
+                                        | b">="
+                                        | b"&&"
+                                        | b"||"
+                                        | b"::"
+                                        | b"->"
+                                        | b"=>"
+                                        | b":="
+                                )
+                            ) {
+                                i += 2;
+                            } else if let Some(ch) = trimmed[i..].chars().next() {
+                                i += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                            out.push(SrcToken {
+                                text: &trimmed[sub_start..i],
+                                start: base + sub_start,
+                                end: base + i,
+                                newline_before: if first_sub {
+                                    first_sub = false;
+                                    newline_before
+                                } else {
+                                    false
+                                },
+                            });
+                        }
+                    } else {
+                        out.push(SrcToken {
+                            text: trimmed,
+                            start: s,
+                            end: e,
+                            newline_before,
+                        });
+                    }
                 }
             }
         } else {
@@ -826,6 +1020,304 @@ fn normalize_token_slice(slice: &[SrcToken<'_>]) -> String {
 struct MatchEnv {
     bindings: DetMap<String, (String, SourceSpan)>,
     focus_span: Option<SourceSpan>,
+    stmt_window: Option<(usize, usize)>,
+}
+
+/// Per-file Java package, type-import, static-import, and local-type table (`JLS §7.5`).
+#[derive(Clone, Debug, Default)]
+struct JavaFileImports<'a> {
+    package_segs: Vec<&'a str>,
+    explicit_type_imports: DetMap<&'a str, Vec<&'a str>>,
+    wildcard_type_imports: Vec<Vec<&'a str>>,
+    explicit_static_imports: DetMap<&'a str, (Vec<&'a str>, &'a str)>,
+    wildcard_static_imports: Vec<(Vec<&'a str>, &'a str)>,
+    local_types: DetSet<&'a str>,
+}
+
+impl<'a> JavaFileImports<'a> {
+    fn from_tokens(tokens: &[SrcToken<'a>]) -> Self {
+        let mut out = Self::default();
+        let n = tokens.len();
+        let mut i = 0usize;
+        while i < n {
+            let t = tokens[i].text;
+            if t == "package" {
+                let mut j = i + 1;
+                let mut segs = Vec::new();
+                while j < n && is_ident_token(tokens[j].text) {
+                    segs.push(tokens[j].text);
+                    j += 1;
+                    if j < n && tokens[j].text == "." {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !segs.is_empty() && j < n && tokens[j].text == ";" {
+                    out.package_segs = segs;
+                    i = j + 1;
+                    continue;
+                }
+            } else if t == "import" {
+                let mut j = i + 1;
+                let is_static = j < n && tokens[j].text == "static";
+                if is_static {
+                    j += 1;
+                }
+                let mut segs = Vec::new();
+                let mut is_wildcard = false;
+                while j < n {
+                    if tokens[j].text == "*" {
+                        is_wildcard = true;
+                        j += 1;
+                        break;
+                    }
+                    if is_ident_token(tokens[j].text) {
+                        segs.push(tokens[j].text);
+                        j += 1;
+                        if j < n && tokens[j].text == "." {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if !segs.is_empty() && j < n && tokens[j].text == ";" {
+                    if is_static {
+                        if is_wildcard && segs.len() >= 2 {
+                            let ty = segs.pop().unwrap();
+                            out.wildcard_static_imports.push((segs, ty));
+                        } else if !is_wildcard && segs.len() >= 3 {
+                            let member = segs.pop().unwrap();
+                            let ty = segs.pop().unwrap();
+                            out.explicit_static_imports.insert(member, (segs, ty));
+                        }
+                    } else if is_wildcard {
+                        out.wildcard_type_imports.push(segs);
+                    } else if segs.len() >= 2 {
+                        let ty = segs.pop().unwrap();
+                        out.explicit_type_imports.insert(ty, segs);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else if matches!(t, "class" | "interface" | "enum" | "record")
+                && let Some(name_tok) = tokens.get(i + 1)
+                && is_ident_token(name_tok.text)
+            {
+                out.local_types.insert(name_tok.text);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn has_any_context(&self) -> bool {
+        !self.package_segs.is_empty()
+            || !self.explicit_type_imports.is_empty()
+            || !self.wildcard_type_imports.is_empty()
+            || !self.explicit_static_imports.is_empty()
+            || !self.wildcard_static_imports.is_empty()
+            || !self.local_types.is_empty()
+    }
+
+    fn resolves_unqualified_type(&self, pkg: &[&str], short_ty: &str) -> bool {
+        if let Some(imp_pkg) = self.explicit_type_imports.get(short_ty) {
+            return imp_pkg.as_slice() == pkg;
+        }
+        if self.local_types.contains(short_ty) && !self.package_segs.is_empty() {
+            return self.package_segs.as_slice() == pkg;
+        }
+        if pkg == ["java", "lang"] {
+            return true;
+        }
+        if !self.package_segs.is_empty() && self.package_segs.as_slice() == pkg {
+            return true;
+        }
+        self.wildcard_type_imports
+            .iter()
+            .any(|w| w.as_slice() == pkg)
+    }
+
+    fn resolves_static_import(&self, pkg: &[&str], short_ty: &str, member: &str) -> bool {
+        if let Some((imp_pkg, imp_ty)) = self.explicit_static_imports.get(member) {
+            return imp_pkg.as_slice() == pkg && *imp_ty == short_ty;
+        }
+        self.wildcard_static_imports
+            .iter()
+            .any(|(w_pkg, w_ty)| w_pkg.as_slice() == pkg && *w_ty == short_ty)
+    }
+}
+
+struct MatchContext<'a> {
+    return_type_models: &'a [ReturnTypeModel],
+    java_imports: &'a JavaFileImports<'a>,
+}
+
+fn find_first_qualified_java_type(pat: &[PatToken]) -> Option<(usize, usize, Vec<&str>, &str)> {
+    let mut i = 0usize;
+    while i < pat.len() {
+        let preceded_by_dot = i > 0
+            && matches!(
+                &pat[i - 1],
+                PatToken::Literal(s) if matches!(s.as_str(), "." | "::" | "->")
+            );
+        if !preceded_by_dot
+            && let PatToken::Literal(first) = &pat[i]
+            && first.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            let mut j = i;
+            let mut pkg_segs: Vec<&str> = Vec::new();
+            while j + 1 < pat.len() {
+                if let (PatToken::Literal(seg), PatToken::Literal(dot)) = (&pat[j], &pat[j + 1])
+                    && dot == "."
+                    && seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                    && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    pkg_segs.push(seg.as_str());
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            if !pkg_segs.is_empty()
+                && let Some(PatToken::Literal(ty)) = pat.get(j)
+                && ty.len() >= 2
+                && ty.as_bytes()[0].is_ascii_uppercase()
+                && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some((i, j + 1, pkg_segs, ty.as_str()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_pat_for_java_imports(
+    pat: &[PatToken],
+    imports: &JavaFileImports<'_>,
+) -> Vec<Vec<PatToken>> {
+    let mut out = vec![pat.to_vec()];
+    if !imports.has_any_context() {
+        return out;
+    }
+    let Some((start, end, pkg_segs, short_ty)) = find_first_qualified_java_type(pat) else {
+        return out;
+    };
+    let head_ok_for_unqual = start == 0
+        || matches!(
+            &pat[start - 1],
+            PatToken::Literal(s) if matches!(s.as_str(), "new" | "implements" | "extends" | "," | "(" | "{" | ";")
+        );
+    if head_ok_for_unqual && imports.resolves_unqualified_type(&pkg_segs, short_ty) {
+        let mut short_pat = pat[..start].to_vec();
+        if start == 0 {
+            short_pat.push(PatToken::UnqualifiedImportedIdent(short_ty.to_string()));
+        } else {
+            short_pat.push(PatToken::Literal(short_ty.to_string()));
+        }
+        short_pat.extend_from_slice(&pat[end..]);
+        if short_pat != pat && out.len() < 4 {
+            out.push(short_pat);
+        }
+    }
+    if start == 0
+        && let (Some(PatToken::Literal(dot)), Some(PatToken::Literal(member))) =
+            (pat.get(end), pat.get(end + 1))
+        && dot == "."
+        && is_ident_token(member)
+        && imports.resolves_static_import(&pkg_segs, short_ty, member)
+    {
+        let mut static_pat = Vec::with_capacity(pat.len().saturating_sub(end + 1));
+        static_pat.push(PatToken::UnqualifiedImportedIdent(member.clone()));
+        static_pat.extend_from_slice(&pat[end + 2..]);
+        if out.len() < 4 {
+            out.push(static_pat);
+        }
+    }
+    out
+}
+
+fn specialize_clause_for_java_imports(
+    clause: &RuleClause,
+    imports: &JavaFileImports<'_>,
+) -> RuleClause {
+    if !imports.has_any_context() {
+        return clause.clone();
+    }
+    match clause {
+        RuleClause::Pattern(pat) => {
+            let variants = expand_pat_for_java_imports(pat, imports);
+            if variants.len() == 1 {
+                RuleClause::Pattern(variants.into_iter().next().unwrap())
+            } else {
+                RuleClause::PatternEither(variants.into_iter().map(RuleClause::Pattern).collect())
+            }
+        }
+        RuleClause::PatternInside(pat) => {
+            let variants = expand_pat_for_java_imports(pat, imports);
+            if variants.len() == 1 {
+                RuleClause::PatternInside(variants.into_iter().next().unwrap())
+            } else {
+                RuleClause::PatternEither(
+                    variants
+                        .into_iter()
+                        .map(RuleClause::PatternInside)
+                        .collect(),
+                )
+            }
+        }
+        RuleClause::PatternNot(pat) => {
+            let variants = expand_pat_for_java_imports(pat, imports);
+            if variants.len() == 1 {
+                RuleClause::PatternNot(variants.into_iter().next().unwrap())
+            } else {
+                RuleClause::Patterns(variants.into_iter().map(RuleClause::PatternNot).collect())
+            }
+        }
+        RuleClause::PatternNotInside(pat) => {
+            let variants = expand_pat_for_java_imports(pat, imports);
+            if variants.len() == 1 {
+                RuleClause::PatternNotInside(variants.into_iter().next().unwrap())
+            } else {
+                RuleClause::Patterns(
+                    variants
+                        .into_iter()
+                        .map(RuleClause::PatternNotInside)
+                        .collect(),
+                )
+            }
+        }
+        RuleClause::PatternEither(branches) => RuleClause::PatternEither(
+            branches
+                .iter()
+                .map(|b| specialize_clause_for_java_imports(b, imports))
+                .collect(),
+        ),
+        RuleClause::Patterns(clauses) => RuleClause::Patterns(
+            clauses
+                .iter()
+                .map(|c| specialize_clause_for_java_imports(c, imports))
+                .collect(),
+        ),
+        RuleClause::MetavariablePattern {
+            metavariable,
+            clause: inner,
+        } => RuleClause::MetavariablePattern {
+            metavariable: metavariable.clone(),
+            clause: Box::new(specialize_clause_for_java_imports(inner, imports)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn is_preceded_by_member_op(all_tokens: &[SrcToken<'_>], start_byte: usize) -> bool {
+    let idx = all_tokens.partition_point(|t| t.start < start_byte);
+    idx > 0 && matches!(all_tokens[idx - 1].text, "." | "::" | "->")
 }
 
 /// Deterministic bounded DP memoization table (`ADR-007 §2.2`):
@@ -944,15 +1436,17 @@ fn unquote_string_token(txt: &str) -> Option<&str> {
 fn literals_present_in_order(pat: &[PatToken], src: &[SrcToken<'_>]) -> bool {
     let mut pos = 0usize;
     for (idx, tok) in pat.iter().enumerate() {
-        if let PatToken::Literal(lit) = tok {
-            if is_optional_trailing_comma(pat, idx) || is_optional_annot_paren(pat, idx) {
-                continue;
-            }
-            let Some(rel) = src[pos..].iter().position(|t| lit_matches_tok(lit, t.text)) else {
-                return false;
-            };
-            pos += rel + 1;
+        let lit = match tok {
+            PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l) => l.as_str(),
+            _ => continue,
+        };
+        if is_optional_trailing_comma(pat, idx) || is_optional_annot_paren(pat, idx) {
+            continue;
         }
+        let Some(rel) = src[pos..].iter().position(|t| lit_matches_tok(lit, t.text)) else {
+            return false;
+        };
+        pos += rel + 1;
     }
     true
 }
@@ -966,18 +1460,21 @@ fn next_anchor_matches(
 ) -> bool {
     match pat.get(next_pi) {
         None => allow_prefix || end == src.len(),
-        Some(PatToken::Literal(lit)) => {
+        Some(PatToken::Literal(lit) | PatToken::UnqualifiedImportedIdent(lit)) => {
             if end < src.len() && lit_matches_tok(lit, src[end].text) {
+                let mut prev_lit = lit.as_str();
                 let mut k = 1usize;
-                while k < 4 {
+                while k < 4 && !matches!(prev_lit, "implements" | "extends") {
                     match pat.get(next_pi + k) {
-                        Some(PatToken::Literal(next_l))
-                            if !is_optional_trailing_comma(pat, next_pi + k)
-                                && !(lit == ")" && next_l == "{") =>
+                        Some(
+                            PatToken::Literal(next_l) | PatToken::UnqualifiedImportedIdent(next_l),
+                        ) if !is_optional_trailing_comma(pat, next_pi + k)
+                            && !(prev_lit == ")" && next_l == "{") =>
                         {
                             if end + k >= src.len() || !lit_matches_tok(next_l, src[end + k].text) {
                                 return false;
                             }
+                            prev_lit = next_l.as_str();
                             k += 1;
                         }
                         _ => break,
@@ -1009,7 +1506,7 @@ fn ellipsis_max_end(
     let mut checked = 0usize;
     for (rel_idx, tok) in pat[after_pi..].iter().enumerate() {
         let abs_idx = after_pi + rel_idx;
-        if let PatToken::Literal(lit) = tok
+        if let PatToken::Literal(lit) | PatToken::UnqualifiedImportedIdent(lit) = tok
             && !is_optional_trailing_comma(pat, abs_idx)
         {
             let rel_last = src[si..]
@@ -1321,6 +1818,322 @@ fn token_set_mentions_pkg_tokens(pkg_tokens: &[String], file_tokens: &DetSet<&st
     })
 }
 
+fn split_type_pkg_and_short(ty: &str) -> (Vec<&str>, &str) {
+    let base = ty
+        .trim()
+        .split('<')
+        .next()
+        .unwrap_or(ty.trim())
+        .trim_matches(|c: char| matches!(c, '[' | ']' | '*' | '&' | '?'));
+    let segs: Vec<&str> = base.split(['.', ':']).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        (Vec::new(), "")
+    } else if segs.len() == 1 {
+        (Vec::new(), segs[0])
+    } else {
+        let short = segs[segs.len() - 1];
+        let pkg = segs[..segs.len() - 1]
+            .iter()
+            .copied()
+            .filter(|s| s.bytes().next().is_some_and(|b| b.is_ascii_lowercase()))
+            .collect();
+        (pkg, short)
+    }
+}
+
+fn find_var_assigned_rhs<'a>(
+    all_tokens: &'a [SrcToken<'a>],
+    var_name: &str,
+) -> Option<&'a [SrcToken<'a>]> {
+    let n = all_tokens.len();
+    for i in 0..n {
+        if all_tokens[i].text != var_name {
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| all_tokens[p].text);
+        if matches!(prev, Some("." | "::" | "->")) {
+            continue;
+        }
+        let rhs_start = if i + 2 < n && matches!(all_tokens[i + 1].text, "=" | ":=") {
+            // Skip `==`, `!=`, `<=`, `>=` (already separate tokens) and allow simple var/decl assignments.
+            if matches!(prev, Some("return" | "if" | "while" | "for" | ",")) {
+                continue;
+            }
+            i + 2
+        } else {
+            continue;
+        };
+        let mut depth = 0isize;
+        let mut end = rhs_start;
+        while end < n && end - rhs_start < 64 {
+            let t = all_tokens[end].text;
+            match t {
+                "(" | "[" | "{" | "${" => depth += 1,
+                ")" | "]" | "}" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ";" | "," if depth == 0 => break,
+                _ if depth == 0 && end > rhs_start && all_tokens[end].newline_before => {
+                    let p = all_tokens[end - 1].text;
+                    if !allows_newline_continuation_after(p)
+                        && !allows_newline_continuation_before(t)
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        if end > rhs_start {
+            return Some(&all_tokens[rhs_start..end]);
+        }
+    }
+    None
+}
+
+fn split_call_receiver_and_method<'a>(
+    expr: &'a [SrcToken<'a>],
+) -> Option<(Option<&'a [SrcToken<'a>]>, &'a str, String)> {
+    let expr = strip_outer_parens(expr);
+    if expr.len() < 3 || expr.last().is_none_or(|t| t.text != ")") {
+        return None;
+    }
+    // Find matching '(' for the trailing ')'.
+    let mut depth = 0isize;
+    let mut open_idx = None;
+    for (idx, tok) in expr.iter().enumerate().rev() {
+        match tok.text {
+            ")" => depth += 1,
+            "(" => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    if open == 0 {
+        return None;
+    }
+    let method_tok = expr[open - 1].text;
+    if !is_ident_token(method_tok) || is_stmt_or_ctrl_keyword(method_tok) {
+        return None;
+    }
+    let callee_slice = &expr[..open];
+    let full_callee = callee_slice
+        .iter()
+        .map(|t| t.text)
+        .collect::<Vec<_>>()
+        .join("");
+    let recv = if open >= 2 && matches!(expr[open - 2].text, "." | "::" | "->") {
+        Some(&expr[..open - 2])
+    } else {
+        None
+    };
+    Some((recv, method_tok, full_callee))
+}
+
+fn intra_file_method_return_type<'a>(
+    all_tokens: &'a [SrcToken<'a>],
+    method_name: &str,
+) -> Option<&'a str> {
+    let n = all_tokens.len();
+    for i in 1..n {
+        if all_tokens[i].text != method_name {
+            continue;
+        }
+        if !all_tokens.get(i + 1).is_some_and(|t| t.text == "(") {
+            continue;
+        }
+        let Some(after_params) = balanced_paren_end(all_tokens, i + 1) else {
+            continue;
+        };
+        let is_def = all_tokens.get(after_params).is_some_and(|t| t.text == "{")
+            || sig_to_block_brace_start(all_tokens, after_params).is_some();
+        if !is_def {
+            continue;
+        }
+        let prev = all_tokens[i - 1].text;
+        let ret = if prev == ">" {
+            // Walk back past generic type arguments `Foo<Bar>`
+            let mut depth = 0isize;
+            let mut k = i - 1;
+            loop {
+                match all_tokens[k].text {
+                    ">" => depth += 1,
+                    "<" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break k.checked_sub(1).map(|idx| all_tokens[idx].text);
+                        }
+                    }
+                    _ => {}
+                }
+                if k == 0 {
+                    break None;
+                }
+                k -= 1;
+            }
+        } else {
+            Some(prev)
+        };
+        if let Some(rt) = ret
+            && is_ident_token(rt)
+            && !is_decl_modifier_tok(rt)
+            && !matches!(rt, "return" | "new" | "def" | "func" | "fn" | "function")
+        {
+            return Some(rt);
+        }
+    }
+    None
+}
+
+fn expr_matches_any_type<'a>(
+    expr: &'a [SrcToken<'a>],
+    targets: &[String],
+    all_tokens: &'a [SrcToken<'a>],
+    ctx: &MatchContext<'_>,
+    depth: usize,
+    visited: &mut DetSet<&'a str>,
+) -> bool {
+    if depth > 6 || expr.is_empty() || targets.is_empty() {
+        return false;
+    }
+    let expr = strip_outer_parens(expr);
+    if expr.is_empty() {
+        return false;
+    }
+
+    // Helper: check if an inferred concrete/short type matches any target type.
+    let inferred_matches = |inferred: &str| -> bool {
+        if type_matches_any_suffix(inferred, targets) {
+            return true;
+        }
+        let (inf_pkg, inf_short) = split_type_pkg_and_short(inferred);
+        targets.iter().any(|tgt| {
+            let (tgt_pkg, tgt_short) = split_type_pkg_and_short(tgt);
+            if inf_short != tgt_short {
+                return false;
+            }
+            if inf_pkg.is_empty() && !tgt_pkg.is_empty() && ctx.java_imports.has_any_context() {
+                return ctx
+                    .java_imports
+                    .resolves_unqualified_type(&tgt_pkg, tgt_short);
+            }
+            if !inf_pkg.is_empty() && tgt_pkg.is_empty() {
+                return true;
+            }
+            inf_pkg == tgt_pkg
+        })
+    };
+
+    // 1. Constructor expression: `new [pkg.]Type[<...>](...)`
+    if expr.len() >= 2 && expr[0].text == "new" {
+        let mut k = 1usize;
+        let mut segs = Vec::new();
+        while k < expr.len() && is_ident_token(expr[k].text) {
+            segs.push(expr[k].text);
+            k += 1;
+            if k < expr.len() && expr[k].text == "." {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if !segs.is_empty() {
+            let ctor_ty = segs.join(".");
+            return inferred_matches(&ctor_ty);
+        }
+    }
+
+    // 2. Identifier `v` or `this.field` / `self.field`
+    let ident_opt = if expr.len() == 1 && is_ident_token(expr[0].text) {
+        Some(expr[0].text)
+    } else if expr.len() == 3
+        && matches!(expr[0].text, "this" | "self")
+        && expr[1].text == "."
+        && is_ident_token(expr[2].text)
+    {
+        Some(expr[2].text)
+    } else {
+        None
+    };
+    if let Some(v) = ident_opt {
+        for tgt in targets {
+            let (tgt_pkg, tgt_short) = split_type_pkg_and_short(tgt);
+            if tgt_short.is_empty() {
+                continue;
+            }
+            let pkg_ok = tgt_pkg.is_empty()
+                || (ctx.java_imports.has_any_context()
+                    && ctx
+                        .java_imports
+                        .resolves_unqualified_type(&tgt_pkg, tgt_short))
+                || file_mentions_pkg_tokens(
+                    &tgt_pkg.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                    all_tokens,
+                );
+            if pkg_ok && var_has_declared_type(all_tokens, v, tgt_short) {
+                return true;
+            }
+        }
+        if visited.insert(v)
+            && let Some(rhs) = find_var_assigned_rhs(all_tokens, v)
+        {
+            return expr_matches_any_type(rhs, targets, all_tokens, ctx, depth + 1, visited);
+        }
+        return false;
+    }
+
+    // 3. Call / chained call expression: `<recv>.<method>(...)` or `<callee>(...)`
+    if let Some((recv_opt, method_name, full_callee)) = split_call_receiver_and_method(expr) {
+        for model in ctx.return_type_models {
+            let call_matches = model
+                .call_equals
+                .iter()
+                .any(|c| c == &full_callee || full_callee.ends_with(&format!(".{c}")))
+                || model.method_names.iter().any(|m| m == method_name);
+            if !call_matches {
+                continue;
+            }
+            let recv_ok = if model.receiver_types.is_empty() {
+                true
+            } else if let Some(recv) = recv_opt {
+                // Static receiver (`DriverManager.getConnection`) or typed/modeled receiver expr.
+                let recv_str = recv.iter().map(|t| t.text).collect::<Vec<_>>().join("");
+                type_matches_any_suffix(&recv_str, &model.receiver_types)
+                    || expr_matches_any_type(
+                        recv,
+                        &model.receiver_types,
+                        all_tokens,
+                        ctx,
+                        depth + 1,
+                        visited,
+                    )
+            } else {
+                false
+            };
+            if recv_ok && model.return_types.iter().any(|rt| inferred_matches(rt)) {
+                return true;
+            }
+        }
+        if let Some(intra_ret) = intra_file_method_return_type(all_tokens, method_name)
+            && inferred_matches(intra_ret)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Evaluates whether `candidate` slice satisfies `(short_ty $VAR)` at pattern index `pi`.
 fn typed_metavar_candidate_matches<'a>(
     short_ty: &str,
@@ -1328,7 +2141,8 @@ fn typed_metavar_candidate_matches<'a>(
     pi: usize,
     pat: &[PatToken],
     candidate: &'a [SrcToken<'a>],
-    all_tokens: &[SrcToken<'_>],
+    all_tokens: &'a [SrcToken<'a>],
+    ctx: &MatchContext<'_>,
 ) -> Option<(&'a str, SourceSpan, String)> {
     // 1. Typed variable declaration slice (`[final] [java.io.]File f` in `(java.io.File $F) = ...`):
     if candidate.len() >= 2
@@ -1355,6 +2169,18 @@ fn typed_metavar_candidate_matches<'a>(
             let span = SourceSpan::new(candidate[0].start as u32, candidate[0].end as u32);
             return Some((v, span, v.to_string()));
         }
+        if !ctx.return_type_models.is_empty() {
+            let full_ty = if pkg_tokens.is_empty() {
+                short_ty.to_string()
+            } else {
+                format!("{}.{short_ty}", pkg_tokens.join("."))
+            };
+            let mut visited = DetSet::new();
+            if expr_matches_any_type(candidate, &[full_ty], all_tokens, ctx, 0, &mut visited) {
+                let span = SourceSpan::new(candidate[0].start as u32, candidate[0].end as u32);
+                return Some((v, span, v.to_string()));
+            }
+        }
         return None;
     }
     if candidate.len() == 3
@@ -1371,6 +2197,24 @@ fn typed_metavar_candidate_matches<'a>(
             return Some((field, span, norm));
         }
         return None;
+    }
+
+    // 2b. External return-type model fallback for call expressions (`(HttpSession $S).setAttribute(...)`).
+    if !ctx.return_type_models.is_empty() && candidate.iter().any(|t| t.text == "(") {
+        let full_ty = if pkg_tokens.is_empty() {
+            short_ty.to_string()
+        } else {
+            format!("{}.{short_ty}", pkg_tokens.join("."))
+        };
+        let mut visited = DetSet::new();
+        if expr_matches_any_type(candidate, &[full_ty], all_tokens, ctx, 0, &mut visited) {
+            let norm = normalize_token_slice(candidate);
+            let span = SourceSpan::new(
+                candidate.first().unwrap().start as u32,
+                candidate.last().unwrap().end as u32,
+            );
+            return Some(("", span, norm));
+        }
     }
 
     // 3. Call expression passed as an argument (`pi > 0`, e.g., `renderRaw(fetchCurrentReq())` in Gate 7):
@@ -1404,6 +2248,7 @@ fn match_tokens_exact_stripped(
     pat: &[PatToken],
     src: &[SrcToken<'_>],
     all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
     env: &mut MatchEnv,
 ) -> bool {
     if !literals_present_in_order(pat, src) {
@@ -1435,12 +2280,12 @@ fn match_tokens_exact_stripped(
             continue;
         }
         if start_si == 0
-            && let Some(PatToken::Literal(l)) = pat.first()
+            && let Some(PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l)) = pat.first()
             && !src.first().is_some_and(|t| lit_matches_tok(l, t.text))
         {
             continue;
         }
-        if let Some(PatToken::Literal(l)) = pat.last()
+        if let Some(PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l)) = pat.last()
             && !src.last().is_some_and(|t| lit_matches_tok(l, t.text))
         {
             return false;
@@ -1448,7 +2293,7 @@ fn match_tokens_exact_stripped(
         let mut probe = env.clone();
         let mut memo = MatchMemo::default();
         if match_tokens_rec(
-            pat, src, all_tokens, 0, start_si, None, &mut probe, &mut memo,
+            pat, src, all_tokens, ctx, 0, start_si, None, &mut probe, &mut memo,
         ) {
             *env = probe;
             return true;
@@ -1462,6 +2307,7 @@ fn match_tokens_rec(
     pat: &[PatToken],
     src: &[SrcToken<'_>],
     all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
     pi: usize,
     si: usize,
     mut prefix_out: Option<&mut Option<usize>>,
@@ -1485,6 +2331,27 @@ fn match_tokens_rec(
     }
 
     let matched = match &pat[pi] {
+        PatToken::UnqualifiedImportedIdent(lit) => {
+            if si < src.len()
+                && lit_matches_tok(lit, src[si].text)
+                && (si == 0 || !matches!(src[si - 1].text, "." | "::" | "->"))
+                && !is_preceded_by_member_op(all_tokens, src[si].start)
+            {
+                match_tokens_rec(
+                    pat,
+                    src,
+                    all_tokens,
+                    ctx,
+                    pi + 1,
+                    si + 1,
+                    prefix_out.as_deref_mut(),
+                    env,
+                    memo,
+                )
+            } else {
+                false
+            }
+        }
         PatToken::Literal(lit) => {
             let mut ok = false;
             if si < src.len() && lit_matches_tok(lit, src[si].text) {
@@ -1500,6 +2367,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         1,
                         after_recv,
                         prefix_out.as_deref_mut(),
@@ -1516,6 +2384,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         pi + 1,
                         si + 1,
                         prefix_out.as_deref_mut(),
@@ -1524,6 +2393,67 @@ fn match_tokens_rec(
                     )
                 {
                     ok = true;
+                }
+                // Multi-interface Java `implements A, B, C {` / `extends A, B {`:
+                // allow matching any listed interface/supertype before `{`.
+                if !ok
+                    && matches!(lit.as_str(), "implements" | "extends")
+                    && let Some(brace_pos) = {
+                        let mut d = 0isize;
+                        src[si + 1..].iter().position(|t| {
+                            match t.text {
+                                "(" | "[" | "<" => d += 1,
+                                ")" | "]" | ">" => d = (d - 1).max(0),
+                                "{" if d == 0 => return true,
+                                _ => {}
+                            }
+                            false
+                        })
+                    }
+                    .map(|rel| si + 1 + rel)
+                    && let Some(open_brace_pi) = pat[pi + 1..]
+                        .iter()
+                        .position(|pt| pt == &PatToken::Literal("{".into()))
+                    && open_brace_pi > 0
+                {
+                    let iface_pat = &pat[pi + 1..pi + 1 + open_brace_pi];
+                    let list = &src[si + 1..brace_pos];
+                    let mut seg_start = 0usize;
+                    let mut d = 0isize;
+                    for idx in 0..=list.len() {
+                        let is_sep = idx == list.len() || (d == 0 && list[idx].text == ",");
+                        if idx < list.len() {
+                            match list[idx].text {
+                                "(" | "[" | "<" => d += 1,
+                                ")" | "]" | ">" => d = (d - 1).max(0),
+                                _ => {}
+                            }
+                        }
+                        if is_sep && idx > seg_start {
+                            let seg = &list[seg_start..idx];
+                            let mut saved = env.clone();
+                            if match_tokens_exact_stripped(
+                                iface_pat, seg, all_tokens, ctx, &mut saved,
+                            ) && match_tokens_rec(
+                                pat,
+                                src,
+                                all_tokens,
+                                ctx,
+                                pi + 1 + open_brace_pi,
+                                brace_pos,
+                                prefix_out.as_deref_mut(),
+                                &mut saved,
+                                memo,
+                            ) {
+                                *env = saved;
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if idx < list.len() && d == 0 && list[idx].text == "," {
+                            seg_start = idx + 1;
+                        }
+                    }
                 }
                 // After matching `@Annot`, optionally skip `(...)` in source/pattern as well as
                 // intermediate declaration modifiers (`public`, `static`, ...) before `$RET $M(...)`.
@@ -1542,6 +2472,7 @@ fn match_tokens_rec(
                             pat,
                             src,
                             all_tokens,
+                            ctx,
                             pi + 1,
                             next_src_after_parens,
                             prefix_out.as_deref_mut(),
@@ -1567,6 +2498,7 @@ fn match_tokens_rec(
                                 pat,
                                 src,
                                 all_tokens,
+                                ctx,
                                 pi + 4,
                                 mod_si,
                                 prefix_out.as_deref_mut(),
@@ -1585,6 +2517,7 @@ fn match_tokens_rec(
                                 pat,
                                 src,
                                 all_tokens,
+                                ctx,
                                 pi + 4,
                                 mod_si,
                                 prefix_out.as_deref_mut(),
@@ -1611,6 +2544,7 @@ fn match_tokens_rec(
                                 pat,
                                 src,
                                 all_tokens,
+                                ctx,
                                 pi + 1,
                                 mod_si,
                                 prefix_out.as_deref_mut(),
@@ -1640,6 +2574,7 @@ fn match_tokens_rec(
                             pat,
                             src,
                             all_tokens,
+                            ctx,
                             pi + 1,
                             mod_si,
                             prefix_out.as_deref_mut(),
@@ -1664,6 +2599,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         pi + 1,
                         brace_idx,
                         prefix_out.as_deref_mut(),
@@ -1685,6 +2621,7 @@ fn match_tokens_rec(
                     pat,
                     src,
                     all_tokens,
+                    ctx,
                     pi + 2,
                     si,
                     prefix_out.as_deref_mut(),
@@ -1706,6 +2643,7 @@ fn match_tokens_rec(
                     pat,
                     src,
                     all_tokens,
+                    ctx,
                     pi + 1,
                     si + 1,
                     prefix_out.as_deref_mut(),
@@ -1730,6 +2668,7 @@ fn match_tokens_rec(
                             pat,
                             src,
                             all_tokens,
+                            ctx,
                             pi + 1,
                             si + 1,
                             prefix_out.as_deref_mut(),
@@ -1746,6 +2685,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         pi + 1,
                         si + 1,
                         prefix_out.as_deref_mut(),
@@ -1771,6 +2711,7 @@ fn match_tokens_rec(
                     pat,
                     src,
                     all_tokens,
+                    ctx,
                     pi + 1,
                     si + 1,
                     prefix_out.as_deref_mut(),
@@ -1813,7 +2754,7 @@ fn match_tokens_rec(
                     end = after_gen;
                 } else {
                     match tok {
-                        "(" | "[" | "{" => depth += 1,
+                        "(" | "[" | "{" | "${" => depth += 1,
                         ")" | "]" | "}" => {
                             depth -= 1;
                             if depth < 0 {
@@ -1924,7 +2865,7 @@ fn match_tokens_rec(
                             pkg_tokens,
                         } => {
                             let Some((_, span, norm)) = typed_metavar_candidate_matches(
-                                short_ty, pkg_tokens, pi, pat, candidate, all_tokens,
+                                short_ty, pkg_tokens, pi, pat, candidate, all_tokens, ctx,
                             ) else {
                                 end += 1;
                                 continue;
@@ -1946,6 +2887,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         pi + 1,
                         rec_end,
                         prefix_out.as_deref_mut(),
@@ -1983,14 +2925,19 @@ fn match_tokens_rec(
                     pat.get(pi - 1),
                     Some(PatToken::Literal(s))
                         if is_binary_op(s)
-                            || matches!(s.as_str(), "(" | "[" | "{" | "," | ";" | "=" | ":=")
+                            || matches!(s.as_str(), "(" | "[" | "{" | "${" | "," | ";" | "=" | ":=")
                 )
                 && !matches!(
                     pat.get(pi + 1),
                     Some(PatToken::Literal(s)) if matches!(s.as_str(), ")" | "]" | "}" | "," | ";" | ".")
                 )
                 && pat.get(pi + 1).is_some();
-            if forbid_mid_binary_op_start && si < src.len() && is_binary_op(src[si].text) {
+            if forbid_mid_binary_op_start
+                && si < src.len()
+                && is_binary_op(src[si].text)
+                && !(src[si].text == "-"
+                    && matches!(pat.get(pi + 1), Some(PatToken::Literal(s)) if s == "-"))
+            {
                 if memo.failed.len() < MAX_FAILED_STATES_PER_NODE {
                     memo.failed.insert(state);
                 } else {
@@ -2049,7 +2996,7 @@ fn match_tokens_rec(
                                 break;
                             }
                         }
-                        "{" => brace_depth += 1,
+                        "{" | "${" => brace_depth += 1,
                         "}" => {
                             brace_depth -= 1;
                             if brace_depth < 0 {
@@ -2086,6 +3033,7 @@ fn match_tokens_rec(
                         pat,
                         src,
                         all_tokens,
+                        ctx,
                         pi + 1,
                         end,
                         prefix_out.as_deref_mut(),
@@ -2100,7 +3048,17 @@ fn match_tokens_rec(
             }
             if !ok && deep_close_block && si < src.len() {
                 let saved = env.clone();
-                if match_tokens_rec(pat, src, all_tokens, pi + 1, src.len() - 1, None, env, memo) {
+                if match_tokens_rec(
+                    pat,
+                    src,
+                    all_tokens,
+                    ctx,
+                    pi + 1,
+                    src.len() - 1,
+                    None,
+                    env,
+                    memo,
+                ) {
                     ok = true;
                 } else {
                     *env = saved;
@@ -2126,7 +3084,7 @@ fn split_top_level_comma<'a>(tokens: &'a [SrcToken<'a>]) -> Vec<&'a [SrcToken<'a
     let mut start = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
         match tok.text {
-            "(" | "[" | "{" => depth += 1,
+            "(" | "[" | "{" | "${" => depth += 1,
             ")" | "]" | "}" => depth -= 1,
             "," if depth == 0 => {
                 parts.push(&tokens[start..idx]);
@@ -2147,6 +3105,7 @@ fn match_parallel_assignment(
     pat: &[PatToken],
     src: &[SrcToken<'_>],
     all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
     env: &mut MatchEnv,
 ) -> bool {
     let mut pat_depth = 0isize;
@@ -2214,7 +3173,7 @@ fn match_parallel_assignment(
         synthetic.push(eq_tok.clone());
         synthetic.extend_from_slice(r_item);
         let mut probe = env.clone();
-        if match_tokens_exact_stripped(pat, &synthetic, all_tokens, &mut probe) {
+        if match_tokens_exact_stripped(pat, &synthetic, all_tokens, ctx, &mut probe) {
             *env = probe;
             return true;
         }
@@ -2389,10 +3348,12 @@ fn resolve_single_const_rhs<'a>(
     found_rhs.map(|(s, e)| &all_tokens[s..e])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_open_sequence_in_ancestor(
     pat: &[PatToken],
     anc: &[SrcToken<'_>],
     all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
     is_self: bool,
     node_start_byte: usize,
     node_end_byte: usize,
@@ -2426,7 +3387,11 @@ fn match_open_sequence_in_ancestor(
             continue;
         }
         match core_pat.first() {
-            Some(PatToken::Literal(l)) if !lit_matches_tok(l, anc[si].text) => continue,
+            Some(PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l))
+                if !lit_matches_tok(l, anc[si].text) =>
+            {
+                continue;
+            }
             Some(PatToken::AnyString | PatToken::StringMetavar(_) | PatToken::StringRegex(_))
                 if !is_quoted_string_token(anc[si].text) =>
             {
@@ -2468,6 +3433,7 @@ fn match_open_sequence_in_ancestor(
             core_pat,
             &anc[si..],
             all_tokens,
+            ctx,
             0,
             0,
             Some(&mut end_out),
@@ -2514,7 +3480,7 @@ fn match_open_sequence_in_ancestor(
                 break;
             }
             match tok.text {
-                "(" | "[" | "{" => depth += 1,
+                "(" | "[" | "{" | "${" => depth += 1,
                 ")" | "]" | "}" => {
                     depth -= 1;
                     if depth < 0 && (node_start_byte == 0 || tok.end <= node_start_byte) {
@@ -2755,6 +3721,7 @@ fn eval_inside_on_ancestor(
     anc: &[SrcToken<'_>],
     parent_anc: Option<&[SrcToken<'_>]>,
     all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
     is_root_file_anc: bool,
     is_self: bool,
     node_start_byte: usize,
@@ -2763,7 +3730,7 @@ fn eval_inside_on_ancestor(
 ) -> bool {
     let anc_stripped = strip_outer_parens(strip_trailing_semis(anc));
     let mut probe = env.clone();
-    if match_tokens_exact_stripped(pat, anc_stripped, all_tokens, &mut probe) {
+    if match_tokens_exact_stripped(pat, anc_stripped, all_tokens, ctx, &mut probe) {
         *env = probe;
         return true;
     }
@@ -2791,6 +3758,7 @@ fn eval_inside_on_ancestor(
         pat,
         anc,
         all_tokens,
+        ctx,
         is_self,
         node_start_byte,
         node_end_byte,
@@ -2966,28 +3934,188 @@ fn pat_body_metavars(pat: &[PatToken]) -> Vec<&str> {
     out
 }
 
+fn is_top_level_stmt_sequence(pat: &[PatToken]) -> bool {
+    if pat.len() < 3
+        || matches!(pat.first(), Some(PatToken::Ellipsis(_)))
+        || matches!(pat.last(), Some(PatToken::Ellipsis(_)))
+    {
+        return false;
+    }
+    if let Some(PatToken::Literal(s) | PatToken::UnqualifiedImportedIdent(s)) = pat.first()
+        && matches!(
+            s.as_str(),
+            "{" | "class"
+                | "interface"
+                | "func"
+                | "def"
+                | "fn"
+                | "if"
+                | "for"
+                | "while"
+                | "switch"
+                | "package"
+                | "import"
+                | "using"
+                | "from"
+                | "@"
+        )
+    {
+        return false;
+    }
+    let bad_neighbor = |tok: &PatToken| match tok {
+        PatToken::Literal(s) => {
+            is_binary_op(s)
+                || matches!(
+                    s.as_str(),
+                    "=" | ":=" | "," | "." | "::" | "->" | "(" | "[" | "{" | "${" | "@" | "`"
+                )
+        }
+        _ => false,
+    };
+    let bad_after = |tok: &PatToken| match tok {
+        PatToken::Literal(s) => {
+            is_binary_op(s)
+                || matches!(
+                    s.as_str(),
+                    "=" | ":=" | "," | "." | "::" | "->" | ")" | "]" | "}" | ";" | "${" | "`"
+                )
+        }
+        _ => false,
+    };
+    let mut depth = 0isize;
+    let mut in_template = false;
+    for (idx, tok) in pat.iter().enumerate() {
+        match tok {
+            PatToken::Literal(s) => match s.as_str() {
+                "`" => in_template = !in_template,
+                "(" | "[" | "{" | "${" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            },
+            PatToken::Ellipsis(None)
+                if depth == 0
+                    && !in_template
+                    && idx > 0
+                    && idx + 1 < pat.len()
+                    && !bad_neighbor(&pat[idx - 1])
+                    && !bad_after(&pat[idx + 1]) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn clause_has_stmt_sequence(clause: &RuleClause) -> bool {
+    match clause {
+        RuleClause::Pattern(pat) => is_top_level_stmt_sequence(pat),
+        RuleClause::Patterns(cs) => cs.iter().any(|c| match c {
+            RuleClause::Pattern(pat) => is_top_level_stmt_sequence(pat),
+            RuleClause::PatternEither(bs) => bs.iter().any(clause_has_stmt_sequence),
+            _ => false,
+        }),
+        RuleClause::PatternEither(bs) => bs.iter().any(clause_has_stmt_sequence),
+        _ => false,
+    }
+}
+
+fn collect_block_stmt_ranges(inner: &[SrcToken<'_>]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut depth = 0isize;
+    let mut start = 0usize;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok.text {
+            "(" | "[" | "{" | "${" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                if depth == 0 && tok.text == "}" && i + 1 < inner.len() && inner[i + 1].text != ";"
+                {
+                    ranges.push((start, i + 1));
+                    start = i + 1;
+                }
+            }
+            ";" if depth == 0 => {
+                if i > start {
+                    ranges.push((start, i + 1));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        ranges.push((start, inner.len()));
+    }
+    ranges
+}
+
+fn eval_primary_seq_window(
+    clause: &RuleClause,
+    window: &[SrcToken<'_>],
+    all_tokens: &[SrcToken<'_>],
+    ctx: &MatchContext<'_>,
+    env: &mut MatchEnv,
+) -> bool {
+    match clause {
+        RuleClause::Pattern(pat) if is_top_level_stmt_sequence(pat) => {
+            match_tokens_exact_stripped(pat, window, all_tokens, ctx, env)
+        }
+        RuleClause::Patterns(cs) => {
+            for c in cs {
+                if matches!(c, RuleClause::Pattern(p) if is_top_level_stmt_sequence(p)) {
+                    let mut probe = env.clone();
+                    if !eval_primary_seq_window(c, window, all_tokens, ctx, &mut probe) {
+                        return false;
+                    }
+                    *env = probe;
+                }
+            }
+            true
+        }
+        RuleClause::PatternEither(bs) => bs.iter().any(|b| {
+            let mut probe = env.clone();
+            if eval_primary_seq_window(b, window, all_tokens, ctx, &mut probe) {
+                *env = probe;
+                true
+            } else {
+                false
+            }
+        }),
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_clause(
     source: &str,
     clause: &RuleClause,
     all_tokens: &[SrcToken<'_>],
     stripped_node_tokens: &[SrcToken<'_>],
     ancestor_slices: &[&[SrcToken<'_>]],
+    ctx: &MatchContext<'_>,
     env: &mut MatchEnv,
 ) -> bool {
-    let node_start_byte = stripped_node_tokens.first().map_or(0, |t| t.start);
-    let node_end_byte = stripped_node_tokens.last().map_or(0, |t| t.end);
+    let target_tokens = if let Some((ws, we)) = env.stmt_window {
+        strip_trailing_semis(slice_tokens(all_tokens, ws, we))
+    } else {
+        stripped_node_tokens
+    };
+    let node_start_byte = target_tokens.first().map_or(0, |t| t.start);
+    let node_end_byte = target_tokens.last().map_or(0, |t| t.end);
     match clause {
         RuleClause::Pattern(pat) => {
-            match_tokens_exact_stripped(pat, stripped_node_tokens, all_tokens, env)
-                || match_parallel_assignment(pat, stripped_node_tokens, all_tokens, env)
-                || match_go_import_spec_node(pat, stripped_node_tokens, ancestor_slices, env)
+            match_tokens_exact_stripped(pat, target_tokens, all_tokens, ctx, env)
+                || match_parallel_assignment(pat, target_tokens, all_tokens, ctx, env)
+                || match_go_import_spec_node(pat, target_tokens, ancestor_slices, env)
         }
         RuleClause::PatternNot(pat) => {
             let mut probe = env.clone();
-            !match_tokens_exact_stripped(pat, stripped_node_tokens, all_tokens, &mut probe)
+            !match_tokens_exact_stripped(pat, target_tokens, all_tokens, ctx, &mut probe)
                 && !{
                     let mut p2 = env.clone();
-                    match_parallel_assignment(pat, stripped_node_tokens, all_tokens, &mut p2)
+                    match_parallel_assignment(pat, target_tokens, all_tokens, ctx, &mut p2)
                 }
         }
         RuleClause::PatternInside(pat) => {
@@ -3005,6 +4133,7 @@ fn eval_clause(
                     anc,
                     parent_anc,
                     all_tokens,
+                    ctx,
                     is_root,
                     false,
                     node_start_byte,
@@ -3036,6 +4165,7 @@ fn eval_clause(
                 stripped_node_tokens,
                 None,
                 all_tokens,
+                ctx,
                 false,
                 true,
                 node_start_byte,
@@ -3050,6 +4180,7 @@ fn eval_clause(
                 stripped_node_tokens,
                 None,
                 all_tokens,
+                ctx,
                 false,
                 true,
                 node_start_byte,
@@ -3071,6 +4202,7 @@ fn eval_clause(
                     anc,
                     parent_anc,
                     all_tokens,
+                    ctx,
                     is_root,
                     false,
                     node_start_byte,
@@ -3107,6 +4239,7 @@ fn eval_clause(
                     all_tokens,
                     stripped_node_tokens,
                     ancestor_slices,
+                    ctx,
                     &mut probe,
                 ) {
                     *env = probe;
@@ -3124,6 +4257,7 @@ fn eval_clause(
                     all_tokens,
                     stripped_node_tokens,
                     ancestor_slices,
+                    ctx,
                     &mut cur,
                 ) {
                     return false;
@@ -3147,7 +4281,7 @@ fn eval_clause(
             .get(node_start_byte..node_end_byte)
             .is_some_and(|text| !cached_regex_is_match(regex, text, None)),
         RuleClause::PatternRegex(regex) => {
-            let norm = normalize_token_slice(stripped_node_tokens);
+            let norm = normalize_token_slice(target_tokens);
             cached_regex_is_match(regex, &norm, None)
         }
         RuleClause::MetavariablePattern {
@@ -3166,19 +4300,40 @@ fn eval_clause(
                 return false;
             }
             let mut probe = env.clone();
+            probe.stmt_window = None;
             if eval_clause(
                 source,
                 sub_clause,
                 all_tokens,
                 mv_slice,
                 &[mv_slice],
+                ctx,
                 &mut probe,
             ) {
+                probe.stmt_window = env.stmt_window;
                 *env = probe;
                 true
             } else {
                 false
             }
+        }
+        RuleClause::MetavariableType {
+            metavariable,
+            types,
+        } => {
+            let Some((_, span)) = env.bindings.get(metavariable).cloned() else {
+                return false;
+            };
+            let mv_slice = strip_outer_parens(strip_trailing_semis(slice_tokens(
+                all_tokens,
+                span.start_byte as usize,
+                span.end_byte as usize,
+            )));
+            if mv_slice.is_empty() {
+                return false;
+            }
+            let mut visited = DetSet::new();
+            expr_matches_any_type(mv_slice, types, all_tokens, ctx, 0, &mut visited)
         }
         RuleClause::MetavariableComparison {
             metavariable,
@@ -3249,7 +4404,7 @@ fn pat_can_match_file_tokens(pat: &[PatToken], file_tokens: &DetSet<&str>) -> bo
                     return false;
                 }
             }
-            PatToken::Literal(lit) => {
+            PatToken::Literal(lit) | PatToken::UnqualifiedImportedIdent(lit) => {
                 if is_optional_trailing_comma(pat, idx) || is_optional_annot_paren(pat, idx) {
                     continue;
                 }
@@ -3298,6 +4453,7 @@ pub fn clause_can_match_file_tokens(clause: &RuleClause, file_tokens: &DetSet<&s
         | RuleClause::PatternNotRegex(_)
         | RuleClause::PatternRegex(_)
         | RuleClause::MetavariablePattern { .. }
+        | RuleClause::MetavariableType { .. }
         | RuleClause::FocusMetavariable(_) => true,
     }
 }
@@ -3404,7 +4560,7 @@ impl<'a> NodeFastFilter<'a> {
         for (idx, tok) in pat.iter().enumerate() {
             match tok {
                 PatToken::Ellipsis(_) => {}
-                PatToken::Literal(lit) => {
+                PatToken::Literal(lit) | PatToken::UnqualifiedImportedIdent(lit) => {
                     if !is_optional_trailing_comma(pat, idx) && !is_optional_annot_paren(pat, idx) {
                         min_tokens += 1;
                         if idx > 0
@@ -3430,16 +4586,28 @@ impl<'a> NodeFastFilter<'a> {
             return Self::any();
         }
         let head = match pat.first() {
-            Some(PatToken::Literal(l)) => BoundaryFilter::Exact(l.as_str()),
+            Some(PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l)) => {
+                BoundaryFilter::Exact(l.as_str())
+            }
             _ => BoundaryFilter::Any,
         };
         let tail = if pat.first() == Some(&PatToken::Literal("@".into())) && pat.len() <= 5 {
             BoundaryFilter::Any
         } else {
             match pat.last() {
-                Some(PatToken::Literal(l)) => BoundaryFilter::Exact(l.as_str()),
+                Some(PatToken::Literal(l) | PatToken::UnqualifiedImportedIdent(l)) => {
+                    BoundaryFilter::Exact(l.as_str())
+                }
                 _ => BoundaryFilter::Any,
             }
+        };
+        let (head, tail) = if is_top_level_stmt_sequence(pat) {
+            (
+                head.union(BoundaryFilter::Exact("{")),
+                tail.union(BoundaryFilter::Exact("}")),
+            )
+        } else {
+            (head, tail)
         };
         Self {
             min_tokens: min_tokens.max(1),
@@ -3556,20 +4724,33 @@ struct PreparedRule<'a> {
 }
 
 /// Runs a single pre-order CST pass over `tree` for the active rule clauses using pre-extracted
-/// `ParsedCstTokens` (`ADR-007 §2.2`).
-pub fn match_cst_clauses_with_tokens<'a>(
+/// `ParsedCstTokens` and external `ReturnTypeModel`s (`ADR-007 §2.2`, `ADR-015`).
+pub fn match_cst_clauses_with_tokens_and_models<'a>(
     tree: &'a Tree,
     parsed: &ParsedCstTokens<'a>,
     active_rules: &[(RuleId, RuleClause)],
+    return_type_models: &[ReturnTypeModel],
 ) -> Vec<CstMatch> {
     if active_rules.is_empty() || parsed.tokens.is_empty() {
         return Vec::new();
     }
 
+    let java_imports = JavaFileImports::from_tokens(&parsed.tokens);
+    let ctx = MatchContext {
+        return_type_models,
+        java_imports: &java_imports,
+    };
+
     let reordered: Vec<(RuleId, RuleClause)> = active_rules
         .iter()
+        .map(|(id, clause)| {
+            (
+                id,
+                specialize_clause_for_java_imports(clause, &java_imports),
+            )
+        })
         .filter(|(_, clause)| clause_can_match_file_tokens(clause, &parsed.token_set))
-        .map(|(id, clause)| (id.clone(), reorder_clause_fast(clause)))
+        .map(|(id, clause)| (id.clone(), reorder_clause_fast(&clause)))
         .collect();
     if reordered.is_empty() {
         return Vec::new();
@@ -3592,6 +4773,7 @@ pub fn match_cst_clauses_with_tokens<'a>(
         tree.root_node(),
         parsed,
         &prepared,
+        &ctx,
         &mut ancestor_slices,
         &mut seen_spans,
         &mut matches,
@@ -3601,6 +4783,30 @@ pub fn match_cst_clauses_with_tokens<'a>(
     matches
 }
 
+/// Runs a single pre-order CST pass over `tree` for the active rule clauses using pre-extracted
+/// `ParsedCstTokens` (`ADR-007 §2.2`).
+pub fn match_cst_clauses_with_tokens<'a>(
+    tree: &'a Tree,
+    parsed: &ParsedCstTokens<'a>,
+    active_rules: &[(RuleId, RuleClause)],
+) -> Vec<CstMatch> {
+    match_cst_clauses_with_tokens_and_models(tree, parsed, active_rules, &[])
+}
+
+/// Runs a single pre-order CST pass over `tree` with external `ReturnTypeModel`s.
+pub fn match_cst_clauses_with_models(
+    tree: &Tree,
+    source: &str,
+    active_rules: &[(RuleId, RuleClause)],
+    return_type_models: &[ReturnTypeModel],
+) -> Vec<CstMatch> {
+    if active_rules.is_empty() {
+        return Vec::new();
+    }
+    let parsed = ParsedCstTokens::extract(tree, source);
+    match_cst_clauses_with_tokens_and_models(tree, &parsed, active_rules, return_type_models)
+}
+
 /// Runs a single pre-order CST pass over `tree` for the active rule clauses (pre-filtered by
 /// `PrefilterIndex` unless bypassed for Gate 4).
 pub fn match_cst_clauses(
@@ -3608,17 +4814,14 @@ pub fn match_cst_clauses(
     source: &str,
     active_rules: &[(RuleId, RuleClause)],
 ) -> Vec<CstMatch> {
-    if active_rules.is_empty() {
-        return Vec::new();
-    }
-    let parsed = ParsedCstTokens::extract(tree, source);
-    match_cst_clauses_with_tokens(tree, &parsed, active_rules)
+    match_cst_clauses_with_models(tree, source, active_rules, &[])
 }
 
 fn walk_and_match<'a>(
     node: Node<'a>,
     parsed: &'a ParsedCstTokens<'a>,
     rules: &[PreparedRule<'_>],
+    ctx: &MatchContext<'_>,
     ancestors: &mut Vec<&'a [SrcToken<'a>]>,
     seen: &mut DetSet<(String, u32, u32)>,
     out: &mut Vec<CstMatch>,
@@ -3656,6 +4859,74 @@ fn walk_and_match<'a>(
             if !prep.filter.matches(stripped) {
                 continue;
             }
+            if stripped.len() >= 4
+                && stripped.len() <= 1024
+                && stripped.first().is_some_and(|t| t.text == "{")
+                && stripped.last().is_some_and(|t| t.text == "}")
+                && clause_has_stmt_sequence(prep.clause)
+            {
+                let inner = &stripped[1..stripped.len() - 1];
+                let stmts = collect_block_stmt_ranges(inner);
+                if stmts.len() >= 2 {
+                    for s_i in 0..stmts.len() {
+                        for s_j in (s_i + 1)..stmts.len() {
+                            let ws = inner[stmts[s_i].0].start;
+                            let we = inner[stmts[s_j].1 - 1].end;
+                            let win_slice = strip_trailing_semis(slice_tokens(all_tokens, ws, we));
+                            let mut probe = MatchEnv::default();
+                            if eval_primary_seq_window(
+                                prep.clause,
+                                win_slice,
+                                all_tokens,
+                                ctx,
+                                &mut probe,
+                            ) {
+                                let mut full_env = MatchEnv {
+                                    stmt_window: Some((ws, we)),
+                                    ..MatchEnv::default()
+                                };
+                                if eval_clause(
+                                    parsed.source,
+                                    prep.clause,
+                                    all_tokens,
+                                    stripped,
+                                    ancestors,
+                                    ctx,
+                                    &mut full_env,
+                                ) {
+                                    let default_span = SourceSpan::new(ws as u32, we as u32);
+                                    let span = full_env.focus_span.unwrap_or(default_span);
+                                    let key = (
+                                        prep.rule_id.as_str().to_string(),
+                                        span.start_byte,
+                                        span.end_byte,
+                                    );
+                                    if seen.insert(key) {
+                                        let norm = win_slice
+                                            .iter()
+                                            .map(|t| t.text)
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        let bindings = full_env
+                                            .bindings
+                                            .into_iter()
+                                            .map(|(k, (v, _))| (k, v))
+                                            .collect();
+                                        out.push(CstMatch {
+                                            rule_id: prep.rule_id.clone(),
+                                            span,
+                                            normalized_match: norm,
+                                            bindings,
+                                        });
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let mut env = MatchEnv::default();
             if eval_clause(
                 parsed.source,
@@ -3663,6 +4934,7 @@ fn walk_and_match<'a>(
                 all_tokens,
                 stripped,
                 ancestors,
+                ctx,
                 &mut env,
             ) {
                 let default_span =
@@ -3698,7 +4970,7 @@ fn walk_and_match<'a>(
     ancestors.push(node_slice);
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
-        walk_and_match(ch, parsed, rules, ancestors, seen, out);
+        walk_and_match(ch, parsed, rules, ctx, ancestors, seen, out);
     }
     ancestors.pop();
 }
@@ -3740,11 +5012,17 @@ mod tests {
         // naive backtracking is O(400^3) = 64,000,000 steps; DP memoization solves in O(400 * |pat|)!
         let pat =
             tokenize_pattern("func big() { ... run(...) ... run(...) ... run(...) ... never() }");
+        let empty_imports = JavaFileImports::default();
+        let test_ctx = MatchContext {
+            return_type_models: &[],
+            java_imports: &empty_imports,
+        };
         let mut env = MatchEnv::default();
         assert!(!match_tokens_exact_stripped(
             &pat,
             &src_tokens,
             &src_tokens,
+            &test_ctx,
             &mut env
         ));
     }
@@ -3828,6 +5106,11 @@ mod tests {
             "}",
         ]);
 
+        let empty_imports = JavaFileImports::default();
+        let test_ctx = MatchContext {
+            return_type_models: &[],
+            java_imports: &empty_imports,
+        };
         // 1. Go grouped `import ( ... )`
         let sha1_call = mk_tokens(&["sha1", ".", "New", "(", ")"]);
         let sha1_clause = RuleClause::Patterns(vec![
@@ -3840,6 +5123,7 @@ mod tests {
             &sha1_call,
             &sha1_call,
             &[file_anc.as_slice()],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
 
@@ -3866,6 +5150,7 @@ mod tests {
             &tls_safe,
             &tls_safe,
             &[],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
 
@@ -3880,6 +5165,7 @@ mod tests {
             &exec_hit,
             &exec_hit,
             &[],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
         assert!(!eval_clause(
@@ -3888,6 +5174,7 @@ mod tests {
             &exec_safe,
             &exec_safe,
             &[],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
 
@@ -3906,6 +5193,7 @@ mod tests {
             &write_call,
             &write_call,
             &[func_anc.as_slice()],
+            &test_ctx,
             &mut env
         ));
         assert_eq!(
@@ -3938,6 +5226,7 @@ mod tests {
             &err_mismatch_stmt,
             stripped_mismatch,
             &[],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
         assert!(!eval_clause(
@@ -3946,6 +5235,7 @@ mod tests {
             &err_match_stmt,
             stripped_match,
             &[],
+            &test_ctx,
             &mut MatchEnv::default()
         ));
     }

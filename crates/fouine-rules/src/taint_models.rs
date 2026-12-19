@@ -7,8 +7,8 @@ use fouine_core::{
     ContentDigest, DiagnosticCode, PropModelId, SanitizerModelId, SinkModelId, SourceModelId,
 };
 use fouine_ir::{
-    ExprSourceModel, LanguageId, ParamSourceModel, PropagatorModel, SanitizerModel, SinkModel,
-    TaintModelSet,
+    ExprSourceModel, LanguageId, ParamSourceModel, PropagatorModel, ReturnTypeModel,
+    SanitizerModel, SinkModel, TaintModelSet,
 };
 
 use crate::{RuleClause, RuleCompileError, extract_languages};
@@ -166,6 +166,7 @@ pub fn compile_taint_model_pack_doc(
             "sanitizers",
             "propagators",
             "sinks",
+            "return_types",
         ],
     )?;
 
@@ -433,6 +434,48 @@ pub fn compile_taint_model_pack_doc(
                 });
             }
         }
+
+        if let Some(arr) = val.get("return_types").and_then(|v| v.as_array()) {
+            for item in arr {
+                validate_allowed_keys(
+                    file_label,
+                    "return_types",
+                    item,
+                    &[
+                        "receiver_types",
+                        "call_equals",
+                        "method_names",
+                        "return_types",
+                        "return_type",
+                        "notes",
+                    ],
+                )?;
+                let mut return_types = str_vec(item.get("return_types"));
+                return_types.extend(str_vec(item.get("return_type")));
+                let call_equals = str_vec(item.get("call_equals"));
+                let method_names = str_vec(item.get("method_names"));
+                if return_types.is_empty() {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: file_label.into(),
+                        message: "TaintModelPack `return_types` entry requires non-empty `return_types` or `return_type`".into(),
+                    });
+                }
+                if call_equals.is_empty() && method_names.is_empty() {
+                    return Err(RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: file_label.into(),
+                        message: "TaintModelPack `return_types` entry requires `call_equals` or `method_names`".into(),
+                    });
+                }
+                entry.return_types.push(ReturnTypeModel {
+                    receiver_types: str_vec(item.get("receiver_types")),
+                    call_equals,
+                    method_names,
+                    return_types,
+                });
+            }
+        }
     }
 
     Ok(set)
@@ -655,7 +698,8 @@ fn clause_has_cst_only_guards(clause: &RuleClause) -> bool {
         | RuleClause::MetavariableComparison { .. }
         | RuleClause::PatternNotRegex(_)
         | RuleClause::PatternRegex(_)
-        | RuleClause::MetavariablePattern { .. } => true,
+        | RuleClause::MetavariablePattern { .. }
+        | RuleClause::MetavariableType { .. } => true,
     }
 }
 

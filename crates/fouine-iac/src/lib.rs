@@ -10,6 +10,7 @@ pub mod docker;
 pub mod helm;
 pub mod k8s;
 pub mod schema;
+pub mod shell;
 pub mod terraform;
 
 pub use ci::{
@@ -32,6 +33,7 @@ pub use schema::{
     CrdSchemaIndex, analyze_ansible, analyze_openapi_schema, detect_yaml_ambiguities,
     is_ansible_path, looks_like_openapi, validate_local_crds,
 };
+pub use shell::{ShellScriptFacts, analyze_shell_script};
 pub use terraform::{
     analyze_terraform_plan_json, analyze_terraform_workspace, looks_like_terraform_plan_json,
     parse_tfvars,
@@ -237,7 +239,21 @@ pub fn analyze_iac_workspace(
     limits: FuelLimits,
     known_rule_ids: Option<&fouine_core::DetSet<String>>,
 ) -> Vec<UnitFacts> {
+    analyze_iac_workspace_with_snippets(files, limits, known_rule_ids).0
+}
+
+/// Runs all unified IaC analyzers and also returns extracted shell and polyglot
+/// `EmbeddedSnippet`s keyed by host `RepoPath` (`ADR-022`).
+pub fn analyze_iac_workspace_with_snippets(
+    files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    known_rule_ids: Option<&fouine_core::DetSet<String>>,
+) -> (
+    Vec<UnitFacts>,
+    DetMap<RepoPath, Vec<fouine_ir::EmbeddedSnippet>>,
+) {
     let mut units: Vec<UnitFacts> = Vec::new();
+    let mut snippets: DetMap<RepoPath, Vec<fouine_ir::EmbeddedSnippet>> = DetMap::new();
 
     // 1. Discover Helm chart roots (`Chart.yaml`).
     let mut helm_roots: Vec<String> = files
@@ -287,21 +303,19 @@ pub fn analyze_iac_workspace(
             continue;
         }
         if is_github_actions_path(path) {
-            units.push(ci::analyze_github_actions_with_rules(
-                path,
-                src,
-                files,
-                limits,
-                known_rule_ids,
-            ));
+            let (u, snips) =
+                ci::analyze_github_actions_with_snippets(path, src, files, limits, known_rule_ids);
+            if !snips.is_empty() {
+                snippets.entry(path.clone()).or_default().extend(snips);
+            }
+            units.push(u);
         } else if is_gitlab_ci_path(path) {
-            units.push(ci::analyze_gitlab_ci_with_rules(
-                path,
-                src,
-                files,
-                limits,
-                known_rule_ids,
-            ));
+            let (u, snips) =
+                ci::analyze_gitlab_ci_with_snippets(path, src, files, limits, known_rule_ids);
+            if !snips.is_empty() {
+                snippets.entry(path.clone()).or_default().extend(snips);
+            }
+            units.push(u);
         } else if is_bicep_path(path) {
             units.push(cloudformation::analyze_bicep_with_rules(
                 path,
@@ -382,12 +396,20 @@ pub fn analyze_iac_workspace(
     let mut builds = docker::BuildInputs::new();
     for (path, src) in files {
         if is_dockerfile_path(path) {
-            units.push(docker::analyze_dockerfile_with_limits(
+            let empty_args = DetMap::new();
+            let (u, snips) = docker::analyze_dockerfile_for_target_with_snippets(
                 path,
                 src,
+                None,
+                &empty_args,
+                None,
                 limits,
                 known_rule_ids,
-            ));
+            );
+            if !snips.is_empty() {
+                snippets.entry(path.clone()).or_default().extend(snips);
+            }
+            units.push(u);
         } else if is_docker_bake_path(path) {
             units.push(docker::analyze_docker_bake_inputs(
                 path,
@@ -475,5 +497,5 @@ pub fn analyze_iac_workspace(
         }
     }
 
-    units
+    (units, snippets)
 }

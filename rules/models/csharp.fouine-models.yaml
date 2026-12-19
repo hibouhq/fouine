@@ -91,3 +91,14 @@ sinks:
     method_names: [WriteAsync, Write]
     receiver_suffixes: [Response]
     arg_slot: 0
+
+return_types:
+  - receiver_types: [SqlConnection, NpgsqlConnection, IDbConnection]
+    method_names: [CreateCommand]
+    return_types: [SqlCommand, IDbCommand]
+  - receiver_types: [SqlCommand, NpgsqlCommand, IDbCommand]
+    method_names: [ExecuteReader]
+    return_types: [SqlDataReader, IDataReader]
+  - receiver_types: [HttpContext]
+    method_names: [GetSession]
+    return_types: [ISession]

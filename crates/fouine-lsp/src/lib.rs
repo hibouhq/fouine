@@ -13,10 +13,8 @@ use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use fouine_cache::LocalCas;
 use fouine_core::{
-    CallableId, ContentDigest, DetMap, DetSet, FuelLimits, RepoPath, SuppressionRecord,
-    normalize_newlines,
+    CallableId, ContentDigest, DetMap, DetSet, RepoPath, SuppressionRecord, normalize_newlines,
 };
-use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{
     AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts,
 };
@@ -29,6 +27,7 @@ use fouine_lang_php::PhpFrontend;
 use fouine_lang_python::PythonFrontend;
 use fouine_lang_ruby::RubyFrontend;
 use fouine_lang_rust::RustFrontend;
+use fouine_lang_shell::ShellFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
 use fouine_rules::{CompiledRulePack, IgnoreEntry, RuleMode, apply_repo_ignores};
 use fouine_scheduler::{ResourceBudget, ResourceProfile};
@@ -220,10 +219,12 @@ impl LspServerState {
         let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
         let edit =
             (!old_text.is_empty() && old_text != text).then(|| compute_input_edit(old_text, &text));
-        if let Some(ts_lang) = ts_language_for(&path) {
+        if let Some(ts_lang) = ts_language_for_buf(&path, Some(&text)) {
             let mut parser = Parser::new();
             if parser.set_language(&ts_lang).is_ok() {
-                let new_tree = if let Some(mut old_tree) = self.trees.remove(&path) {
+                let new_tree = if let Some(mut old_tree) = self.trees.remove(&path)
+                    && *old_tree.language() == ts_lang
+                {
                     if let Some(ref ed) = edit {
                         old_tree.edit(ed);
                         self.stats.incremental_tree_edits += 1;
@@ -236,6 +237,8 @@ impl LspServerState {
                     self.trees.insert(path.clone(), t);
                 }
             }
+        } else {
+            self.trees.remove(&path);
         }
 
         self.buffers.insert(path.clone(), text.clone());
@@ -243,9 +246,13 @@ impl LspServerState {
         let text_for_secrets = text.clone();
         let mut unit_suppressions: Vec<SuppressionRecord> = Vec::new();
 
-        let mut findings = if frontend_for(&path).is_some() {
-            let unit = self.refresh_single_unit(&path, &text);
+        let mut findings = if frontend_for_buf(&path, Some(&text)).is_some() {
+            let mut unit = self.refresh_single_unit(&path, &text);
             unit_suppressions = unit.suppressions.clone();
+            self.pack.evaluate_standalone_shell_units(
+                std::slice::from_mut(&mut unit),
+                self.config.limits,
+            );
             let units = vec![unit];
             let mut single_src = DetMap::new();
             single_src.insert(path.clone(), text);
@@ -257,14 +264,18 @@ impl LspServerState {
                 &NoopSummaryCache,
                 None,
             );
-            let ast_meta = self.pack.ast_rule_meta();
+            let ast_meta = self.pack.ast_rule_meta_for_ids(
+                units
+                    .iter()
+                    .flat_map(|u| u.ast_findings.iter().map(|f| f.rule_id.as_str())),
+            );
             stitch_findings(
                 &units,
                 &single_src,
                 &graph,
                 &solved,
                 &self.pack.taint_specs,
-                ast_meta,
+                &ast_meta,
             )
         } else if is_iac_path(&path)
             || (has_kustomization(&self.buffers) && fouine_iac::is_kustomize_input_path(&path))
@@ -278,8 +289,13 @@ impl LspServerState {
                     iac_files.insert(p.clone(), src.clone());
                 }
             }
-            let known = self.pack.known_rule_ids();
-            let mut iac_units = analyze_iac_workspace(&iac_files, self.config.limits, Some(&known));
+            let known = self.pack.known_rule_ids_ref();
+            let (mut iac_units, embedded_snippets) =
+                fouine_iac::analyze_iac_workspace_with_snippets(
+                    &iac_files,
+                    self.config.limits,
+                    Some(known),
+                );
             let skipped_refs: Vec<&RepoPath> = self.skipped_inputs.iter().collect();
             let excluded = self.effective_excluded_paths();
             fouine_iac::k8s::invalidate_policy_absence_for_inputs(
@@ -296,6 +312,26 @@ impl LspServerState {
             );
             self.pack
                 .evaluate_iac_graph_rules_with_limits(&mut iac_units, self.config.limits);
+            self.pack.evaluate_embedded_snippets(
+                &mut iac_units,
+                &embedded_snippets,
+                self.config.limits,
+                self.config.debug_disable_prefilter,
+                ts_language_for_id,
+                |lang, spath, vsrc| {
+                    let fe = frontend_for_lang(lang)?;
+                    let models = self.pack.taint_models.models_for_unit(lang, spath);
+                    let mut u = fe.extract_unit_facts(&ExtractionInput {
+                        path: spath,
+                        normalized_source: vsrc,
+                        limits: self.config.limits,
+                        known_rule_ids: Some(known),
+                        taint_models: models.as_deref(),
+                    });
+                    u.redact_literals();
+                    Some(u)
+                },
+            );
             for u in &iac_units {
                 if u.path == path {
                     unit_suppressions.extend(u.suppressions.iter().cloned());
@@ -303,14 +339,18 @@ impl LspServerState {
             }
             let graph = SymbolGraph::build(&iac_units, self.config.limits.max_dispatch_targets);
             let solved = TaintSolveOutput::default();
-            let ast_meta = self.pack.ast_rule_meta();
+            let ast_meta = self.pack.ast_rule_meta_for_ids(
+                iac_units
+                    .iter()
+                    .flat_map(|u| u.ast_findings.iter().map(|f| f.rule_id.as_str())),
+            );
             stitch_findings(
                 &iac_units,
                 &iac_files,
                 &graph,
                 &solved,
                 &self.pack.taint_specs,
-                ast_meta,
+                &ast_meta,
             )
             .into_iter()
             .filter(|f| f.path == path)
@@ -428,7 +468,7 @@ impl LspServerState {
         let mut unit_misses: Vec<(&RepoPath, &str, ContentDigest, Option<ContentDigest>)> =
             Vec::new();
         for (p, src) in &buf_snapshot {
-            if frontend_for(p).is_none() {
+            if frontend_for_buf(p, Some(src)).is_none() {
                 continue;
             }
             let buf_digest = unit_buf_digest(src, &self.pack);
@@ -480,7 +520,11 @@ impl LspServerState {
             }
         }
 
-        let known = self.pack.known_rule_ids();
+        let known = self.pack.known_rule_ids_ref();
+        // Evaluate standalone Shell graph rules before appending IaC units so `ShellIssue` nodes
+        // on Dockerfile/CI units are never evaluated twice.
+        self.pack
+            .evaluate_standalone_shell_units(&mut code_units, self.config.limits);
         let mut units = code_units;
         let excluded = self.effective_excluded_paths();
         let iac_digest = {
@@ -511,7 +555,7 @@ impl LspServerState {
                 fouine_iac::IacInvocationKey::from_workspace_files("lsp", &iac_inputs, Vec::new())
                     .digest();
             parts.push(inv_digest.as_bytes());
-            ContentDigest::hash("fouine.lsp-iac.v5", &parts)
+            ContentDigest::hash("fouine.lsp-iac.v7", &parts)
         };
         let mut iac_units = if !self.buffers.iter().any(|(p, s)| {
             fouine_iac::is_iac_workspace_entry(p, s, has_kustomization(&self.buffers))
@@ -530,7 +574,11 @@ impl LspServerState {
                     iac_inputs.insert(p.clone(), src.clone());
                 }
             }
-            let mut computed = analyze_iac_workspace(&iac_inputs, self.config.limits, Some(&known));
+            let (mut computed, embedded_snippets) = fouine_iac::analyze_iac_workspace_with_snippets(
+                &iac_inputs,
+                self.config.limits,
+                Some(known),
+            );
             let skipped_refs: Vec<&RepoPath> = self.skipped_inputs.iter().collect();
             fouine_iac::k8s::invalidate_policy_absence_for_inputs(
                 &mut computed,
@@ -546,6 +594,26 @@ impl LspServerState {
             );
             self.pack
                 .evaluate_iac_graph_rules_with_limits(&mut computed, self.config.limits);
+            self.pack.evaluate_embedded_snippets(
+                &mut computed,
+                &embedded_snippets,
+                self.config.limits,
+                self.config.debug_disable_prefilter,
+                ts_language_for_id,
+                |lang, spath, vsrc| {
+                    let fe = frontend_for_lang(lang)?;
+                    let models = self.pack.taint_models.models_for_unit(lang, spath);
+                    let mut u = fe.extract_unit_facts(&ExtractionInput {
+                        path: spath,
+                        normalized_source: vsrc,
+                        limits: self.config.limits,
+                        known_rule_ids: Some(known),
+                        taint_models: models.as_deref(),
+                    });
+                    u.redact_literals();
+                    Some(u)
+                },
+            );
             self.cached_iac = Some((iac_digest, computed.clone()));
             computed
         };
@@ -669,14 +737,18 @@ impl LspServerState {
             }
         };
 
-        let ast_meta = self.pack.ast_rule_meta();
+        let ast_meta = self.pack.ast_rule_meta_for_ids(
+            units
+                .iter()
+                .flat_map(|u| u.ast_findings.iter().map(|f| f.rule_id.as_str())),
+        );
         let mut findings = stitch_findings(
             &units,
             &self.buffers,
             &graph,
             &solved,
             &self.pack.taint_specs,
-            ast_meta,
+            &ast_meta,
         );
         let mut secret_misses: Vec<(&RepoPath, &str, ContentDigest)> = Vec::new();
         for (p, src) in &buf_snapshot {
@@ -709,12 +781,12 @@ impl LspServerState {
             }
         }
         dedup_findings(&mut findings);
-        let known_ids = self.pack.known_rule_ids();
+        let known_ids = self.pack.known_rule_ids_ref();
         let _ = fouine_rules::apply_repo_ignores_audited(
             &mut findings,
             &self.config.ignores,
             self.config.reference_date.as_deref(),
-            Some(&known_ids),
+            Some(known_ids),
         );
         self.last_findings = findings.clone();
 
@@ -815,7 +887,13 @@ impl LspServerState {
     fn is_eligible_path(&self, path: &RepoPath) -> bool {
         match &self.disk_root {
             Some(root) => is_workspace_file_eligible(root, path, &self.config.exclude_paths),
-            None => is_supported_file(path),
+            None => {
+                is_supported_file(path)
+                    || self
+                        .buffers
+                        .get(path)
+                        .is_some_and(|s| frontend_for_buf(path, Some(s)).is_some())
+            }
         }
     }
 
@@ -955,7 +1033,7 @@ impl LspServerState {
         let existing_tree = self.trees.get(path);
         let facts =
             extract_unit_with_cst(&self.pack, &self.config, path, text, digest, existing_tree);
-        if frontend_for(path).is_some() {
+        if frontend_for_buf(path, Some(text)).is_some() {
             self.cached_units
                 .insert(path.clone(), (digest, facts.clone()));
         }
@@ -976,8 +1054,9 @@ impl LspServerState {
         if is_iac_path(&f.path) {
             return "iac";
         }
-        if let Some(rule) = self.pack.rules.iter().find(|r| r.id == f.rule_id)
-            && (matches!(rule.mode, RuleMode::Graph(_))
+        if let Some(rule) = self.pack.rule_by_id(f.rule_id.as_str())
+            && ((matches!(rule.mode, RuleMode::Graph(_))
+                && !rule.languages.contains(&LanguageId::Shell))
                 || rule.languages.iter().any(|l| {
                     matches!(
                         l,
@@ -1043,7 +1122,8 @@ impl LspServerState {
         tool_scoped: bool,
     ) -> Value {
         let is_xml_or_html = matches!(path.extension(), Some("xml" | "html" | "htm" | "xhtml"));
-        let leader = suppression_comment_leader(path);
+        let leader =
+            suppression_comment_leader_for_buf(path, self.buffers.get(path).map(String::as_str));
         let (label, directive) = if tool_scoped {
             ("fouine:disable", "fouine:disable")
         } else if leader == "#" && !is_xml_or_html {
@@ -1354,6 +1434,10 @@ fn uses_hash_comment(path: &RepoPath) -> bool {
                 | "py"
                 | "sh"
                 | "bash"
+                | "zsh"
+                | "ksh"
+                | "dash"
+                | "ash"
                 | "rb"
                 | "toml"
                 | "ini"
@@ -1477,6 +1561,37 @@ fn span_to_lsp_range(
     }
 }
 
+fn ts_language_for_id(lang: LanguageId) -> Option<tree_sitter::Language> {
+    match lang {
+        LanguageId::Java => Some(fouine_lang_java::tree_sitter_language()),
+        LanguageId::Go => Some(fouine_lang_go::tree_sitter_language()),
+        LanguageId::Rust => Some(fouine_lang_rust::tree_sitter_language()),
+        LanguageId::TypeScript => Some(fouine_lang_ts::tree_sitter_language(
+            &RepoPath::new("embedded.ts").expect("valid"),
+        )),
+        LanguageId::Python => Some(fouine_lang_python::tree_sitter_language()),
+        LanguageId::CSharp => Some(fouine_lang_csharp::tree_sitter_language()),
+        LanguageId::Kotlin => Some(fouine_lang_kotlin::tree_sitter_language()),
+        LanguageId::Php => Some(fouine_lang_php::tree_sitter_language()),
+        LanguageId::C | LanguageId::Cpp => Some(fouine_lang_cpp::tree_sitter_language()),
+        LanguageId::Ruby => Some(fouine_lang_ruby::tree_sitter_language()),
+        LanguageId::Shell => Some(fouine_lang_shell::tree_sitter_language()),
+        _ => None,
+    }
+}
+
+fn ts_language_for_buf(path: &RepoPath, src_head: Option<&str>) -> Option<tree_sitter::Language> {
+    if let Some(target) = fouine_ir::script::resolve_standalone_script(path, src_head)
+        && let Some(lang) = target.language_id()
+    {
+        if lang == LanguageId::TypeScript {
+            return Some(fouine_lang_ts::tree_sitter_language(path));
+        }
+        return ts_language_for_id(lang);
+    }
+    ts_language_for(path)
+}
+
 fn ts_language_for(path: &RepoPath) -> Option<tree_sitter::Language> {
     match path.extension()? {
         "java" => Some(fouine_lang_java::tree_sitter_language()),
@@ -1493,8 +1608,36 @@ fn ts_language_for(path: &RepoPath) -> Option<tree_sitter::Language> {
             Some(fouine_lang_cpp::tree_sitter_language())
         }
         "rb" => Some(fouine_lang_ruby::tree_sitter_language()),
+        "sh" | "bash" | "zsh" | "ksh" | "dash" | "ash" => {
+            Some(fouine_lang_shell::tree_sitter_language())
+        }
         _ => None,
     }
+}
+
+fn frontend_for_lang(lang: LanguageId) -> Option<Box<dyn LanguageFrontend>> {
+    match lang {
+        LanguageId::Java => Some(Box::new(JavaFrontend)),
+        LanguageId::Go => Some(Box::new(GoFrontend)),
+        LanguageId::Rust => Some(Box::new(RustFrontend)),
+        LanguageId::TypeScript => Some(Box::new(TypeScriptFrontend)),
+        LanguageId::Python => Some(Box::new(PythonFrontend)),
+        LanguageId::CSharp => Some(Box::new(CSharpFrontend)),
+        LanguageId::Kotlin => Some(Box::new(KotlinFrontend)),
+        LanguageId::Php => Some(Box::new(PhpFrontend)),
+        LanguageId::C => Some(Box::new(CFrontend)),
+        LanguageId::Cpp => Some(Box::new(CppFrontend)),
+        LanguageId::Ruby => Some(Box::new(RubyFrontend)),
+        LanguageId::Shell => Some(Box::new(ShellFrontend)),
+        _ => None,
+    }
+}
+
+fn frontend_for_buf(path: &RepoPath, src_head: Option<&str>) -> Option<Box<dyn LanguageFrontend>> {
+    if let Some(target) = fouine_ir::script::resolve_standalone_script(path, src_head) {
+        return target.language_id().and_then(frontend_for_lang);
+    }
+    frontend_for(path)
 }
 
 fn frontend_for(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
@@ -1510,6 +1653,7 @@ fn frontend_for(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "c" | "h" => Some(Box::new(CFrontend)),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Box::new(CppFrontend)),
         "rb" => Some(Box::new(RubyFrontend)),
+        "sh" | "bash" | "zsh" | "ksh" | "dash" | "ash" => Some(Box::new(ShellFrontend)),
         _ => None,
     }
 }
@@ -1582,6 +1726,19 @@ fn dedup_findings(findings: &mut Vec<Finding>) {
             .then_with(|| a.match_based_id.cmp(&b.match_based_id))
     });
     findings.dedup_by(|a, b| a.rule_id == b.rule_id && a.path == b.path && a.region == b.region);
+}
+
+fn suppression_comment_leader_for_buf(path: &RepoPath, buf: Option<&str>) -> &'static str {
+    if let Some(src) = buf
+        && let Some(target) = fouine_ir::script::resolve_standalone_script(path, Some(src))
+        && matches!(
+            target.language_id(),
+            Some(LanguageId::Shell | LanguageId::Python | LanguageId::Ruby)
+        )
+    {
+        return "#";
+    }
+    suppression_comment_leader(path)
 }
 
 fn suppression_comment_leader(path: &RepoPath) -> &'static str {
@@ -2213,7 +2370,7 @@ fn shift_region_for_edit(
 
 fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-buf.v16",
+        "fouine.lsp-buf.v17",
         &[
             text.as_bytes(),
             pack.rpack_digest.as_bytes(),
@@ -2224,7 +2381,7 @@ fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
 
 fn unit_cas_key(path: &RepoPath, text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-cas-unit.v13",
+        "fouine.lsp-cas-unit.v14",
         &[
             path.as_str().as_bytes(),
             text.as_bytes(),
@@ -2242,16 +2399,16 @@ fn extract_unit_with_cst(
     digest: ContentDigest,
     existing_tree: Option<&Tree>,
 ) -> UnitFacts {
-    if let Some(frontend) = frontend_for(path) {
-        let known = pack.known_rule_ids();
+    if let Some(frontend) = frontend_for_buf(path, Some(text)) {
+        let known = pack.known_rule_ids_ref();
         let lang_models = pack
             .taint_models
             .models_for_unit(frontend.language_id(), path);
         let mut facts = frontend.extract_unit_facts(&ExtractionInput {
             path,
             normalized_source: text,
-            limits: FuelLimits::default(),
-            known_rule_ids: Some(&known),
+            limits: config.limits,
+            known_rule_ids: Some(known),
             taint_models: lang_models.as_deref(),
         });
         facts.redact_literals();
@@ -2292,7 +2449,7 @@ fn append_cst_and_dynamic_taint_findings(
     if !has_cst_or_taint && !has_regex {
         return;
     }
-    let Some(ts_lang) = ts_language_for(path) else {
+    let Some(ts_lang) = ts_language_for_buf(path, Some(text)) else {
         return;
     };
     let rel_path = path.as_str();
@@ -2336,15 +2493,10 @@ fn append_cst_and_dynamic_taint_findings(
         return;
     }
 
-    let messages: DetMap<&str, &str> = pack
-        .rules
-        .iter()
-        .map(|r| (r.id.as_str(), r.message.as_str()))
-        .collect();
     for m in all_matches {
-        let msg = messages
-            .get(m.rule_id.as_str())
-            .map(|s| (*s).to_string())
+        let msg = pack
+            .rule_message(m.rule_id.as_str())
+            .map(str::to_string)
             .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
         facts.ast_findings.push(AstFindingCandidate {
             rule_id: m.rule_id.as_str().to_string(),

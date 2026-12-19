@@ -142,3 +142,46 @@ sinks:
       - newSAXParser
       - newTransformer
       - newSchema
+
+return_types:
+  # Servlet API (`javax.servlet` + `jakarta.servlet`)
+  - receiver_types: [javax.servlet.http.HttpServletRequest, jakarta.servlet.http.HttpServletRequest, HttpServletRequest]
+    method_names: [getSession]
+    return_types: [javax.servlet.http.HttpSession, jakarta.servlet.http.HttpSession]
+  - receiver_types: [javax.servlet.http.HttpServletRequest, jakarta.servlet.http.HttpServletRequest, HttpServletRequest]
+    method_names: [getCookies]
+    return_types: [javax.servlet.http.Cookie, jakarta.servlet.http.Cookie]
+  - receiver_types: [javax.servlet.http.HttpServletResponse, jakarta.servlet.http.HttpServletResponse, HttpServletResponse]
+    method_names: [getWriter]
+    return_types: [java.io.PrintWriter]
+  - receiver_types: [javax.servlet.http.HttpServletResponse, jakarta.servlet.http.HttpServletResponse, HttpServletResponse]
+    method_names: [getOutputStream]
+    return_types: [javax.servlet.ServletOutputStream, jakarta.servlet.ServletOutputStream]
+  # JDBC
+  - call_equals: [DriverManager.getConnection, java.sql.DriverManager.getConnection]
+    return_types: [java.sql.Connection]
+  - receiver_types: [javax.sql.DataSource, DataSource]
+    method_names: [getConnection]
+    return_types: [java.sql.Connection]
+  - receiver_types: [java.sql.Connection, Connection]
+    method_names: [createStatement]
+    return_types: [java.sql.Statement]
+  - receiver_types: [java.sql.Connection, Connection]
+    method_names: [prepareStatement]
+    return_types: [java.sql.PreparedStatement, java.sql.Statement]
+  - receiver_types: [java.sql.Connection, Connection]
+    method_names: [prepareCall]
+    return_types: [java.sql.CallableStatement, java.sql.PreparedStatement, java.sql.Statement]
+  - receiver_types: [java.sql.Statement, java.sql.PreparedStatement, java.sql.CallableStatement, Statement, PreparedStatement, CallableStatement]
+    method_names: [executeQuery]
+    return_types: [java.sql.ResultSet]
+  # JNDI / Builders
+  - receiver_types: [javax.naming.directory.InitialDirContext, javax.naming.directory.DirContext, InitialDirContext, DirContext]
+    method_names: [lookup]
+    return_types: [java.lang.Object]
+  - receiver_types: [java.lang.StringBuilder, StringBuilder]
+    method_names: [append]
+    return_types: [java.lang.StringBuilder]
+  - receiver_types: [java.lang.StringBuffer, StringBuffer]
+    method_names: [append]
+    return_types: [java.lang.StringBuffer]

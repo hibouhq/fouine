@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 fouine-core.workspace = true
 fouine-ir.workspace = true
+fouine-lang-shell.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

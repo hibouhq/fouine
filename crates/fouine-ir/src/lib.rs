@@ -6,7 +6,9 @@ use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod lowering;
+pub mod script;
 pub use lowering::{CfgBuilder, prune_unused_type_refs};
+pub use script::{EmbeddedLineMap, EmbeddedScriptTarget, EmbeddedSnippet, ShellDialect};
 
 use fouine_core::{
     AnchorOrdinal, BlockId, CallableId, ContentDigest, DetMap, DetSet, FileId, FuelLimits, LocalId,
@@ -460,6 +462,20 @@ pub const SANITIZER_INT_PARSE_BIT: u32 = 5;
 /// do not auto-sanitize numeric allocation/length sinks (`CWE-789`, `CWE-120`).
 pub const SANITIZER_BOUNDS_CHECK_BIT: u32 = 6;
 
+/// Declarative external library return-type model enabling `metavariable-type` and typed
+/// metavariables across call chains without full classpath compilation (`ADR-015`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReturnTypeModel {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_equals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_names: Vec<String>,
+    #[serde(default)]
+    pub return_types: Vec<String>,
+}
+
 /// Per-language compiled taint models (`ADR-014 §1–§2`, `ADR-015 §1.2`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LanguageTaintModels {
@@ -473,6 +489,8 @@ pub struct LanguageTaintModels {
     pub propagators: Vec<PropagatorModel>,
     #[serde(default)]
     pub sinks: Vec<SinkModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_types: Vec<ReturnTypeModel>,
     /// Optional project-specific qualifier/annotation macros (e.g., SAL / vendor EXPORT tokens)
     /// skipped by declaration extractors on unpreprocessed C/C++ sources.
     #[serde(default)]
@@ -489,6 +507,7 @@ impl LanguageTaintModels {
             sanitizers: Vec::new(),
             propagators: Vec::new(),
             sinks: Vec::new(),
+            return_types: Vec::new(),
             qualifier_macros: Vec::new(),
             index: ModelIndexCache(OnceLock::new()),
         }
@@ -509,6 +528,7 @@ impl LanguageTaintModels {
         self.sanitizers.extend(other.sanitizers.iter().cloned());
         self.propagators.extend(other.propagators.iter().cloned());
         self.sinks.extend(other.sinks.iter().cloned());
+        self.return_types.extend(other.return_types.iter().cloned());
         for q in &other.qualifier_macros {
             if !self.qualifier_macros.contains(q) {
                 self.qualifier_macros.push(q.clone());
@@ -1130,6 +1150,7 @@ pub enum LanguageId {
     C,
     Cpp,
     Ruby,
+    Shell,
     Helm,
     Kubernetes,
     Terraform,
@@ -1152,6 +1173,7 @@ impl LanguageId {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Ruby => "ruby",
+            Self::Shell => "shell",
             Self::Helm => "helm",
             Self::Kubernetes => "kubernetes",
             Self::Terraform => "terraform",

@@ -104,3 +104,51 @@ rules:
     metadata:
       cwe: CWE-95
     pattern: $ENGINE.eval($CODE)
+  - id: H-JAVA-024
+    concern: security
+    name: weak-random
+    languages: [java]
+    severity: WARNING
+    message: Predictable pseudo-random number generator (java.util.Random / Math.random) used instead of SecureRandom (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern-either:
+      - pattern: new java.util.Random(...)
+      - pattern: java.lang.Math.random()
+  - id: H-JAVA-025
+    concern: security
+    name: trust-manager-skip-verify
+    languages: [java]
+    severity: ERROR
+    message: X509TrustManager implements an empty checkServerTrusted method disabling TLS certificate verification (CWE-295).
+    metadata:
+      cwe: CWE-295
+    patterns:
+      - pattern-either:
+          - pattern-inside: class $C implements javax.net.ssl.X509TrustManager { ... }
+          - pattern-inside: new javax.net.ssl.X509TrustManager() { ... }
+      - pattern: public void checkServerTrusted(...) {}
+  - id: H-JAVA-026
+    concern: security
+    name: ldap-object-deserialization
+    languages: [java]
+    severity: ERROR
+    message: LDAP SearchControls enables remote object deserialization via returningObjFlag=true (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern-either:
+      - pattern: new javax.naming.directory.SearchControls($SCOPE, $LIM, $TIME, $ATTRS, true, $DEREF)
+      - patterns:
+          - pattern: $SC.setReturningObjFlag(true)
+          - metavariable-type:
+              metavariable: $SC
+              type: javax.naming.directory.SearchControls
+  - id: H-JAVA-027
+    concern: security
+    name: gcm-static-iv
+    languages: [java]
+    severity: ERROR
+    message: AES-GCM GCMParameterSpec constructed with a hardcoded literal IV/nonce (CWE-329).
+    metadata:
+      cwe: CWE-329
+    pattern: new javax.crypto.spec.GCMParameterSpec($LEN, "...".getBytes(...))

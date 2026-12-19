@@ -347,7 +347,8 @@ ignore:
 
     let pack_embedded = CompiledRulePack::embedded_default();
     let pack_bytes = pack_embedded.to_bytes().unwrap();
-    let pack_roundtrip = CompiledRulePack::from_bytes_for_engine(&pack_bytes, "0.3.0").unwrap();
+    assert!(CompiledRulePack::from_bytes_for_engine(&pack_bytes, "0.3.0").is_err());
+    let pack_roundtrip = CompiledRulePack::from_bytes_for_engine(&pack_bytes, "0.4.0").unwrap();
 
     let mk_cfg = |ver: &str, use_cache: bool| ScanConfig {
         engine_version: ver.into(),

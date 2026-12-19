@@ -40,14 +40,23 @@ Pre-existing release build SHA-256 `39b16f84d6dc22f377aa9149509b9203a2acc200e5bd
 
 Files/s uses median wall time. CPU and maximum resident memory come from Linux wait4 per CLI process. Startup and pack loading remain in the measurement. Doubling from 10k to 20k nearly tripled cold p95. Profile pack activation and process startup separately before extrapolating.
 
-After that measurement, four root causes were identified and fixed in `fouine-rules`:
+After that measurement, five root causes were identified and fixed in `fouine-rules` and `fouine-worker`:
 
-1. `CompiledRulePack::from_bytes` called `derive_min_engine_version()` twice across all rules.
+1. `CompiledRulePack::from_bytes_for_engine` called `derive_min_engine_version()` twice across all rules; validation now runs once using `regex_syntax::Parser::new().parse` instead of compiling Thompson NFAs.
 2. Pack loading eagerly invoked `ensure_prefilters()`, `ensure_secret_matcher()`, and `ensure_top_level_regex_index()`, defeating `OnceLock` even on warm CLI cache hits where no files are scanned.
-3. `AhoCorasick::builder()` used `Auto`, triggering DFA transition-table construction above 10k literals (`ContiguousNFA` is now selected at `>= 4,096` literals).
-4. Post-prefilter matching linearly scanned all rules with `BTreeSet<RuleId>::contains` per file instead of indexing directly via `IndexedPrefilter` candidate indices.
+3. `aho-corasick-1.1.5`'s `Remapper::remap` (`util/remapper.rs`) executes an `O(S²/M)` permutation-cycle inversion loop when shuffling shared-prefix non-match states across thousands of match states (both `ContiguousNFA` and `NoncontiguousNFA` exhibited the `~4×` jump between 10k and 20k `"probeN"` literals). `PrefilterIndex`, `IndexedPrefilter`, and `RegexGate` now use linear-time `FlatAtomAutomaton` (2-level dense lookup for depths 0–1 plus BFS-ordered sorted sparse edges and dictionary suffix links).
+4. Post-prefilter matching linearly scanned all rules with `BTreeSet<RuleId>::contains` per file instead of indexing directly via borrowed `LiteralFormulaRef` and `IndexedPrefilter` candidate indices.
+5. Every scan eagerly built `pack.ast_rule_meta()` (20k `BTreeMap` entries), `pack.known_rule_ids_ref()` (20k `BTreeSet` entries), and `rule_index_cache`. `contains_rule_id` / `rule_by_id` now binary-search sorted `CompiledRule` slices with zero allocations, `known_rule_ids_ref()` is called lazily only when suppressions/ignores/extraction/IaC need it, and `fouine-worker` uses per-match `ast_rule_meta_for_ids`.
 
-An unoptimized **debug** probe (5 runs, 50 files, `target/debug/fouine`, SHA-256 `5a193b8344f8362a4c5bb1dfd4de84db12bf11553c99271b293166b64725770a`) confirmed linear warm and LSP scaling after the fix — warm median `209.4 -> 409.1 ms` (`1.95x`, `41.1 -> 56.5 MiB` RSS) and LSP edit median `1.90 -> 3.35 ms` (`1.76x`) from 10k to 20k rules, while cold debug median was `429.8 -> 1,171.3 ms` (`2.72x`, `45.4 -> 64.3 MiB` RSS). A fresh 30-run **release** measurement on dedicated hardware is still needed to replace the baseline table above.
+An unoptimized **debug** probe (5 runs, 50 files, `target/debug/fouine`, SHA-256 `42041bb758d6b22ae7166a5b90fbf9dbe6415f683cdd707ebd9b2f7ba19daeef`) confirmed linear scaling across cold, warm, and LSP paths after these fixes:
+
+| Rules | Cold wall median / p95 ms | Warm wall median / p95 ms | Cold / warm peak RSS MiB | Edit median / p95 ms |
+|---:|---:|---:|---:|---:|
+| 1,000 | 31.2 / 37.7 | 31.8 / 33.8 | 27.4 / 26.0 | 0.54 / 0.79 |
+| 10,000 | 204.5 / 214.4 | 194.7 / 202.5 | 40.7 / 38.9 | 2.35 / 4.73 |
+| 20,000 | 415.8 / 431.1 | 393.2 / 402.9 | 56.0 / 54.0 | 3.20 / 6.62 |
+
+From 10k to 20k rules, debug cold median dropped from `436.5 -> 1,186.2 ms` (`2.72x`, pre-`FlatAtomAutomaton` SHA-256 `f5f1094f77b7ec8a5bf10cba75513c6cd8db279d7e854d1ccc20a25cfc6d534c`) to `204.5 -> 415.8 ms` (`2.03x`), warm scaled `2.02x`, and the cold-vs-warm delta at 20k shrank from `779.4 ms` to `22.7 ms`. A fresh 30-run **release** measurement on dedicated hardware is still needed to replace the release baseline table above.
 
 ## Offline holdout scoring
 

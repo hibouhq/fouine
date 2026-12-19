@@ -74,3 +74,12 @@ sinks:
   - category: open-redirect
     arg_slot: 0
     call_equals: [flask.redirect, redirect, django.shortcuts.redirect, HttpResponseRedirect]
+
+return_types:
+  - call_equals: [sqlite3.connect, psycopg2.connect]
+    return_types: [Connection]
+  - receiver_types: [Connection]
+    method_names: [cursor]
+    return_types: [Cursor]
+  - call_equals: [requests.Session, httpx.Client]
+    return_types: [Session, Client]

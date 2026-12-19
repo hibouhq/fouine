@@ -99,6 +99,7 @@ fn gate1_architecture_dag_license_and_determinism_audit() {
         "fouine-lang-php",
         "fouine-lang-cpp",
         "fouine-lang-ruby",
+        "fouine-lang-shell",
         "fouine-iac",
         "fouine-sarif",
     ];

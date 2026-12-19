@@ -32,6 +32,7 @@ form a complete, implementation-ready specification for `hibouhq/fouine`.
 | [019](019-self-verifying-rulepacks-and-engine-compatibility.md) | Portable rulepacks with separate signed test artifacts, auto-derived engine compatibility, additive fact-schema stability, and simple rulepack UX | Proposed (2026-12-18) |
 | [020](020-finding-concerns.md) | Finding categories across rules, CLI, LSP and SARIF | Proposed (2026-12-18) |
 | [021](021-misconfiguration-coverage-and-validation.md) | Misconfiguration coverage, comparison rights and validation gates | Proposed (2026-12-18) |
+| [022](022-bash-and-embedded-shell-evaluation.md) | Standalone `fouine-lang-shell` (`tree-sitter-bash`), dialect resolution, and polyglot embedded scripts | Accepted (2026-12-19) |
 
 ## Ecosystem Contract, Verification, Benchmarking & Roadmap
 

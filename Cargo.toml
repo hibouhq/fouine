@@ -16,6 +16,7 @@ members = [
     "crates/fouine-lang-python",
     "crates/fouine-lang-ruby",
     "crates/fouine-lang-rust",
+    "crates/fouine-lang-shell",
     "crates/fouine-lang-ts",
     "crates/fouine-lsp",
     "crates/fouine-rules",
@@ -50,6 +51,7 @@ serde_json = "1"
 serde-saphyr = "3.0"
 sha2 = { version = "0.11", default-features = false }
 tree-sitter = "0.24"
+tree-sitter-bash = "0.23"
 tree-sitter-c-sharp = "=0.23.1"
 tree-sitter-cpp = "0.23"
 tree-sitter-go = "0.23"
@@ -76,6 +78,7 @@ fouine-lang-kotlin = { path = "crates/fouine-lang-kotlin" }
 fouine-lang-php = { path = "crates/fouine-lang-php" }
 fouine-lang-cpp = { path = "crates/fouine-lang-cpp" }
 fouine-lang-ruby = { path = "crates/fouine-lang-ruby" }
+fouine-lang-shell = { path = "crates/fouine-lang-shell" }
 fouine-iac = { path = "crates/fouine-iac" }
 fouine-cache = { path = "crates/fouine-cache" }
 fouine-sarif = { path = "crates/fouine-sarif" }

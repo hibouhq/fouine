@@ -7,9 +7,20 @@ use fouine_core::{
     extract_suppressions,
 };
 use fouine_ir::{
-    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode, SourceSpan,
-    SpanTable, UnitFacts,
+    EmbeddedScriptTarget, EmbeddedSnippet, FileSpan, ImportScope, LanguageId, OriginSpan,
+    ResourceEdge, ResourceNode, ShellDialect, SourceSpan, SpanTable, UnitFacts,
+    script::{
+        classify_interpreter_spec, classify_shebang, find_gha_env_expressions,
+        find_untrusted_gha_expressions,
+    },
 };
+use fouine_lang_shell::{HostScriptContext, analyze_shell_with_context};
+
+const GHA_ALLOWED_ENV_PREFIXES: &[&str] = &[
+    "GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STATE_", "STEPS_", "AGENT_",
+];
+const GHA_BUILTIN_ENV: &[&str] = &["CI", "IMAGE_OS", "ImageOS", "ACT"];
+const GITLAB_ALLOWED_ENV_PREFIXES: &[&str] = &["CI_", "GITLAB_", "FF_", "RUNNER_", "DOCKER_"];
 
 fn empty_ci_unit(path: &RepoPath, src: &str, known_rule_ids: Option<&DetSet<String>>) -> UnitFacts {
     let sup = extract_suppressions(src, known_rule_ids, SuppressionPolicy::RequireJustification);
@@ -35,22 +46,6 @@ fn empty_ci_unit(path: &RepoPath, src: &str, known_rule_ids: Option<&DetSet<Stri
     }
 }
 
-fn has_untrusted_gha_expr(run_script: &str) -> bool {
-    let mut rest = run_script;
-    while let Some(start) = rest.find("${{") {
-        let after = &rest[start + 3..];
-        let Some(end) = after.find("}}") else {
-            break;
-        };
-        let expr = &after[..end];
-        if expr.contains("github.event.") || expr.contains("github.head_ref") {
-            return true;
-        }
-        rest = &after[end + 2..];
-    }
-    false
-}
-
 fn origin_for_needle(path: &RepoPath, src: &str, needle: &str) -> OriginSpan {
     let start = src.find(needle).unwrap_or(0) as u32;
     let end = start + needle.len() as u32;
@@ -61,6 +56,300 @@ fn origin_for_needle(path: &RepoPath, src: &str, needle: &str) -> OriginSpan {
         },
         value_origin: None,
         helper_chain: Vec::new(),
+    }
+}
+
+/// Pre-split line byte index for a YAML file so repeated key/script lookups stay linear.
+struct YamlLineIndex<'a> {
+    lines: Vec<(&'a str, usize, usize)>,
+}
+
+impl<'a> YamlLineIndex<'a> {
+    fn new(src: &'a str) -> Self {
+        let mut lines = Vec::new();
+        let mut off = 0usize;
+        for raw in src.split_inclusive('\n') {
+            let content = raw.trim_end_matches(['\r', '\n']);
+            lines.push((content, off, off + content.len()));
+            off += raw.len();
+        }
+        Self { lines }
+    }
+}
+
+type LocatedLines<'a> = Vec<(&'a str, u32, u32)>;
+
+/// Locates a YAML script block or inline scalar matching `script` inside `idx`, searching
+/// forward from `*cursor` first so duplicate `run:`/`script:` blocks map sequentially to their
+/// actual host lines in linear total time.
+fn locate_yaml_script_lines<'a>(
+    idx: &YamlLineIndex<'a>,
+    script: &str,
+    cursor: &mut usize,
+) -> LocatedLines<'a> {
+    let script_lines: Vec<&str> = script.lines().collect();
+    if script_lines.is_empty() {
+        return Vec::new();
+    }
+    let first_non_empty = script_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(0);
+    let anchor = script_lines[first_non_empty].trim();
+    if anchor.is_empty() {
+        return Vec::new();
+    }
+
+    let try_match_range = |start: usize, end: usize| -> Option<(usize, LocatedLines<'a>)> {
+        for hi in start..end {
+            let (hline, hstart, hend) = idx.lines[hi];
+            let htrimmed = hline.trim();
+            let exact_line_match = htrimmed == anchor;
+            let inline_match = !exact_line_match && hline.contains(anchor);
+            if !exact_line_match && !inline_match {
+                continue;
+            }
+            if script_lines.len() == 1 {
+                if let Some(pos) = hline.find(anchor) {
+                    let s = (hstart + pos) as u32;
+                    let e = (hstart + pos + anchor.len()) as u32;
+                    return Some((hi + 1, vec![(&hline[pos..pos + anchor.len()], s, e)]));
+                }
+                return Some((hi + 1, vec![(htrimmed, hstart as u32, hend as u32)]));
+            }
+            let base_host_idx = hi.saturating_sub(first_non_empty);
+            let mut matched = Vec::with_capacity(script_lines.len());
+            let mut all_ok = true;
+            for (si, sline) in script_lines.iter().enumerate() {
+                let Some(&(cand, cs, ce)) = idx.lines.get(base_host_idx + si) else {
+                    all_ok = false;
+                    break;
+                };
+                let st = sline.trim();
+                if st.is_empty() {
+                    matched.push((cand, cs as u32, ce as u32));
+                    continue;
+                }
+                if let Some(pos) = cand.find(st) {
+                    let lead = cand.len() - cand.trim_start().len();
+                    let slice_start = if pos >= lead { lead } else { pos };
+                    matched.push((&cand[slice_start..], (cs + slice_start) as u32, ce as u32));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return Some((base_host_idx + script_lines.len(), matched));
+            }
+        }
+        None
+    };
+
+    let start = (*cursor).min(idx.lines.len());
+    if let Some((next_cursor, matched)) = try_match_range(start, idx.lines.len()) {
+        *cursor = next_cursor;
+        return matched;
+    }
+    if start > 0
+        && let Some((_, matched)) = try_match_range(0, start)
+    {
+        return matched;
+    }
+    Vec::new()
+}
+
+fn find_yaml_key_span(path: &RepoPath, idx: &YamlLineIndex<'_>, key: &str) -> Option<FileSpan> {
+    let needle = format!("{key}:");
+    for &(content, line_start, _) in &idx.lines {
+        let trimmed = content.trim_start();
+        if trimmed.starts_with(&needle) {
+            let col = content.len() - trimmed.len();
+            let s = (line_start + col) as u32;
+            let e = s + key.len() as u32;
+            return Some(FileSpan {
+                path: path.clone(),
+                span: SourceSpan::new(s, e),
+            });
+        }
+    }
+    None
+}
+
+fn value_is_untrusted_gha_expr(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    let mut rest = s;
+    while let Some(pos) = rest.find("${{") {
+        let after = &rest[pos + 3..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let expr = after[..end].trim();
+        if expr.contains("github.event.") || expr.contains("github.head_ref") {
+            return Some(expr.to_string());
+        }
+        rest = &after[end + 2..];
+    }
+    None
+}
+
+struct EnvScopeFacts {
+    keys: DetSet<String>,
+    spans: DetMap<String, Option<FileSpan>>,
+    tainted: DetMap<String, (String, Option<FileSpan>)>,
+}
+
+fn collect_env_map(
+    path: &RepoPath,
+    idx: &YamlLineIndex<'_>,
+    env_val: Option<&Value>,
+) -> EnvScopeFacts {
+    let mut keys = DetSet::new();
+    let mut spans = DetMap::new();
+    let mut tainted = DetMap::new();
+    if let Some(obj) = env_val.and_then(Value::as_object) {
+        for (k, v) in obj {
+            let sp = find_yaml_key_span(path, idx, k);
+            keys.insert(k.clone());
+            spans.insert(k.clone(), sp.clone());
+            if let Some(expr) = value_is_untrusted_gha_expr(v) {
+                tainted.insert(k.clone(), (expr, sp));
+            }
+        }
+    }
+    EnvScopeFacts {
+        keys,
+        spans,
+        tainted,
+    }
+}
+
+fn is_windows_runner(runs_on: Option<&Value>) -> bool {
+    match runs_on {
+        Some(Value::String(s)) => s.to_ascii_lowercase().contains("windows"),
+        Some(Value::Array(arr)) => arr.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("windows"))
+        }),
+        _ => false,
+    }
+}
+
+struct NonShellExprContext<'a> {
+    path: &'a RepoPath,
+    lang: LanguageId,
+    defined_env: &'a DetSet<String>,
+    out_of_scope_vars: &'a DetMap<String, (String, Option<FileSpan>)>,
+    closed_env: bool,
+    max_nodes: usize,
+}
+
+fn check_non_shell_gha_expressions(
+    ctx: &NonShellExprContext<'_>,
+    snippet: &EmbeddedSnippet,
+    raw_script: &str,
+    out_nodes: &mut Vec<ResourceNode>,
+) {
+    let path = ctx.path;
+    let lang = ctx.lang;
+    let defined_env = ctx.defined_env;
+    let out_of_scope_vars = ctx.out_of_scope_vars;
+    let closed_env = ctx.closed_env;
+    let max_nodes = ctx.max_nodes;
+    let comment_prefix = match lang {
+        LanguageId::Python | LanguageId::Ruby => "#",
+        LanguageId::TypeScript | LanguageId::Php => "//",
+        _ => "#",
+    };
+    let mut comment_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut voff = 0usize;
+    for line in raw_script.split('\n') {
+        if line.trim_start().starts_with(comment_prefix) {
+            comment_ranges.push((voff, voff + line.len()));
+        }
+        voff += line.len() + 1;
+    }
+    let is_comment = |off: usize| -> bool {
+        let i = comment_ranges.partition_point(|&(s, _)| s <= off);
+        i > 0 && off < comment_ranges[i - 1].1
+    };
+
+    for (start, end, redacted_ref) in find_untrusted_gha_expressions(raw_script) {
+        if is_comment(start) || out_nodes.len() >= max_nodes {
+            continue;
+        }
+        let host_span = snippet.map_span(SourceSpan::new(start as u32, end as u32));
+        let mut attrs = DetMap::new();
+        attrs.insert("issue".into(), "host_tainted_command".into());
+        attrs.insert("variable".into(), redacted_ref);
+        attrs.insert(
+            "reason".into(),
+            "Untrusted GitHub Actions expression interpolated directly into script".into(),
+        );
+        out_nodes.push(ResourceNode {
+            id: format!(
+                "shell:host_tainted_command:gha-expr:{}",
+                host_span.start_byte
+            ),
+            kind: "ShellIssue".into(),
+            name: "github-event-expr".into(),
+            namespace: None,
+            deployment_unit: Some(path.as_str().to_string()),
+            attributes: attrs,
+            attribute_origins: DetMap::new(),
+            labels: DetMap::new(),
+            edges: Vec::new(),
+            origin: Some(OriginSpan {
+                template_span: FileSpan {
+                    path: path.clone(),
+                    span: host_span,
+                },
+                value_origin: None,
+                helper_chain: Vec::new(),
+            }),
+        });
+    }
+
+    if closed_env {
+        for (start, end, var) in find_gha_env_expressions(raw_script) {
+            if is_comment(start) || out_nodes.len() >= max_nodes {
+                continue;
+            }
+            if defined_env.contains(&var)
+                || GHA_ALLOWED_ENV_PREFIXES.iter().any(|p| var.starts_with(p))
+                || GHA_BUILTIN_ENV.contains(&var.as_str())
+            {
+                continue;
+            }
+            let host_span = snippet.map_span(SourceSpan::new(start as u32, end as u32));
+            let (reason, origin) = out_of_scope_vars
+                .get(&var)
+                .map(|(r, o)| (r.clone(), o.clone()))
+                .unwrap_or_else(|| (format!("Workflow env.{var} is not defined in scope"), None));
+            let mut attrs = DetMap::new();
+            attrs.insert("issue".into(), "undefined_variable".into());
+            attrs.insert("variable".into(), var.clone());
+            attrs.insert("scope_detail".into(), reason);
+            out_nodes.push(ResourceNode {
+                id: format!("shell:undefined_variable:{var}:{}", host_span.start_byte),
+                kind: "ShellIssue".into(),
+                name: var,
+                namespace: None,
+                deployment_unit: Some(path.as_str().to_string()),
+                attributes: attrs,
+                attribute_origins: DetMap::new(),
+                labels: DetMap::new(),
+                edges: Vec::new(),
+                origin: Some(OriginSpan {
+                    template_span: FileSpan {
+                        path: path.clone(),
+                        span: host_span,
+                    },
+                    value_origin: origin.map(Box::new),
+                    helper_chain: Vec::new(),
+                }),
+            });
+        }
     }
 }
 
@@ -143,19 +432,43 @@ pub fn analyze_github_actions_with_rules(
     limits: FuelLimits,
     known_rule_ids: Option<&DetSet<String>>,
 ) -> UnitFacts {
+    analyze_github_actions_with_snippets(path, src, workspace_files, limits, known_rule_ids).0
+}
+
+/// GitHub Actions analyzer returning both `UnitFacts` (including `ShellIssue` nodes with
+/// cross-layer host env/taint origins) and embedded shell/polyglot `EmbeddedSnippet`s (`ADR-022`).
+pub fn analyze_github_actions_with_snippets(
+    path: &RepoPath,
+    src: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> (UnitFacts, Vec<EmbeddedSnippet>) {
     let mut facts = empty_ci_unit(path, src, known_rule_ids);
+    let mut snippets = Vec::new();
     let Ok(doc) = serde_saphyr::from_str::<Value>(src) else {
         facts.boundary_notices.push((
             DiagnosticCode::InvalidKubernetesYaml.as_str().to_string(),
             "Cannot parse GitHub Actions workflow YAML".to_string(),
         ));
-        return facts;
+        return (facts, snippets);
     };
+
+    let line_idx = YamlLineIndex::new(src);
+    let mut scan_cursor = 0usize;
 
     // Note: YAML 1.1 parsers may parse `on:` as boolean key `"true"`.
     let on_val = doc.get("on").or_else(|| doc.get("true"));
     let (triggers, untrusted_trigger) = parse_triggers(on_val);
     let (wf_perm_explicit, wf_write_all) = evaluate_permissions(doc.get("permissions"));
+    let wf_env = collect_env_map(path, &line_idx, doc.get("env"));
+    let (wf_env_keys, wf_tainted_env) = (wf_env.keys, wf_env.tainted);
+    let wf_default_shell = doc
+        .get("defaults")
+        .and_then(|d| d.get("run"))
+        .and_then(|r| r.get("shell"))
+        .and_then(Value::as_str)
+        .and_then(classify_interpreter_spec);
 
     let mut wf_attrs = DetMap::new();
     wf_attrs.insert("source_kind".to_string(), "github_actions".to_string());
@@ -175,6 +488,35 @@ pub fn analyze_github_actions_with_rules(
         wf_write_all.to_string(),
     );
 
+    // Pre-collect all job/step env declarations so out-of-scope cross-job references point to them.
+    let mut all_declared_env: DetMap<String, (String, Option<FileSpan>)> = DetMap::new();
+    if let Some(jobs) = doc.get("jobs").and_then(Value::as_object) {
+        for (jid, jval) in jobs {
+            let job_declared = collect_env_map(path, &line_idx, jval.get("env"));
+            for k in job_declared.keys {
+                all_declared_env.entry(k.clone()).or_insert_with(|| {
+                    (
+                        format!("env `{k}` is declared in job `{jid}` and out of scope here"),
+                        job_declared.spans.get(&k).cloned().flatten(),
+                    )
+                });
+            }
+            if let Some(steps) = jval.get("steps").and_then(Value::as_array) {
+                for step in steps {
+                    let step_declared = collect_env_map(path, &line_idx, step.get("env"));
+                    for k in step_declared.keys {
+                        all_declared_env.entry(k.clone()).or_insert_with(|| {
+                            (
+                                format!("env `{k}` is declared in another step of job `{jid}` and out of scope here"),
+                                step_declared.spans.get(&k).cloned().flatten(),
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut wf_edges = Vec::new();
     if let Some(jobs) = doc.get("jobs").and_then(Value::as_object) {
         for (job_id, job_val) in jobs {
@@ -190,6 +532,17 @@ pub fn analyze_github_actions_with_rules(
             }
             let (job_perm_explicit, job_write_all) =
                 evaluate_permissions(job_val.get("permissions"));
+            let job_env = collect_env_map(path, &line_idx, job_val.get("env"));
+            let (job_env_keys, job_tainted_env) = (job_env.keys, job_env.tainted);
+            let job_default_shell = job_val
+                .get("defaults")
+                .and_then(|d| d.get("run"))
+                .and_then(|r| r.get("shell"))
+                .and_then(Value::as_str)
+                .and_then(classify_interpreter_spec)
+                .or_else(|| wf_default_shell.clone());
+            let windows_runner = is_windows_runner(job_val.get("runs-on"));
+
             let mut job_attrs = DetMap::new();
             job_attrs.insert("source_kind".to_string(), "github_actions".to_string());
             job_attrs.insert(
@@ -245,8 +598,13 @@ pub fn analyze_github_actions_with_rules(
             }
 
             let mut untrusted_expr_in_run = false;
+            let mut has_curl_pipe_shell = false;
+            let mut has_unquoted_eval = false;
             let mut deprecated_syntax = false;
             let mut uses_cache = false;
+            let mut job_github_env_exports: DetSet<String> = DetSet::new();
+            let mut job_dynamic_github_env = false;
+
             if let Some(steps) = job_val.get("steps").and_then(Value::as_array) {
                 for step in steps {
                     if let Some(uses) = step.get("uses").and_then(Value::as_str)
@@ -259,21 +617,176 @@ pub fn analyze_github_actions_with_rules(
                     {
                         uses_cache = true;
                     }
-                    if let Some(run_script) = step.get("run").and_then(Value::as_str) {
-                        if has_untrusted_gha_expr(run_script) {
-                            untrusted_expr_in_run = true;
+                    let Some(run_script) = step.get("run").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if run_script.contains("::set-output") || run_script.contains("::save-state") {
+                        deprecated_syntax = true;
+                    }
+
+                    let step_env = collect_env_map(path, &line_idx, step.get("env"));
+                    let (step_env_keys, step_tainted_env) = (step_env.keys, step_env.tainted);
+                    let mut defined_env: DetSet<String> =
+                        GHA_BUILTIN_ENV.iter().map(|s| (*s).to_string()).collect();
+                    defined_env.extend(wf_env_keys.iter().cloned());
+                    defined_env.extend(job_env_keys.iter().cloned());
+                    defined_env.extend(step_env_keys.iter().cloned());
+                    defined_env.extend(job_github_env_exports.iter().cloned());
+
+                    let mut tainted_env = wf_tainted_env.clone();
+                    for (k, v) in &job_tainted_env {
+                        tainted_env.insert(k.clone(), v.clone());
+                    }
+                    for (k, v) in &step_tainted_env {
+                        tainted_env.insert(k.clone(), v.clone());
+                    }
+
+                    let mut out_of_scope_vars = DetMap::new();
+                    for (k, info) in &all_declared_env {
+                        if !defined_env.contains(k) {
+                            out_of_scope_vars.insert(k.clone(), info.clone());
                         }
-                        if run_script.contains("::set-output")
-                            || run_script.contains("::save-state")
-                        {
-                            deprecated_syntax = true;
+                    }
+
+                    let step_shell = step
+                        .get("shell")
+                        .and_then(Value::as_str)
+                        .and_then(classify_interpreter_spec);
+                    let target = step_shell
+                        .or_else(|| job_default_shell.clone())
+                        .or_else(|| classify_shebang(run_script).map(|(t, _)| t))
+                        .unwrap_or_else(|| {
+                            if windows_runner {
+                                EmbeddedScriptTarget::Unsupported("pwsh".into())
+                            } else {
+                                EmbeddedScriptTarget::shell(ShellDialect::Bash, false, true)
+                            }
+                        });
+
+                    let fallback = origin_for_needle(
+                        path,
+                        src,
+                        run_script
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("run:"),
+                    )
+                    .template_span
+                    .span;
+                    let located = locate_yaml_script_lines(&line_idx, run_script, &mut scan_cursor);
+
+                    match target {
+                        EmbeddedScriptTarget::Shell {
+                            dialect,
+                            explicit_dialect,
+                            default_pipefail,
+                        } => {
+                            let snippet = if !located.is_empty() {
+                                EmbeddedSnippet::from_host_lines(
+                                    LanguageId::Shell,
+                                    Some(dialect),
+                                    &located,
+                                    fallback,
+                                    false,
+                                )
+                            } else {
+                                EmbeddedSnippet {
+                                    language: LanguageId::Shell,
+                                    dialect: Some(dialect),
+                                    virtual_source: run_script.to_string(),
+                                    line_map: Vec::new(),
+                                    fallback_host_span: fallback,
+                                }
+                            };
+                            let host = HostScriptContext {
+                                host_path: Some(path.clone()),
+                                dialect: Some(dialect),
+                                explicit_dialect,
+                                default_pipefail,
+                                closed_host_env: !job_dynamic_github_env,
+                                defined_env,
+                                allowed_env_prefixes: GHA_ALLOWED_ENV_PREFIXES
+                                    .iter()
+                                    .map(|s| (*s).to_string())
+                                    .collect(),
+                                out_of_scope_vars,
+                                tainted_env,
+                            };
+                            let remaining =
+                                limits.max_graph_nodes.saturating_sub(facts.resources.len());
+                            let rep = analyze_shell_with_context(&snippet, &host, remaining);
+                            untrusted_expr_in_run |= rep.has_untrusted_gha_expr;
+                            has_curl_pipe_shell |= rep.has_curl_pipe_shell;
+                            has_unquoted_eval |= rep.has_unquoted_eval;
+                            job_github_env_exports.extend(rep.github_env_exports);
+                            if rep.writes_dynamic_github_env {
+                                job_dynamic_github_env = true;
+                            }
+                            facts.resources.extend(rep.issue_nodes);
+                            snippets.push(snippet);
                         }
+                        EmbeddedScriptTarget::Language(lang) => {
+                            let body_lines: &[(&str, u32, u32)] = if located
+                                .first()
+                                .is_some_and(|(t, _, _)| t.trim_start().starts_with("#!"))
+                            {
+                                &located[1..]
+                            } else {
+                                &located
+                            };
+                            let snippet = if !body_lines.is_empty() {
+                                EmbeddedSnippet::from_host_lines(
+                                    lang, None, body_lines, fallback, true,
+                                )
+                            } else {
+                                EmbeddedSnippet::from_host_lines(
+                                    lang,
+                                    None,
+                                    &[(run_script, fallback.start_byte, fallback.end_byte)],
+                                    fallback,
+                                    true,
+                                )
+                            };
+                            let remaining =
+                                limits.max_graph_nodes.saturating_sub(facts.resources.len());
+                            let before = facts.resources.len();
+                            let expr_ctx = NonShellExprContext {
+                                path,
+                                lang,
+                                defined_env: &defined_env,
+                                out_of_scope_vars: &out_of_scope_vars,
+                                closed_env: !job_dynamic_github_env,
+                                max_nodes: before + remaining,
+                            };
+                            check_non_shell_gha_expressions(
+                                &expr_ctx,
+                                &snippet,
+                                run_script,
+                                &mut facts.resources,
+                            );
+                            if facts.resources[before..].iter().any(|n| {
+                                n.attributes.get("issue").map(String::as_str)
+                                    == Some("host_tainted_command")
+                            }) {
+                                untrusted_expr_in_run = true;
+                            }
+                            snippets.push(snippet);
+                        }
+                        EmbeddedScriptTarget::Unsupported(_) => {}
                     }
                 }
             }
             job_attrs.insert(
                 "untrusted_expr_in_run".to_string(),
                 untrusted_expr_in_run.to_string(),
+            );
+            job_attrs.insert(
+                "has_curl_pipe_shell".to_string(),
+                has_curl_pipe_shell.to_string(),
+            );
+            job_attrs.insert(
+                "has_unquoted_eval".to_string(),
+                has_unquoted_eval.to_string(),
             );
             job_attrs.insert(
                 "deprecated_syntax".to_string(),
@@ -309,7 +822,7 @@ pub fn analyze_github_actions_with_rules(
         origin: Some(origin_for_needle(path, src, path.file_name())),
     });
 
-    facts
+    (facts, snippets)
 }
 
 fn collect_gitlab_jobs(
@@ -319,6 +832,7 @@ fn collect_gitlab_jobs(
     visited: &mut DetSet<RepoPath>,
     limits: FuelLimits,
     facts: &mut UnitFacts,
+    snippets: &mut Vec<EmbeddedSnippet>,
 ) {
     if !visited.insert(cur_path.clone()) {
         facts.boundary_notices.push((
@@ -361,6 +875,7 @@ fn collect_gitlab_jobs(
                             visited,
                             limits,
                             facts,
+                            snippets,
                         );
                     } else {
                         facts.boundary_notices.push((
@@ -389,6 +904,7 @@ fn collect_gitlab_jobs(
                                 visited,
                                 limits,
                                 facts,
+                                snippets,
                             );
                         } else {
                             facts.boundary_notices.push((
@@ -422,6 +938,9 @@ fn collect_gitlab_jobs(
     file_attrs.insert("source_kind".to_string(), "gitlab_ci".to_string());
     let file_has_cache = doc.get("cache").is_some();
     file_attrs.insert("uses_cache".to_string(), file_has_cache.to_string());
+    let line_idx = YamlLineIndex::new(cur_src);
+    let mut scan_cursor = 0usize;
+    let top_vars = collect_env_map(cur_path, &line_idx, doc.get("variables")).keys;
     facts.resources.push(ResourceNode {
         id: format!("gitlab-file:{}", cur_path.as_str()),
         kind: "GitLabCiFile".to_string(),
@@ -447,43 +966,167 @@ fn collect_gitlab_jobs(
         "after_script",
         "cache",
     ];
-    if let Some(map) = doc.as_object() {
-        for (job_name, job_val) in map {
-            if job_name.starts_with('.') || RESERVED_KEYS.contains(&job_name.as_str()) {
-                continue;
-            }
-            let Some(job_obj) = job_val.as_object() else {
-                continue;
-            };
-            if facts.resources.len() >= limits.max_graph_nodes {
-                facts.boundary_notices.push((
-                    DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
-                    format!("GitLab CI job limit exceeded ({})", limits.max_graph_nodes),
-                ));
-                break;
-            }
-            let deprecated = job_obj.contains_key("only") || job_obj.contains_key("except");
-            let uses_cache = file_has_cache || job_obj.contains_key("cache");
-            let mut attrs = DetMap::new();
-            attrs.insert("source_kind".to_string(), "gitlab_ci".to_string());
-            attrs.insert("deprecated_syntax".to_string(), deprecated.to_string());
-            attrs.insert("uses_cache".to_string(), uses_cache.to_string());
-            if let Some(stage) = job_obj.get("stage").and_then(Value::as_str) {
-                attrs.insert("stage".to_string(), stage.to_string());
-            }
-            facts.resources.push(ResourceNode {
-                id: format!("gitlab-job:{}:{job_name}", cur_path.as_str()),
-                kind: "GitLabCiJob".to_string(),
-                name: job_name.clone(),
-                namespace: None,
-                deployment_unit: Some("gitlab-ci".to_string()),
-                attributes: attrs,
-                attribute_origins: DetMap::new(),
-                labels: DetMap::new(),
-                edges: Vec::new(),
-                origin: Some(origin_for_needle(cur_path, cur_src, job_name)),
+    let Some(map) = doc.as_object() else {
+        return;
+    };
+
+    let mut all_job_vars: DetMap<String, (String, Option<FileSpan>)> = DetMap::new();
+    for (jname, jval) in map {
+        if jname.starts_with('.') || RESERVED_KEYS.contains(&jname.as_str()) {
+            continue;
+        }
+        let Some(jobj) = jval.as_object() else {
+            continue;
+        };
+        let job_declared = collect_env_map(cur_path, &line_idx, jobj.get("variables"));
+        for k in job_declared.keys {
+            all_job_vars.entry(k.clone()).or_insert_with(|| {
+                (
+                    format!("variable `{k}` is declared in job `{jname}` and out of scope here"),
+                    job_declared.spans.get(&k).cloned().flatten(),
+                )
             });
         }
+    }
+
+    for (job_name, job_val) in map {
+        if job_name.starts_with('.') || RESERVED_KEYS.contains(&job_name.as_str()) {
+            continue;
+        }
+        let Some(job_obj) = job_val.as_object() else {
+            continue;
+        };
+        if facts.resources.len() >= limits.max_graph_nodes {
+            facts.boundary_notices.push((
+                DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                format!("GitLab CI job limit exceeded ({})", limits.max_graph_nodes),
+            ));
+            break;
+        }
+        let deprecated = job_obj.contains_key("only") || job_obj.contains_key("except");
+        let uses_cache = file_has_cache || job_obj.contains_key("cache");
+        let job_vars = collect_env_map(cur_path, &line_idx, job_obj.get("variables")).keys;
+        let mut defined_env = top_vars.clone();
+        defined_env.extend(job_vars);
+        let mut out_of_scope_vars = DetMap::new();
+        for (k, info) in &all_job_vars {
+            if !defined_env.contains(k) {
+                out_of_scope_vars.insert(k.clone(), info.clone());
+            }
+        }
+
+        let mut has_curl_pipe_shell = false;
+        let mut has_unquoted_eval = false;
+        let mut threaded_defined_vars: DetSet<String> = DetSet::new();
+        for key in ["before_script", "script", "after_script"] {
+            if let Some(arr) = job_obj.get(key).and_then(Value::as_array) {
+                for line in arr.iter().filter_map(Value::as_str) {
+                    let fallback = origin_for_needle(
+                        cur_path,
+                        cur_src,
+                        line.lines().find(|l| !l.trim().is_empty()).unwrap_or(key),
+                    )
+                    .template_span
+                    .span;
+                    let located = locate_yaml_script_lines(&line_idx, line, &mut scan_cursor);
+                    let target = classify_shebang(line).map(|(t, _)| t).unwrap_or_else(|| {
+                        EmbeddedScriptTarget::shell(ShellDialect::PosixSh, false, false)
+                    });
+                    match target {
+                        EmbeddedScriptTarget::Shell {
+                            dialect,
+                            explicit_dialect,
+                            default_pipefail,
+                        } => {
+                            let snippet = if !located.is_empty() {
+                                EmbeddedSnippet::from_host_lines(
+                                    LanguageId::Shell,
+                                    Some(dialect),
+                                    &located,
+                                    fallback,
+                                    false,
+                                )
+                            } else {
+                                EmbeddedSnippet {
+                                    language: LanguageId::Shell,
+                                    dialect: Some(dialect),
+                                    virtual_source: line.to_string(),
+                                    line_map: Vec::new(),
+                                    fallback_host_span: fallback,
+                                }
+                            };
+                            let mut cur_env = defined_env.clone();
+                            cur_env.extend(threaded_defined_vars.iter().cloned());
+                            let host = HostScriptContext {
+                                host_path: Some(cur_path.clone()),
+                                dialect: Some(dialect),
+                                explicit_dialect,
+                                default_pipefail,
+                                closed_host_env: true,
+                                defined_env: cur_env,
+                                allowed_env_prefixes: GITLAB_ALLOWED_ENV_PREFIXES
+                                    .iter()
+                                    .map(|s| (*s).to_string())
+                                    .collect(),
+                                out_of_scope_vars: out_of_scope_vars.clone(),
+                                tainted_env: DetMap::new(),
+                            };
+                            let remaining =
+                                limits.max_graph_nodes.saturating_sub(facts.resources.len());
+                            let rep = analyze_shell_with_context(&snippet, &host, remaining);
+                            has_curl_pipe_shell |= rep.has_curl_pipe_shell;
+                            has_unquoted_eval |= rep.has_unquoted_eval;
+                            threaded_defined_vars.extend(rep.defined_vars);
+                            facts.resources.extend(rep.issue_nodes);
+                            snippets.push(snippet);
+                        }
+                        EmbeddedScriptTarget::Language(lang) => {
+                            let body_lines: &[(&str, u32, u32)] = if located
+                                .first()
+                                .is_some_and(|(t, _, _)| t.trim_start().starts_with("#!"))
+                            {
+                                &located[1..]
+                            } else {
+                                &located
+                            };
+                            if !body_lines.is_empty() {
+                                snippets.push(EmbeddedSnippet::from_host_lines(
+                                    lang, None, body_lines, fallback, false,
+                                ));
+                            }
+                        }
+                        EmbeddedScriptTarget::Unsupported(_) => {}
+                    }
+                }
+            }
+        }
+        let mut attrs = DetMap::new();
+        attrs.insert("source_kind".to_string(), "gitlab_ci".to_string());
+        attrs.insert("deprecated_syntax".to_string(), deprecated.to_string());
+        attrs.insert("uses_cache".to_string(), uses_cache.to_string());
+        attrs.insert(
+            "has_curl_pipe_shell".to_string(),
+            has_curl_pipe_shell.to_string(),
+        );
+        attrs.insert(
+            "has_unquoted_eval".to_string(),
+            has_unquoted_eval.to_string(),
+        );
+        if let Some(stage) = job_obj.get("stage").and_then(Value::as_str) {
+            attrs.insert("stage".to_string(), stage.to_string());
+        }
+        facts.resources.push(ResourceNode {
+            id: format!("gitlab-job:{}:{job_name}", cur_path.as_str()),
+            kind: "GitLabCiJob".to_string(),
+            name: job_name.clone(),
+            namespace: None,
+            deployment_unit: Some("gitlab-ci".to_string()),
+            attributes: attrs,
+            attribute_origins: DetMap::new(),
+            labels: DetMap::new(),
+            edges: Vec::new(),
+            origin: Some(origin_for_needle(cur_path, cur_src, job_name)),
+        });
     }
 }
 
@@ -505,8 +1148,27 @@ pub fn analyze_gitlab_ci_with_rules(
     limits: FuelLimits,
     known_rule_ids: Option<&DetSet<String>>,
 ) -> UnitFacts {
+    analyze_gitlab_ci_with_snippets(path, src, workspace_files, limits, known_rule_ids).0
+}
+
+pub fn analyze_gitlab_ci_with_snippets(
+    path: &RepoPath,
+    src: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> (UnitFacts, Vec<EmbeddedSnippet>) {
     let mut facts = empty_ci_unit(path, src, known_rule_ids);
     let mut visited = DetSet::new();
-    collect_gitlab_jobs(path, src, workspace_files, &mut visited, limits, &mut facts);
-    facts
+    let mut snippets = Vec::new();
+    collect_gitlab_jobs(
+        path,
+        src,
+        workspace_files,
+        &mut visited,
+        limits,
+        &mut facts,
+        &mut snippets,
+    );
+    (facts, snippets)
 }

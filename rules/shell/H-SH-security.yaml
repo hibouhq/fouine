@@ -1,0 +1,69 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-SH-001
+    concern: security
+    name: dynamic-eval-execution
+    languages: [shell, dockerfile, kubernetes]
+    cwe: [CWE-95]
+    severity: ERROR
+    message: "Shell `{name}` dynamically executes interpolated input, enabling command injection (CWE-95)."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "dynamic_eval"
+  - kind: GraphRule
+    id: H-SH-002
+    concern: security
+    name: host-input-command-injection
+    languages: [shell, dockerfile, kubernetes]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: "Untrusted host input `{name}` reaches shell execution without safe quoting or isolation (CWE-78)."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "host_tainted_command"
+  - kind: GraphRule
+    id: H-SH-003
+    concern: reliability
+    name: undefined-or-out-of-scope-variable
+    languages: [shell, dockerfile, kubernetes]
+    severity: WARNING
+    message: "Shell variable `{name}` is referenced without being defined in script or host scope."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "undefined_variable"
+  - kind: GraphRule
+    id: H-SH-004
+    concern: reliability
+    name: bashism-in-posix-script
+    languages: [shell, dockerfile, kubernetes]
+    severity: WARNING
+    message: "Non-POSIX shell feature `{name}` used in a strict POSIX shell script."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "posix_bashism"
+  - id: H-SH-005
+    concern: security
+    name: curl-insecure-tls
+    languages: [shell]
+    cwe: [CWE-295]
+    severity: WARNING
+    message: "curl disables TLS certificate verification with -k/--insecure (CWE-295)."
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: curl ... -k ...
+      - pattern: curl ... --insecure ...

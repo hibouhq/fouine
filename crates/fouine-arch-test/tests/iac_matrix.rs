@@ -307,6 +307,50 @@ fn pairs() -> Vec<(String, Files, Files)> {
         output(r#""${var.region}""#),
         output(r#""site-${var.region}""#),
     ));
+    cases.push((
+        "H-SH-001".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN eval \"echo $MSG\"\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN echo \"hello\"\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-002".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"${{ github.event.issue.title }}\"\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      TITLE: ${{ github.event.issue.title }}\n    steps:\n      - run: echo \"$TITLE\"\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-003".into(),
+        one(
+            "Dockerfile",
+            "ARG APP_VER=1.0\nFROM alpine:3.20\nRUN echo \"$APP_VER\"\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "ARG APP_VER=1.0\nFROM alpine:3.20\nARG APP_VER\nRUN echo \"$APP_VER\"\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-004".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN [[ -f /etc/hosts ]]\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nSHELL [\"/bin/bash\", \"-c\"]\nRUN [[ -f /etc/hosts ]]\n".into(),
+        ),
+    ));
     cases
 }
 

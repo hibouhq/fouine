@@ -11,7 +11,6 @@ use fouine_cache::{CacheManifest, LocalCas, StatEntry};
 use fouine_core::{
     ContentDigest, DetMap, DiagnosticCode, FuelLimits, RepoPath, normalize_newlines,
 };
-use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{AstFindingCandidate, ExtractionInput, LanguageFrontend, UnitFacts};
 use fouine_lang_cpp::{CFrontend, CppFrontend};
 use fouine_lang_csharp::CSharpFrontend;
@@ -22,6 +21,7 @@ use fouine_lang_php::PhpFrontend;
 use fouine_lang_python::PythonFrontend;
 use fouine_lang_ruby::RubyFrontend;
 use fouine_lang_rust::RustFrontend;
+use fouine_lang_shell::ShellFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
 use fouine_rules::{CompiledRulePack, IgnoreEntry, apply_repo_ignores_audited, glob_matches};
 pub use fouine_sarif::ScanNotification;
@@ -33,7 +33,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v21";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v24";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -654,17 +654,53 @@ fn collect_single_file_path(
     let Ok(repo_path) = RepoPath::new(rel_str) else {
         return;
     };
-    if is_supported_file(&repo_path) {
-        if exclude_globs
-            .iter()
-            .any(|g| glob_matches(g, repo_path.as_str()))
-            || is_ignored_by_rules(repo_path.as_str(), false, ignore_rules)
-        {
+    let supported = is_supported_file(&repo_path);
+    let excluded = exclude_globs
+        .iter()
+        .any(|g| glob_matches(g, repo_path.as_str()))
+        || is_ignored_by_rules(repo_path.as_str(), false, ignore_rules);
+    if supported {
+        if excluded {
             discovery.record_exclusion(repo_path.as_str().to_string());
             return;
         }
         out.push((repo_path, path.to_path_buf()));
+    } else if !excluded && has_supported_shebang(path, &repo_path) {
+        out.push((repo_path, path.to_path_buf()));
     }
+}
+
+fn has_supported_shebang(abs_path: &Path, repo_path: &RepoPath) -> bool {
+    use std::io::Read;
+    if repo_path.extension().is_some()
+        || repo_path.file_name().starts_with('.')
+        || is_supported_file(repo_path)
+    {
+        return false;
+    }
+    // Never open symlinks, FIFOs, sockets, or device nodes during discovery.
+    if !fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(abs_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let n = file.take(128).read(&mut buf).unwrap_or(0);
+    if n < 3 || !buf[..n].starts_with(b"#!") {
+        return false;
+    }
+    let line_end = buf[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+    let Ok(head) = std::str::from_utf8(&buf[..line_end]) else {
+        return false;
+    };
+    matches!(
+        fouine_ir::script::classify_shebang(head).map(|(t, _)| t),
+        Some(
+            fouine_ir::EmbeddedScriptTarget::Shell { .. }
+                | fouine_ir::EmbeddedScriptTarget::Language(_)
+        )
+    )
 }
 
 fn is_builtin_ignored_dir(name: &str) -> bool {
@@ -699,7 +735,11 @@ fn dir_excluded(dir_rel: &str, exclude_globs: &[String], rules: &[IgnoreRule]) -
 /// and `--exclude` globs enforced by [`load_workspace_files_filtered`].
 pub fn is_workspace_file_eligible(root: &Path, path: &RepoPath, exclude_globs: &[String]) -> bool {
     let fname = path.file_name();
-    if fname == ".fouine.yaml" || !is_supported_file(path) {
+    if fname == ".fouine.yaml" {
+        return false;
+    }
+    let supported_by_name = is_supported_file(path);
+    if !supported_by_name && (path.extension().is_some() || fname.starts_with('.')) {
         return false;
     }
 
@@ -743,9 +783,14 @@ pub fn is_workspace_file_eligible(root: &Path, path: &RepoPath, exclude_globs: &
         }
     }
 
-    !root.join(rel_str).is_symlink()
-        && !(exclude_globs.iter().any(|g| glob_matches(g, rel_str))
-            || is_ignored_by_rules(rel_str, false, &discovery.rules))
+    let target_abs = root.join(rel_str);
+    if target_abs.is_symlink()
+        || exclude_globs.iter().any(|g| glob_matches(g, rel_str))
+        || is_ignored_by_rules(rel_str, false, &discovery.rules)
+    {
+        return false;
+    }
+    supported_by_name || has_supported_shebang(&target_abs, path)
 }
 
 fn walk_dir_paths(
@@ -860,6 +905,10 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
                 | "conf"
                 | "sh"
                 | "bash"
+                | "zsh"
+                | "ksh"
+                | "dash"
+                | "ash"
                 | "ps1"
                 | "rb"
                 | "php"
@@ -880,7 +929,35 @@ pub fn is_supported_file(path: &RepoPath) -> bool {
     )
 }
 
+fn frontend_for_language(lang: fouine_ir::LanguageId) -> Option<Box<dyn LanguageFrontend>> {
+    match lang {
+        fouine_ir::LanguageId::Java => Some(Box::new(JavaFrontend)),
+        fouine_ir::LanguageId::Go => Some(Box::new(GoFrontend)),
+        fouine_ir::LanguageId::Rust => Some(Box::new(RustFrontend)),
+        fouine_ir::LanguageId::TypeScript => Some(Box::new(TypeScriptFrontend)),
+        fouine_ir::LanguageId::Python => Some(Box::new(PythonFrontend)),
+        fouine_ir::LanguageId::CSharp => Some(Box::new(CSharpFrontend)),
+        fouine_ir::LanguageId::Kotlin => Some(Box::new(KotlinFrontend)),
+        fouine_ir::LanguageId::Php => Some(Box::new(PhpFrontend)),
+        fouine_ir::LanguageId::C => Some(Box::new(CFrontend)),
+        fouine_ir::LanguageId::Cpp => Some(Box::new(CppFrontend)),
+        fouine_ir::LanguageId::Ruby => Some(Box::new(RubyFrontend)),
+        fouine_ir::LanguageId::Shell => Some(Box::new(ShellFrontend)),
+        _ => None,
+    }
+}
+
 fn frontend_for_path(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
+    frontend_for_path_and_source(path, None)
+}
+
+fn frontend_for_path_and_source(
+    path: &RepoPath,
+    src_head: Option<&str>,
+) -> Option<Box<dyn LanguageFrontend>> {
+    if let Some(target) = fouine_ir::script::resolve_standalone_script(path, src_head) {
+        return target.language_id().and_then(frontend_for_language);
+    }
     match path.extension()? {
         "java" | "xml" => Some(Box::new(JavaFrontend)),
         "go" => Some(Box::new(GoFrontend)),
@@ -893,6 +970,7 @@ fn frontend_for_path(path: &RepoPath) -> Option<Box<dyn LanguageFrontend>> {
         "c" | "h" => Some(Box::new(CFrontend)),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Box::new(CppFrontend)),
         "rb" => Some(Box::new(RubyFrontend)),
+        "sh" | "bash" | "zsh" | "ksh" | "dash" | "ash" => Some(Box::new(ShellFrontend)),
         _ => None,
     }
 }
@@ -1017,15 +1095,12 @@ pub fn scan_workspace_in_memory(
     let local_cas = effective_cfg.cache_dir.as_ref().map(LocalCas::new);
     let (mut units, mut recomputed_units, mut cached_units) =
         extract_code_units(active_files, pack, effective_cfg, true, local_cas.as_ref());
+    // Evaluate standalone Shell graph rules BEFORE appending IaC units so `ShellIssue` nodes
+    // extracted on Dockerfile/CI units are never evaluated twice.
+    pack.evaluate_standalone_shell_units(&mut units, effective_cfg.limits);
 
-    let known_ids = pack.known_rule_ids();
-    let (mut iac_units, iac_invocation_digest) = extract_or_load_iac_units(
-        active_files,
-        pack,
-        effective_cfg,
-        &known_ids,
-        local_cas.as_ref(),
-    );
+    let (mut iac_units, iac_invocation_digest) =
+        extract_or_load_iac_units(active_files, pack, effective_cfg, local_cas.as_ref());
     let iac_units_count = iac_units.len();
     units.append(&mut iac_units);
     let taint_langs = active_taint_languages(pack);
@@ -1116,14 +1191,18 @@ pub fn scan_workspace_in_memory(
         }
     }
 
-    let ast_meta = pack.ast_rule_meta();
+    let ast_meta = pack.ast_rule_meta_for_ids(
+        units
+            .iter()
+            .flat_map(|u| u.ast_findings.iter().map(|f| f.rule_id.as_str())),
+    );
     let mut findings = stitch_findings(
         &units,
         active_files,
         &graph,
         &solved,
         &pack.taint_specs,
-        ast_meta,
+        &ast_meta,
     );
     {
         use rayon::prelude::*;
@@ -1160,7 +1239,11 @@ pub fn scan_workspace_in_memory(
         &mut findings,
         &effective_cfg.ignores,
         effective_cfg.reference_date.as_deref(),
-        Some(&known_ids),
+        if effective_cfg.ignores.is_empty() {
+            None
+        } else {
+            Some(pack.known_rule_ids_ref())
+        },
     );
 
     let mut notifications: Vec<ScanNotification> = effective_cfg.extra_notifications.clone();
@@ -1275,7 +1358,7 @@ fn scan_disk_with_fast_path(
 
     let code_only = !pack_has_iac_rules(pack)
         && pack.secret_rules.is_empty()
-        && !pack.known_rule_ids().contains("H-META-001");
+        && !pack.contains_rule_id("H-META-001");
     let (mut entries, discovery) = collect_workspace_file_paths(
         root,
         targets,
@@ -1283,7 +1366,9 @@ fn scan_disk_with_fast_path(
         config.limits.max_ignore_file_bytes,
     )?;
     if code_only {
-        entries.retain(|(repo_path, _)| frontend_for_path(repo_path).is_some());
+        entries.retain(|(repo_path, abs_path)| {
+            frontend_for_path(repo_path).is_some() || has_supported_shebang(abs_path, repo_path)
+        });
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1660,6 +1745,7 @@ fn active_taint_languages(pack: &CompiledRulePack) -> fouine_core::DetSet<fouine
             fouine_ir::LanguageId::C,
             fouine_ir::LanguageId::Cpp,
             fouine_ir::LanguageId::Ruby,
+            fouine_ir::LanguageId::Shell,
         ]
         .into_iter()
         .collect();
@@ -1706,10 +1792,15 @@ fn extract_or_load_iac_units(
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
     config: &ScanConfig,
-    known_ids: &fouine_core::DetSet<String>,
     cas: Option<&LocalCas>,
 ) -> (Vec<UnitFacts>, Option<ContentDigest>) {
-    if !pack_has_iac_rules(pack) && !known_ids.contains("H-META-001") {
+    let has_script_hosts = pack.has_cst_or_dynamic_taint_rules()
+        && files.keys().any(|p| {
+            fouine_iac::is_dockerfile_path(p)
+                || fouine_iac::is_github_actions_path(p)
+                || fouine_iac::is_gitlab_ci_path(p)
+        });
+    if !pack_has_iac_rules(pack) && !pack.contains_rule_id("H-META-001") && !has_script_hosts {
         return (Vec::new(), None);
     }
     let global_incomplete = config.partial_scope
@@ -1743,6 +1834,7 @@ fn extract_or_load_iac_units(
         buf.extend_from_slice(engine_digest().as_bytes());
         buf.extend_from_slice(pack.rpack_digest.as_bytes());
         buf.push(u8::from(global_incomplete));
+        buf.push(u8::from(config.debug_disable_prefilter));
         // A cached render must obey this scan's resource limits, exclusions, and scoped skips.
         buf.extend_from_slice(&serde_json::to_vec(&config.limits).expect("numeric fuel limits"));
         buf.extend_from_slice(
@@ -1756,7 +1848,7 @@ fn extract_or_load_iac_units(
         if let Some(d) = inv_digest {
             buf.extend_from_slice(d.as_bytes());
         }
-        ContentDigest::hash("fouine.iac.workspace.v9", &[&buf])
+        ContentDigest::hash("fouine.iac.workspace.v11", &[&buf])
     });
 
     if let (Some(cas), Some(key)) = (cas, iac_key)
@@ -1765,7 +1857,13 @@ fn extract_or_load_iac_units(
         return (hit, inv_digest);
     }
 
-    let mut iac_units = analyze_iac_workspace(files, config.limits, Some(known_ids));
+    let known_ids = if inv_key.input_digests.is_empty() {
+        None
+    } else {
+        Some(pack.known_rule_ids_ref())
+    };
+    let (mut iac_units, embedded_snippets) =
+        fouine_iac::analyze_iac_workspace_with_snippets(files, config.limits, known_ids);
     fouine_iac::k8s::invalidate_policy_absence_for_inputs(
         &mut iac_units,
         global_incomplete,
@@ -1779,6 +1877,26 @@ fn extract_or_load_iac_units(
         &config.exclude_paths,
     );
     pack.evaluate_iac_graph_rules_with_limits(&mut iac_units, config.limits);
+    pack.evaluate_embedded_snippets(
+        &mut iac_units,
+        &embedded_snippets,
+        config.limits,
+        config.debug_disable_prefilter,
+        ts_language_for_id,
+        |lang, path, vsrc| {
+            let fe = frontend_for_language(lang)?;
+            let models = pack.taint_models.models_for_unit(lang, path);
+            let mut u = fe.extract_unit_facts(&ExtractionInput {
+                path,
+                normalized_source: vsrc,
+                limits: config.limits,
+                known_rule_ids: known_ids,
+                taint_models: models.as_deref(),
+            });
+            u.redact_literals();
+            Some(u)
+        },
+    );
     if let (Some(cas), Some(key)) = (cas, iac_key) {
         let mut persisted = iac_units.clone();
         for u in &mut persisted {
@@ -1796,18 +1914,21 @@ fn extract_code_units(
     allow_cst_fast_path: bool,
     cas: Option<&LocalCas>,
 ) -> (Vec<UnitFacts>, usize, usize) {
-    let known_ids = pack.known_rule_ids();
     let taint_langs = active_taint_languages(pack);
+    let shell_has_graph_rules = pack.has_graph_rules_for_lang(fouine_ir::LanguageId::Shell);
     let mut cached_out = Vec::new();
     let mut cst_fast_units = Vec::new();
     let mut work_items: Vec<WorkItem<(&str, ContentDigest)>> = Vec::new();
 
     for (path, src) in files {
-        let Some(frontend) = frontend_for_path(path) else {
+        let Some(frontend) = frontend_for_path_and_source(path, Some(src)) else {
             continue;
         };
         let lang = frontend.language_id();
-        if allow_cst_fast_path && !is_active_taint_unit(lang, path, &taint_langs) {
+        if allow_cst_fast_path
+            && !is_active_taint_unit(lang, path, &taint_langs)
+            && !(lang == fouine_ir::LanguageId::Shell && shell_has_graph_rules)
+        {
             let content_digest = ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]);
             if src.len() > config.limits.max_file_bytes {
                 let mut skipped = empty_unit_facts(path, lang, content_digest);
@@ -1819,7 +1940,7 @@ fn extract_code_units(
             if fouine_core::contains_suppression_hint(src) {
                 let outcome = fouine_core::extract_suppressions(
                     src,
-                    Some(&known_ids),
+                    Some(pack.known_rule_ids_ref()),
                     fouine_core::SuppressionPolicy::RequireJustification,
                 );
                 lite.suppressions = outcome.records;
@@ -1850,7 +1971,7 @@ fn extract_code_units(
             if fouine_core::contains_suppression_hint(src) {
                 let outcome = fouine_core::extract_suppressions(
                     src,
-                    Some(&known_ids),
+                    Some(pack.known_rule_ids_ref()),
                     fouine_core::SuppressionPolicy::RequireJustification,
                 );
                 hit.suppressions = outcome.records;
@@ -1889,12 +2010,18 @@ fn extract_code_units(
         .sum();
     bp.add_bytes(tracked_source_bytes);
 
+    let known_ids = if work_items.is_empty() {
+        None
+    } else {
+        Some(pack.known_rule_ids_ref())
+    };
     let extracted = run_lpt_stage1(
         work_items,
         config.budget,
         &bp,
         |path, (src, key), _arena| {
-            let frontend = frontend_for_path(path).expect("filtered frontend exists");
+            let frontend =
+                frontend_for_path_and_source(path, Some(src)).expect("filtered frontend exists");
             let lang_models = pack
                 .taint_models
                 .models_for_unit(frontend.language_id(), path);
@@ -1902,7 +2029,7 @@ fn extract_code_units(
                 path,
                 normalized_source: src,
                 limits: config.limits,
-                known_rule_ids: Some(&known_ids),
+                known_rule_ids: known_ids,
                 taint_models: lang_models.as_deref(),
             });
             facts.redact_literals();
@@ -1945,6 +2072,42 @@ fn extract_code_units(
     cached_out.extend(cst_fast_units);
     cached_out.sort_by(|a, b| a.path.cmp(&b.path));
     (cached_out, recomputed_count, cached_count)
+}
+
+fn ts_language_for_id(lang: fouine_ir::LanguageId) -> Option<tree_sitter::Language> {
+    match lang {
+        fouine_ir::LanguageId::Java => Some(fouine_lang_java::tree_sitter_language()),
+        fouine_ir::LanguageId::Go => Some(fouine_lang_go::tree_sitter_language()),
+        fouine_ir::LanguageId::Rust => Some(fouine_lang_rust::tree_sitter_language()),
+        fouine_ir::LanguageId::TypeScript => Some(fouine_lang_ts::tree_sitter_language(
+            &RepoPath::new("embedded.ts").expect("valid"),
+        )),
+        fouine_ir::LanguageId::Python => Some(fouine_lang_python::tree_sitter_language()),
+        fouine_ir::LanguageId::CSharp => Some(fouine_lang_csharp::tree_sitter_language()),
+        fouine_ir::LanguageId::Kotlin => Some(fouine_lang_kotlin::tree_sitter_language()),
+        fouine_ir::LanguageId::Php => Some(fouine_lang_php::tree_sitter_language()),
+        fouine_ir::LanguageId::C | fouine_ir::LanguageId::Cpp => {
+            Some(fouine_lang_cpp::tree_sitter_language())
+        }
+        fouine_ir::LanguageId::Ruby => Some(fouine_lang_ruby::tree_sitter_language()),
+        fouine_ir::LanguageId::Shell => Some(fouine_lang_shell::tree_sitter_language()),
+        _ => None,
+    }
+}
+
+fn ts_language_for_path_and_source(
+    path: &RepoPath,
+    src_head: Option<&str>,
+) -> Option<(fouine_ir::LanguageId, tree_sitter::Language)> {
+    if let Some(target) = fouine_ir::script::resolve_standalone_script(path, src_head)
+        && let Some(lang) = target.language_id()
+    {
+        if lang == fouine_ir::LanguageId::TypeScript {
+            return Some((lang, fouine_lang_ts::tree_sitter_language(path)));
+        }
+        return ts_language_for_id(lang).map(|tl| (lang, tl));
+    }
+    ts_language_for_path(path)
 }
 
 fn ts_language_for_path(path: &RepoPath) -> Option<(fouine_ir::LanguageId, tree_sitter::Language)> {
@@ -1993,6 +2156,10 @@ fn ts_language_for_path(path: &RepoPath) -> Option<(fouine_ir::LanguageId, tree_
             fouine_ir::LanguageId::Ruby,
             fouine_lang_ruby::tree_sitter_language(),
         )),
+        "sh" | "bash" | "zsh" | "ksh" | "dash" | "ash" => Some((
+            fouine_ir::LanguageId::Shell,
+            fouine_lang_shell::tree_sitter_language(),
+        )),
         _ => None,
     }
 }
@@ -2022,34 +2189,38 @@ fn apply_cst_rules_to_units(
         return (fast_count, 0);
     }
 
-    let messages: DetMap<String, String> = pack
-        .rules
-        .iter()
-        .map(|r| (r.id.as_str().to_string(), r.message.clone()))
-        .collect();
     let eng = engine_digest();
     let cst_dirty = AtomicBool::new(false);
     let cst_only_recomputed = AtomicUsize::new(0);
     let cst_only_cached = AtomicUsize::new(0);
 
     let run_one = |unit: &mut UnitFacts| {
+        if matches!(
+            unit.language,
+            fouine_ir::LanguageId::Dockerfile
+                | fouine_ir::LanguageId::Kubernetes
+                | fouine_ir::LanguageId::Helm
+                | fouine_ir::LanguageId::Terraform
+        ) {
+            return;
+        }
         let is_cst_only_code_unit = !is_active_taint_unit(unit.language, &unit.path, taint_langs)
-            && frontend_for_path(&unit.path).is_some();
+            && unit.language != fouine_ir::LanguageId::Unknown;
         if unit.skipped.is_some() {
             if is_cst_only_code_unit {
                 cst_only_recomputed.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
-        let Some((lang, ts_lang)) = ts_language_for_path(&unit.path) else {
+        let Some(src) = files.get(&unit.path) else {
             return;
         };
-        let Some(src) = files.get(&unit.path) else {
+        let Some((lang, ts_lang)) = ts_language_for_path_and_source(&unit.path, Some(src)) else {
             return;
         };
         let cst_key = cas.map(|_| {
             ContentDigest::hash(
-                "fouine.cst.unit.v2",
+                "fouine.cst.unit.v4",
                 &[
                     eng.as_bytes(),
                     pack.rpack_digest.as_bytes(),
@@ -2098,9 +2269,9 @@ fn apply_cst_rules_to_units(
             }
         }
         for m in all_matches {
-            let msg = messages
-                .get(m.rule_id.as_str())
-                .cloned()
+            let msg = pack
+                .rule_message(m.rule_id.as_str())
+                .map(str::to_string)
                 .unwrap_or_else(|| format!("Pattern match for {}", m.rule_id));
             cands.push(AstFindingCandidate {
                 rule_id: m.rule_id.as_str().to_string(),
@@ -2321,7 +2492,6 @@ func load(path string) ([]byte, error) {
         let dir = std::env::temp_dir().join(format!("fouine-helm-limit-{}", std::process::id()));
         let cas = LocalCas::new(&dir);
         let pack = CompiledRulePack::embedded_default();
-        let ids = pack.known_rule_ids();
         let tpl = "apiVersion: v1\nkind: Pod\nmetadata: {name: worker}\n";
         let files = DetMap::from([
             (
@@ -2334,7 +2504,7 @@ func load(path string) ([]byte, error) {
         let mut cfg = ScanConfig::default();
         cfg.limits.max_helm_rendered_bytes = tpl.len();
         let key = compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero());
-        let (full, _) = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        let (full, _) = extract_or_load_iac_units(&files, &pack, &cfg, Some(&cas));
         assert_eq!(full.len(), 1);
         assert!(!full[0].resources.is_empty());
         cfg.limits.max_helm_rendered_bytes -= 1;
@@ -2342,7 +2512,7 @@ func load(path string) ([]byte, error) {
             key,
             compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero())
         );
-        let (limited, _) = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        let (limited, _) = extract_or_load_iac_units(&files, &pack, &cfg, Some(&cas));
         assert_eq!(limited.len(), 1);
         assert_eq!(
             limited[0].skipped,

@@ -1,0 +1,12 @@
+#!/bin/dash
+set -e
+
+# ruleid: H-SH-004
+[[ -f /etc/hosts ]] && echo ok
+# ruleid: H-SH-004
+source ./helpers.sh
+# ok: H-SH-004
+[ -f /etc/hosts ] && echo ok
+# ok: H-SH-004
+. ./helpers.sh
+
