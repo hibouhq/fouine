@@ -488,6 +488,28 @@ impl CompiledRulePack {
                         | "has_unpinned_action"
                         | "deprecated_syntax"
                         | "uses_cache"
+                        | "workflow_run_downloads_artifact"
+                        | "missing_timeout_minutes"
+                        | "untrusted_self_hosted_runner"
+                        | "disables_docker_tls_certdir"
+                        | "has_unpinned_external_include"
+                        | "security_job_allows_failure"
+                        | "copies_sensitive_source"
+                        | "pip_install_without_no_cache"
+                        | "apk_add_without_no_cache"
+                        | "ingress_missing_tls"
+                        | "service_account_automount_explicit"
+                        | "has_host_aliases"
+                        | "shareProcessNamespace"
+                        | "sns_encryption_disabled"
+                        | "dynamodb_encryption_disabled"
+                        | "kms_rotation_disabled"
+                        | "ecr_tag_mutability_mutable"
+                        | "keyvault_purge_protection_disabled"
+                        | "postgresql_ssl_disabled"
+                        | "credential_task_missing_no_log"
+                        | "declares_http_basic_auth"
+                        | "oauth2_empty_scopes"
                 ) {
                     *floor = max_engine_version(floor, CONFIG_FACTS_ENGINE_FLOOR);
                 }
@@ -1213,6 +1235,7 @@ impl CompiledRulePack {
                 LanguageId::C,
                 LanguageId::Cpp,
                 LanguageId::Ruby,
+                LanguageId::Shell,
                 LanguageId::Helm,
                 LanguageId::Kubernetes,
                 LanguageId::Terraform,

@@ -143,4 +143,29 @@ public class SecurityFixture {
         // ok: H-JAVA-032
         return Class.forName("java.lang.String");
     }
+
+    void checkArchiveAndXml(java.util.zip.ZipInputStream zis, java.io.File destDir,
+            javax.xml.stream.XMLInputFactory xif, javax.xml.parsers.DocumentBuilderFactory dbf) throws Exception {
+        java.util.zip.ZipEntry entry = zis.getNextEntry();
+        // ruleid: H-JAVA-033
+        java.io.File target = new java.io.File(destDir, entry.getName());
+        // ok: H-JAVA-033
+        java.io.File safeTarget = new java.io.File(destDir, "fixed.txt");
+
+        // ruleid: H-JAVA-034
+        xif.setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, true);
+        // ok: H-JAVA-034
+        xif.setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+
+        // ruleid: H-JAVA-035
+        Object hv = new NoopHostnameVerifier();
+
+        // ruleid: H-JAVA-036
+        dbf.setExpandEntityReferences(true);
+        // ok: H-JAVA-036
+        dbf.setExpandEntityReferences(false);
+        target.getPath();
+        safeTarget.getPath();
+        hv.toString();
+    }
 }

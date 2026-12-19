@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use fouine_core::{ContentDigest, DetMap, DiagnosticCode, FileId, FuelLimits, RepoPath};
+use fouine_core::{ContentDigest, DetMap, DetSet, DiagnosticCode, FileId, FuelLimits, RepoPath};
 use fouine_ir::{
     FileSpan, ImportScope, LanguageId, OriginSpan, ResourceNode, SourceSpan, SpanTable, UnitFacts,
 };
@@ -743,6 +743,9 @@ pub fn analyze_ansible(
                 "true".into(),
             );
         }
+        if ansible_credential_task_missing_no_log(obj) {
+            attrs.insert("credential_task_missing_no_log".into(), "true".into());
+        }
         let mut prov = Vec::new();
         if let Some(become_val) = obj.get("become") {
             let s = match become_val {
@@ -804,6 +807,83 @@ pub fn analyze_ansible(
     }
 
     facts
+}
+
+fn ansible_credential_task_missing_no_log(obj: &serde_json::Map<String, Value>) -> bool {
+    let no_log_enabled = match obj.get("no_log") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => {
+            s.trim().eq_ignore_ascii_case("true") || s.trim().eq_ignore_ascii_case("yes")
+        }
+        _ => false,
+    };
+    if no_log_enabled {
+        return false;
+    }
+    const META_KEYS: &[&str] = &[
+        "name",
+        "when",
+        "register",
+        "tags",
+        "notify",
+        "become",
+        "become_user",
+        "no_log",
+        "environment",
+        "vars",
+        "block",
+        "rescue",
+        "always",
+        "ignore_errors",
+        "changed_when",
+        "failed_when",
+        "loop",
+        "with_items",
+    ];
+    const SECRET_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "api_key",
+        "secret",
+        "secret_key",
+        "access_token",
+        "auth_token",
+        "private_key_content",
+        "url_password",
+        "login_password",
+    ];
+    for (k, v) in obj {
+        if META_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        match v {
+            Value::Object(map) => {
+                if map.iter().any(|(mk, mv)| {
+                    let ml = mk.to_ascii_lowercase();
+                    SECRET_KEYS.iter().any(|sk| ml == *sk)
+                        && !mv.is_null()
+                        && mv.as_str().is_none_or(|s| !s.trim().is_empty())
+                }) {
+                    return true;
+                }
+            }
+            Value::String(s) => {
+                let sl = s.to_ascii_lowercase();
+                if ["password=", "passwd=", "api_key=", "secret=", "token="]
+                    .iter()
+                    .any(|needle| {
+                        sl.match_indices(needle).any(|(idx, _)| {
+                            idx == 0 || sl.as_bytes()[idx - 1].is_ascii_whitespace()
+                        })
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Detects OpenAPI 3.x or Swagger 2.0 API schema documents (YAML or JSON).
@@ -874,6 +954,49 @@ fn allows_anonymous_access(security: Option<&Value>) -> bool {
                     .any(|req| req.as_object().is_some_and(serde_json::Map::is_empty))
         }),
     }
+}
+
+fn openapi_declares_http_basic_auth(doc: &Value, is_swagger: bool) -> bool {
+    let schemes = if is_swagger {
+        doc.get("securityDefinitions")
+    } else {
+        doc.pointer("/components/securitySchemes")
+    };
+    schemes.and_then(Value::as_object).is_some_and(|map| {
+        map.values().any(|scheme| {
+            let ty = scheme.get("type").and_then(Value::as_str).unwrap_or("");
+            if is_swagger {
+                ty.eq_ignore_ascii_case("basic")
+            } else {
+                ty.eq_ignore_ascii_case("http")
+                    && scheme
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
+            }
+        })
+    })
+}
+
+fn openapi_oauth2_schemes(doc: &Value, is_swagger: bool) -> DetSet<String> {
+    let mut out = DetSet::new();
+    let schemes = if is_swagger {
+        doc.get("securityDefinitions")
+    } else {
+        doc.pointer("/components/securitySchemes")
+    };
+    if let Some(map) = schemes.and_then(Value::as_object) {
+        for (name, scheme) in map {
+            if scheme
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("oauth2"))
+            {
+                out.insert(name.clone());
+            }
+        }
+    }
+    out
 }
 
 fn openapi_declares_query_api_key(doc: &Value, is_swagger: bool) -> bool {
@@ -1025,6 +1148,10 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
     if openapi_has_unconstrained_server_url(&doc) {
         spec_attrs.insert("has_unconstrained_server_url".into(), "true".into());
     }
+    if openapi_declares_http_basic_auth(&doc, is_swagger) {
+        spec_attrs.insert("declares_http_basic_auth".into(), "true".into());
+    }
+    let oauth2_schemes = openapi_oauth2_schemes(&doc, is_swagger);
     let spec_needle = [
         "securitySchemes",
         "securityDefinitions",
@@ -1095,6 +1222,24 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
                     && allows_anonymous_access(op.get("security").or_else(|| doc.get("security")))
                 {
                     op_attrs.insert("operation_allows_anonymous_write".into(), "true".into());
+                }
+                if !oauth2_schemes.is_empty()
+                    && op
+                        .get("security")
+                        .or_else(|| doc.get("security"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|reqs| {
+                            reqs.iter().any(|req| {
+                                req.as_object().is_some_and(|map| {
+                                    map.iter().any(|(name, scopes)| {
+                                        oauth2_schemes.contains(name)
+                                            && scopes.as_array().is_some_and(Vec::is_empty)
+                                    })
+                                })
+                            })
+                        })
+                {
+                    op_attrs.insert("oauth2_empty_scopes".into(), "true".into());
                 }
                 op_attrs.insert("route".to_string(), route.clone());
                 op_attrs.insert("method".to_string(), method.to_ascii_uppercase());

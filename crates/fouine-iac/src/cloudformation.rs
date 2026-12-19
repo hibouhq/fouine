@@ -486,6 +486,8 @@ fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, 
         "rds_storage_encryption_disabled",
         "sqs_encryption_disabled",
         "iam_wildcard_privilege",
+        "ecr_tag_mutability_mutable",
+        "sns_encryption_disabled",
     ] {
         attrs.remove(flag);
     }
@@ -566,6 +568,21 @@ fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, 
         {
             attrs.insert("sqs_encryption_disabled".into(), "true".into());
         }
+        "AWS::ECR::Repository"
+            if attrs
+                .get("ImageTagMutability")
+                .is_some_and(|v| v.eq_ignore_ascii_case("MUTABLE")) =>
+        {
+            attrs.insert("ecr_tag_mutability_mutable".into(), "true".into());
+        }
+        "AWS::SNS::Topic"
+            if !props.as_object().is_some_and(|m| {
+                m.get("KmsMasterKeyId")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            }) =>
+        {
+            attrs.insert("sns_encryption_disabled".into(), "true".into());
+        }
         "AWS::IAM::Policy" | "AWS::IAM::ManagedPolicy" | "AWS::IAM::Role" => {
             let direct = props
                 .get("PolicyDocument")
@@ -593,6 +610,8 @@ fn canonical_azure_kind(res_type: &str) -> &str {
         "Microsoft.Network/networkSecurityGroups",
         "Microsoft.Network/networkSecurityGroups/securityRules",
         "Microsoft.Sql/servers",
+        "Microsoft.KeyVault/vaults",
+        "Microsoft.DBforPostgreSQL/servers",
     ] {
         if res_type.eq_ignore_ascii_case(canonical) {
             return canonical;
@@ -651,6 +670,8 @@ fn clear_azure_security_facts(attrs: &mut DetMap<String, String>) {
         "weak_minimum_tls_version",
         "nsg_unrestricted_admin_or_all_ingress",
         "sql_public_network_enabled",
+        "keyvault_purge_protection_disabled",
+        "postgresql_ssl_disabled",
     ] {
         attrs.remove(flag);
     }
@@ -1088,6 +1109,25 @@ pub fn analyze_arm_template_with_rules(
                             .attrs
                             .insert("sql_public_network_enabled".into(), "true".into());
                     }
+                    "Microsoft.KeyVault/vaults"
+                        if walk_ctx
+                            .attrs
+                            .get("enablePurgeProtection")
+                            .is_some_and(|v| v == "false") =>
+                    {
+                        walk_ctx
+                            .attrs
+                            .insert("keyvault_purge_protection_disabled".into(), "true".into());
+                    }
+                    "Microsoft.DBforPostgreSQL/servers"
+                        if walk_ctx.attrs.get("sslEnforcement").is_some_and(|v| {
+                            !is_unresolved_arm_expr(v) && v.eq_ignore_ascii_case("Disabled")
+                        }) =>
+                    {
+                        walk_ctx
+                            .attrs
+                            .insert("postgresql_ssl_disabled".into(), "true".into());
+                    }
                     _ => {}
                 }
             }
@@ -1276,6 +1316,20 @@ pub fn analyze_bicep_with_rules(
                         .is_some_and(|v| v.eq_ignore_ascii_case("Enabled")) =>
                 {
                     attrs.insert("sql_public_network_enabled".into(), "true".into());
+                }
+                "Microsoft.KeyVault/vaults"
+                    if attrs
+                        .get("properties.enablePurgeProtection")
+                        .is_some_and(|v| v == "false") =>
+                {
+                    attrs.insert("keyvault_purge_protection_disabled".into(), "true".into());
+                }
+                "Microsoft.DBforPostgreSQL/servers"
+                    if attrs
+                        .get("properties.sslEnforcement")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("Disabled")) =>
+                {
+                    attrs.insert("postgresql_ssl_disabled".into(), "true".into());
                 }
                 _ => {}
             }

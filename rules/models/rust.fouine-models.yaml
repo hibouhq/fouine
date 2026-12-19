@@ -48,7 +48,7 @@ propagators:
   - method_names: [push_str, push, write_all, write_str]
     from_arg: 0
     to_receiver: true
-  - call_equals: [PathBuf::from, Path::new, String::from, serde_json::from_str]
+  - call_equals: [PathBuf::from, Path::new, String::from, serde_json::from_str, percent_decode_str]
     from_arg: 0
 
 sinks:
@@ -76,3 +76,6 @@ return_types:
     return_types: [Command]
   - call_equals: [reqwest::Client::new]
     return_types: [reqwest::Client]
+  - receiver_types: [ZipArchive, "zip::ZipArchive"]
+    method_names: [by_index, by_name]
+    return_types: [ZipFile]

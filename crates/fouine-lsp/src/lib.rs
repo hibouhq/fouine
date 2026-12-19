@@ -555,7 +555,7 @@ impl LspServerState {
                 fouine_iac::IacInvocationKey::from_workspace_files("lsp", &iac_inputs, Vec::new())
                     .digest();
             parts.push(inv_digest.as_bytes());
-            ContentDigest::hash("fouine.lsp-iac.v9", &parts)
+            ContentDigest::hash("fouine.lsp-iac.v10", &parts)
         };
         let mut iac_units = if !self.buffers.iter().any(|(p, s)| {
             fouine_iac::is_iac_workspace_entry(p, s, has_kustomization(&self.buffers))

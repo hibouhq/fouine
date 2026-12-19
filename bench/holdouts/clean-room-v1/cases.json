@@ -212,5 +212,31 @@
   {"family": "terraform", "target": "iac/terraform/logging_exposed.tf", "rule_id": "H-TF-024", "label": "positive", "critical": true},
   {"family": "terraform", "target": "iac/terraform/logging_protected.tf", "rule_id": "H-TF-019", "label": "safe", "critical": false},
   {"family": "terraform", "target": "iac/terraform/logging_protected.tf", "rule_id": "H-TF-023", "label": "safe", "critical": false},
-  {"family": "terraform", "target": "iac/terraform/logging_protected.tf", "rule_id": "H-TF-024", "label": "safe", "critical": false}
+  {"family": "terraform", "target": "iac/terraform/logging_protected.tf", "rule_id": "H-TF-024", "label": "safe", "critical": false},
+
+  {"family": "java", "target": "java/ZipAndXmlExposed.java", "rule_id": "H-JAVA-033", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/ZipAndXmlExposed.java", "rule_id": "H-JAVA-034", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/ZipAndXmlExposed.java", "rule_id": "H-JAVA-036", "label": "positive", "critical": false},
+  {"family": "java", "target": "java/ZipAndXmlProtected.java", "rule_id": "H-JAVA-033", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/ZipAndXmlProtected.java", "rule_id": "H-JAVA-034", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/ZipAndXmlProtected.java", "rule_id": "H-JAVA-036", "label": "safe", "critical": false},
+
+  {"family": "go", "target": "go/archive_jwt_exposed.go", "rule_id": "H-GO-029", "label": "positive", "critical": true},
+  {"family": "go", "target": "go/archive_jwt_exposed.go", "rule_id": "H-GO-030", "label": "positive", "critical": true},
+  {"family": "go", "target": "go/archive_jwt_exposed.go", "rule_id": "H-GO-032", "label": "positive", "critical": false},
+  {"family": "go", "target": "go/archive_jwt_protected.go", "rule_id": "H-GO-029", "label": "safe", "critical": false},
+  {"family": "go", "target": "go/archive_jwt_protected.go", "rule_id": "H-GO-030", "label": "safe", "critical": false},
+  {"family": "go", "target": "go/archive_jwt_protected.go", "rule_id": "H-GO-032", "label": "safe", "critical": false},
+
+  {"family": "rust", "target": "rust/archive_jwt_exposed.rs", "rule_id": "H-RUST-023", "label": "positive", "critical": true},
+  {"family": "rust", "target": "rust/archive_jwt_exposed.rs", "rule_id": "H-RUST-024", "label": "positive", "critical": false},
+  {"family": "rust", "target": "rust/archive_jwt_protected.rs", "rule_id": "H-RUST-023", "label": "safe", "critical": false},
+  {"family": "rust", "target": "rust/archive_jwt_protected.rs", "rule_id": "H-RUST-024", "label": "safe", "critical": false},
+
+  {"family": "terraform", "target": "iac/terraform/encryption_exposed.tf", "rule_id": "H-TF-026", "label": "positive", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/encryption_exposed.tf", "rule_id": "H-TF-028", "label": "positive", "critical": true},
+  {"family": "terraform", "target": "iac/terraform/encryption_exposed.tf", "rule_id": "H-TF-030", "label": "positive", "critical": true},
+  {"family": "terraform", "target": "iac/terraform/encryption_protected.tf", "rule_id": "H-TF-026", "label": "safe", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/encryption_protected.tf", "rule_id": "H-TF-028", "label": "safe", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/encryption_protected.tf", "rule_id": "H-TF-030", "label": "safe", "critical": false}
 ]

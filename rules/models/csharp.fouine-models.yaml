@@ -55,7 +55,7 @@ propagators:
   - method_names: [Append, AppendLine, Add]
     from_arg: 0
     to_receiver: true
-  - call_equals: [string.Format, String.Format, string.Concat, String.Concat, string.Join, Path.Combine]
+  - call_equals: [string.Format, String.Format, string.Concat, String.Concat, string.Join, Path.Combine, WebUtility.UrlDecode, Uri.UnescapeDataString]
     from_arg: 0
 
 sinks:
@@ -102,3 +102,6 @@ return_types:
   - receiver_types: [HttpContext]
     method_names: [GetSession]
     return_types: [ISession]
+  - receiver_types: [ZipArchive, System.IO.Compression.ZipArchive]
+    method_names: [GetEntry]
+    return_types: [System.IO.Compression.ZipArchiveEntry]

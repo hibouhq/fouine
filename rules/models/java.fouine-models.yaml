@@ -69,6 +69,7 @@ sanitizers:
     receiver_equals: [Integer, Long, Double, Float, Boolean, UUID, BigDecimal, BigInteger]
   - category: path-clean
     method_names: [getName, getFileName, normalize]
+    call_equals: [FilenameUtils.getName]
   - category: html-escape
     method_names: [encodeForHTML, encodeForHTMLAttribute, escapeHtml4, escapeHtml, htmlEscape, clean]
   - category: url-allowlist
@@ -83,7 +84,7 @@ propagators:
   - method_names: [add, put, set, append]
     from_arg: 0
     to_receiver: true
-  - call_equals: [String.format, String.join, String.valueOf, Objects.toString, URI.create, Paths.get, Path.of]
+  - call_equals: [String.format, String.join, String.valueOf, Objects.toString, URI.create, Paths.get, Path.of, URLDecoder.decode, java.net.URLDecoder.decode]
     from_arg: 0
 
 sinks:
@@ -190,3 +191,10 @@ return_types:
     return_types: [org.springframework.jdbc.core.simple.JdbcClient]
   - call_equals: [WebClient.create, org.springframework.web.reactive.function.client.WebClient.create]
     return_types: [org.springframework.web.reactive.function.client.WebClient]
+  # Archive Zip-Slip
+  - receiver_types: [java.util.zip.ZipInputStream, ZipInputStream]
+    method_names: [getNextEntry]
+    return_types: [java.util.zip.ZipEntry]
+  - receiver_types: [java.util.zip.ZipFile, ZipFile]
+    method_names: [getEntry]
+    return_types: [java.util.zip.ZipEntry]

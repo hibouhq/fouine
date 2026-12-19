@@ -66,3 +66,44 @@ rules:
         - attr: uses_cache
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-GHA-005
+    concern: security
+    name: workflow-run-untrusted-artifact
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "GitHub Actions job `{name}` downloads workflow artifacts under `workflow_run`, which can carry untrusted PR output (CWE-829)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: workflow_run_downloads_artifact
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GHA-006
+    concern: reliability
+    name: missing-job-timeout
+    languages: [kubernetes]
+    severity: NOTE
+    message: "GitHub Actions matrix, service-container, or self-hosted job `{name}` omits timeout-minutes, risking hung runners up to the 6-hour/35-day limit."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: missing_timeout_minutes
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GHA-007
+    concern: security
+    name: untrusted-trigger-self-hosted-runner
+    languages: [kubernetes]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "GitHub Actions job `{name}` runs on a self-hosted runner under a pull-request or privileged untrusted trigger (CWE-250)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: untrusted_self_hosted_runner
+          op: eq
+          value: "true"

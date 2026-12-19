@@ -38,6 +38,8 @@ sanitizers:
     call_equals: [html.EscapeString, url.QueryEscape, url.PathEscape, template.HTMLEscapeString, template.JSEscapeString]
   - category: cmd-allowlist
     call_equals: [shellescape.Quote]
+  - category: url-allowlist
+    call_equals: [url.ParseRequestURI]
 
 propagators:
   - call_equals: [json.Unmarshal, xml.Unmarshal, yaml.Unmarshal, gob.Unmarshal]
@@ -64,6 +66,7 @@ propagators:
       - url.PathUnescape
       - filepath.Join
       - path.Join
+      - fmt.Sprintf
     from_arg: 0
 
 sinks:
@@ -115,3 +118,6 @@ return_types:
   - receiver_types: [http.Request]
     method_names: [URL]
     return_types: [url.URL]
+  - receiver_types: [tar.Reader]
+    method_names: [Next]
+    return_types: [tar.Header]

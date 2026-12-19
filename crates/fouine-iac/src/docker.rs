@@ -224,6 +224,96 @@ fn instruction_args(
     (keys.join(" "), disabled)
 }
 
+fn copy_has_sensitive_host_source(instr: &str, rest: &[&str]) -> bool {
+    if !matches!(instr, "COPY" | "ADD") || rest.iter().any(|t| t.starts_with("--from=")) {
+        return false;
+    }
+    let operands: Vec<String> = rest
+        .iter()
+        .filter(|t| !t.starts_with("--"))
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, '[' | ']' | ',' | '"' | '\''))
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if operands.len() < 2 {
+        return false;
+    }
+    operands[..operands.len() - 1].iter().any(|src| {
+        let base = src
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(
+            base.as_str(),
+            ".env"
+                | ".env.local"
+                | ".env.production"
+                | ".git"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+        ) || base.ends_with(".pem")
+            || base.ends_with(".key")
+            || base.ends_with(".p12")
+            || base.ends_with(".pfx")
+    })
+}
+
+fn run_pip_missing_no_cache(raw: &str, stage_envs: Option<&DetSet<String>>) -> bool {
+    if stage_envs.is_some_and(|e| e.contains("PIP_NO_CACHE_DIR"))
+        || raw.contains("--no-cache-dir")
+        || raw.contains("PIP_NO_CACHE_DIR=")
+        || raw.contains("--mount=type=cache")
+    {
+        return false;
+    }
+    let toks: Vec<&str> = raw
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    toks.windows(2).any(|w| {
+        matches!(w[0].rsplit('/').next().unwrap_or(w[0]), "pip" | "pip3") && w[1] == "install"
+    })
+}
+
+fn run_apk_missing_no_cache(raw: &str) -> bool {
+    if raw.contains("--no-cache")
+        || raw.contains("--mount=type=cache")
+        || raw.contains("/var/cache/apk")
+    {
+        return false;
+    }
+    for segment in raw.split([';', '&', '|']) {
+        let mut toks = segment.split_whitespace();
+        if toks.any(|t| t.rsplit('/').next().unwrap_or(t) == "apk") {
+            let mut saw_apk = false;
+            for t in segment.split_whitespace() {
+                if !saw_apk {
+                    if t.rsplit('/').next().unwrap_or(t) == "apk" {
+                        saw_apk = true;
+                    }
+                    continue;
+                }
+                if t == "add" {
+                    return true;
+                }
+                if !t.starts_with('-') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Strip matching surrounding quotes from a Dockerfile scalar token (e.g. `USER "0"`).
 fn unquote_docker_token(raw: &str) -> &str {
     raw.strip_prefix('"')
@@ -967,6 +1057,18 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 attrs.insert("stage".into(), stage_label.clone());
                 if tls_disabled {
                     attrs.insert("tls_verification_disabled".into(), "true".into());
+                }
+                if copy_has_sensitive_host_source(&instr, &rest) {
+                    attrs.insert("copies_sensitive_source".into(), "true".into());
+                }
+                if instr == "RUN" {
+                    let stage_envs = stage_idx_opt.map(|i| &stages[i].envs);
+                    if run_pip_missing_no_cache(&raw_joined, stage_envs) {
+                        attrs.insert("pip_install_without_no_cache".into(), "true".into());
+                    }
+                    if run_apk_missing_no_cache(&raw_joined) {
+                        attrs.insert("apk_add_without_no_cache".into(), "true".into());
+                    }
                 }
                 let mut edges = Vec::new();
                 if instr == "COPY"

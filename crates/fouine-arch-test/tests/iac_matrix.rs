@@ -19,11 +19,18 @@ fn scan(files: &Files) -> Vec<UnitFacts> {
 }
 
 fn assert_case(files: &Files, expected: &[&str]) {
+    assert_case_with_allowed_notice(files, expected, None);
+}
+
+fn assert_case_with_allowed_notice(files: &Files, expected: &[&str], allowed_notice: Option<&str>) {
     let units = scan(files);
     let mut ids = Vec::new();
     for u in &units {
         assert!(
-            u.skipped.is_none() && u.boundary_notices.is_empty(),
+            u.skipped.is_none()
+                && u.boundary_notices
+                    .iter()
+                    .all(|(code, _)| allowed_notice == Some(code.as_str())),
             "{:?}",
             u.boundary_notices
         );
@@ -883,6 +890,303 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
             "name: ci\non: pull_request\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/cache@0123456789abcdef0123456789abcdef01234567\n".into(),
         ),
     ));
+    cases.push((
+        "H-GHA-005".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: workflow_run\njobs:\n  dl:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/download-artifact@0123456789abcdef0123456789abcdef01234567\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  dl:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: actions/download-artifact@0123456789abcdef0123456789abcdef01234567\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GHA-006".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n    steps:\n      - run: echo ok\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n    steps:\n      - run: echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GHA-007".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: self-hosted\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: self-hosted\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GLCI-004".into(),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  variables:\n    DOCKER_TLS_CERTDIR: \"\"\n  script:\n    - echo ok\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  variables:\n    DOCKER_TLS_CERTDIR: \"/certs\"\n  script:\n    - echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GLCI-005".into(),
+        one(
+            ".gitlab-ci.yml",
+            "include:\n  - remote: https://example.invalid/ci.yml\nbuild:\n  script:\n    - echo ok\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "include:\n  - project: group/repo\n    ref: 0123456789abcdef0123456789abcdef01234567\n    file: /ci.yml\nbuild:\n  script:\n    - echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GLCI-006".into(),
+        one(
+            ".gitlab-ci.yml",
+            "sast_scan:\n  stage: test\n  allow_failure: true\n  script:\n    - echo scan\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "sast_scan:\n  stage: test\n  allow_failure: false\n  script:\n    - echo scan\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-DOCKER-011".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nHEALTHCHECK NONE\nUSER app\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nHEALTHCHECK CMD wget -qO- http://127.0.0.1/health\nUSER app\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-DOCKER-012".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nCOPY .env /app/.env\nUSER app\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nCOPY app.bin /app/app.bin\nUSER app\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-DOCKER-013".into(),
+        one(
+            "Dockerfile",
+            "FROM python:3.12-slim\nRUN pip install requests\nUSER app\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM python:3.12-slim\nRUN pip install --no-cache-dir requests\nUSER app\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-DOCKER-014".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN apk add curl\nUSER app\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN apk add --no-cache curl\nUSER app\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-K8S-022".into(),
+        one(
+            "ingress.yaml",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  rules:\n    - host: app.example.invalid\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: web\n                port:\n                  number: 80\n".into(),
+        ),
+        one(
+            "ingress.yaml",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  tls:\n    - hosts: [app.example.invalid]\n      secretName: web-tls\n  rules:\n    - host: app.example.invalid\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: web\n                port:\n                  number: 80\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-K8S-023".into(),
+        one(
+            "sa.yaml",
+            "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: app\n  namespace: prod\nautomountServiceAccountToken: true\n".into(),
+        ),
+        one(
+            "sa.yaml",
+            "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: app\n  namespace: prod\nautomountServiceAccountToken: false\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-K8S-024".into(),
+        one(
+            "pod.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: prod\nspec:\n  hostAliases:\n    - ip: 127.0.0.1\n      hostnames: [db.local]\n  containers:\n    - name: app\n      image: app:1.0\n".into(),
+        ),
+        one(
+            "pod.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: prod\nspec:\n  containers:\n    - name: app\n      image: app:1.0\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-K8S-025".into(),
+        one(
+            "pod.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: prod\nspec:\n  shareProcessNamespace: true\n  containers:\n    - name: app\n      image: app:1.0\n".into(),
+        ),
+        one(
+            "pod.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\n  namespace: prod\nspec:\n  shareProcessNamespace: false\n  containers:\n    - name: app\n      image: app:1.0\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-026".into(),
+        one(
+            "main.tf",
+            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"MUTABLE\"\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"IMMUTABLE\"\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-027".into(),
+        one(
+            "main.tf",
+            "resource \"aws_sns_topic\" \"t\" {\n  name = \"alerts\"\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"aws_sns_topic\" \"t\" {\n  name = \"alerts\"\n  kms_master_key_id = \"alias/aws/sns\"\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-028".into(),
+        one(
+            "main.tf",
+            "resource \"aws_dynamodb_table\" \"d\" {\n  server_side_encryption {\n    enabled = false\n  }\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"aws_dynamodb_table\" \"d\" {\n  server_side_encryption {\n    enabled = true\n  }\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-029".into(),
+        one(
+            "main.tf",
+            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = false\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = true\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-030".into(),
+        one(
+            "main.tf",
+            "resource \"azurerm_postgresql_server\" \"pg\" {\n  ssl_enforcement_enabled = false\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"azurerm_postgresql_server\" \"pg\" {\n  ssl_enforcement_enabled = true\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-031".into(),
+        one(
+            "main.tf",
+            "resource \"google_kms_crypto_key\" \"k\" {\n  purpose = \"ENCRYPT_DECRYPT\"\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"google_kms_crypto_key\" \"k\" {\n  purpose = \"ENCRYPT_DECRYPT\"\n  rotation_period = \"7776000s\"\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-CFN-008".into(),
+        one(
+            "template.yaml",
+            "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Repo:\n    Type: AWS::ECR::Repository\n    Properties:\n      ImageTagMutability: MUTABLE\n".into(),
+        ),
+        one(
+            "template.yaml",
+            "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Repo:\n    Type: AWS::ECR::Repository\n    Properties:\n      ImageTagMutability: IMMUTABLE\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-CFN-009".into(),
+        one(
+            "template.yaml",
+            "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Topic:\n    Type: AWS::SNS::Topic\n    Properties:\n      TopicName: alerts\n".into(),
+        ),
+        one(
+            "template.yaml",
+            "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  Topic:\n    Type: AWS::SNS::Topic\n    Properties:\n      TopicName: alerts\n      KmsMasterKeyId: alias/aws/sns\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-ARM-005".into(),
+        one(
+            "azuredeploy.json",
+            r#"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#","contentVersion":"1.0.0.0","resources":[{"type":"Microsoft.KeyVault/vaults","apiVersion":"2023-02-01","name":"kv","properties":{"enablePurgeProtection":false}}]}"#.into(),
+        ),
+        one(
+            "azuredeploy.json",
+            r#"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#","contentVersion":"1.0.0.0","resources":[{"type":"Microsoft.KeyVault/vaults","apiVersion":"2023-02-01","name":"kv","properties":{"enablePurgeProtection":true}}]}"#.into(),
+        ),
+    ));
+    cases.push((
+        "H-ARM-006".into(),
+        one(
+            "azuredeploy.json",
+            r#"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#","contentVersion":"1.0.0.0","resources":[{"type":"Microsoft.DBforPostgreSQL/servers","apiVersion":"2017-12-01","name":"pg","properties":{"sslEnforcement":"Disabled"}}]}"#.into(),
+        ),
+        one(
+            "azuredeploy.json",
+            r#"{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#","contentVersion":"1.0.0.0","resources":[{"type":"Microsoft.DBforPostgreSQL/servers","apiVersion":"2017-12-01","name":"pg","properties":{"sslEnforcement":"Enabled"}}]}"#.into(),
+        ),
+    ));
+    cases.push((
+        "H-ANS-005".into(),
+        one(
+            "playbooks/auth.yml",
+            "- hosts: localhost\n  tasks:\n    - name: create db user\n      postgresql_user:\n        name: app\n        password: fixture-value\n".into(),
+        ),
+        one(
+            "playbooks/auth.yml",
+            "- hosts: localhost\n  tasks:\n    - name: create db user\n      no_log: true\n      postgresql_user:\n        name: app\n        password: fixture-value\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-OAS-005".into(),
+        one(
+            "openapi.yaml",
+            "openapi: '3.0.3'\ncomponents:\n  securitySchemes:\n    basicAuth:\n      type: http\n      scheme: basic\npaths: {}\n".into(),
+        ),
+        one(
+            "openapi.yaml",
+            "openapi: '3.0.3'\ncomponents:\n  securitySchemes:\n    oauth:\n      type: oauth2\npaths: {}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-OAS-006".into(),
+        one(
+            "openapi.yaml",
+            "openapi: '3.0.3'\ncomponents:\n  securitySchemes:\n    oauth:\n      type: oauth2\npaths:\n  /items:\n    get:\n      security:\n        - oauth: []\n      responses: {}\n".into(),
+        ),
+        one(
+            "openapi.yaml",
+            "openapi: '3.0.3'\ncomponents:\n  securitySchemes:\n    oauth:\n      type: oauth2\npaths:\n  /items:\n    get:\n      security:\n        - oauth: [read:items]\n      responses: {}\n".into(),
+        ),
+    ));
 }
 
 #[test]
@@ -991,7 +1295,9 @@ fn every_embedded_graph_rule_has_an_isolated_positive_and_safe_neighbor() {
                         (path.clone(), text)
                     })
                     .collect();
-                assert_case(&variant, &expected);
+                let allowed_notice = (id == "H-GLCI-005")
+                    .then_some("fouine.boundary.external_module_unresolved");
+                assert_case_with_allowed_notice(&variant, &expected, allowed_notice);
             }
         }
     }

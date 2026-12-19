@@ -83,5 +83,24 @@ function check_curl_and_session($ch) {
     ini_set('session.cookie_httponly', 0);
     // ok: H-PHP-015
     ini_set('session.cookie_httponly', '1');
+
+    // ruleid: H-PHP-016
+    JWT::encode($data, '', 'none');
+    // ruleid: H-PHP-016
+    new Key('', "none");
+    // ok: H-PHP-016
+    JWT::encode($data, $k, 'HS256');
+
+    // ruleid: H-PHP-017
+    simplexml_load_string($xml, 'SimpleXMLElement', LIBXML_NOENT);
+    // ruleid: H-PHP-017
+    $dom->loadXML($xml, LIBXML_NOENT);
+    // ok: H-PHP-017
+    $dom->loadXML($xml, LIBXML_NONET);
+
+    // ruleid: H-PHP-018
+    ini_set("session.cookie_secure", "0");
+    // ok: H-PHP-018
+    ini_set("session.cookie_secure", "1");
 }
 ?>

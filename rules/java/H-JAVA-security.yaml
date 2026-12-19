@@ -209,3 +209,65 @@ rules:
       - patterns:
           - pattern: Class.forName($CLS, $INIT, $LOADER)
           - pattern-not: Class.forName("...", $INIT, $LOADER)
+  - id: H-JAVA-033
+    concern: security
+    name: zip-entry-path-traversal
+    languages: [java]
+    severity: ERROR
+    message: Archive entry name passed directly into File/Paths.get without canonical containment check (Zip-Slip, CWE-22).
+    metadata:
+      cwe: CWE-22
+    pattern-either:
+      - patterns:
+          - pattern: new File($DIR, $ENTRY.getName())
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [java.util.zip.ZipEntry, ZipEntry]
+      - patterns:
+          - pattern: new java.io.File($DIR, $ENTRY.getName())
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [java.util.zip.ZipEntry, ZipEntry]
+      - patterns:
+          - pattern: Paths.get($DIR, $ENTRY.getName())
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [java.util.zip.ZipEntry, ZipEntry]
+      - patterns:
+          - pattern: java.nio.file.Paths.get($DIR, $ENTRY.getName())
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [java.util.zip.ZipEntry, ZipEntry]
+  - id: H-JAVA-034
+    concern: security
+    name: xmlinputfactory-external-entities
+    languages: [java]
+    severity: ERROR
+    message: StAX XMLInputFactory enables external entities, exposing XXE risk (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: $F.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, true)
+      - pattern: $F.setProperty(javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, true)
+      - pattern: $F.setProperty("javax.xml.stream.isSupportingExternalEntities", true)
+  - id: H-JAVA-035
+    concern: security
+    name: hostname-verifier-allow-all
+    languages: [java]
+    severity: ERROR
+    message: TLS hostname verifier accepts every host, enabling man-in-the-middle attacks (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: NoopHostnameVerifier.INSTANCE
+      - pattern: new NoopHostnameVerifier()
+      - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+  - id: H-JAVA-036
+    concern: security
+    name: xxe-expand-entity-references
+    languages: [java]
+    severity: WARNING
+    message: XML parser explicitly enables entity reference expansion, increasing XXE/entity-expansion risk (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern: $F.setExpandEntityReferences(true)

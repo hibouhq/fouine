@@ -107,3 +107,23 @@ rules:
     pattern-either:
       - pattern: alloca($SZ)
       - pattern: __builtin_alloca($SZ)
+  - id: H-CPP-012
+    concern: security
+    name: curl-redir-protocols-all
+    languages: [c, cpp]
+    severity: WARNING
+    message: libcurl allows redirects to any protocol (including file:// or gopher://), expanding SSRF impact (CWE-918).
+    metadata:
+      cwe: CWE-918
+    pattern: curl_easy_setopt($H, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_ALL)
+  - id: H-CPP-013
+    concern: security
+    name: libxml2-noent-xxe
+    languages: [c, cpp]
+    severity: ERROR
+    message: libxml2 enables XML_PARSE_NOENT entity substitution, risking XXE disclosure (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: xmlReadMemory($B, $S, $U, $E, XML_PARSE_NOENT)
+      - pattern: xmlReadFile($F, $E, XML_PARSE_NOENT)

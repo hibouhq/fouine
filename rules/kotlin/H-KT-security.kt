@@ -2,7 +2,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Random
 
-fun checkKotlin(cmd: String, settings: Any) {
+fun checkKotlin(cmd: String, settings: Any, zis: java.util.zip.ZipInputStream) {
     // ruleid: H-KT-007
     val md5 = MessageDigest.getInstance("MD5")
     // ruleid: H-KT-007
@@ -57,4 +57,27 @@ fun checkKotlin(cmd: String, settings: Any) {
     val m2 = Context.MODE_WORLD_WRITEABLE
     // ok: H-KT-015
     val m3 = Context.MODE_PRIVATE
+
+    val entry = zis.getNextEntry()
+    // ruleid: H-KT-016
+    val f1 = File(destDir, entry.name)
+    // ok: H-KT-016
+    val f2 = File(destDir, "fixed.txt")
+
+    // ruleid: H-KT-017
+    parser.parseClaimsJwt(token)
+    // ruleid: H-KT-017
+    JWT.decode(token)
+    // ok: H-KT-017
+    parser.parseClaimsJws(token)
+
+    // ruleid: H-KT-018
+    xif.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, true)
+    // ok: H-KT-018
+    xif.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+
+    // ruleid: H-KT-019
+    val spec = ConnectionSpec.CLEARTEXT
+    // ok: H-KT-019
+    val safeSpec = ConnectionSpec.MODERN_TLS
 }

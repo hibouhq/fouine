@@ -85,5 +85,33 @@ class SecurityCases {
         // ok: H-CS-017
         var mode3 = TypeNameHandling.None;
         _ = (mode1, mode2, mode3);
+
+        ZipArchiveEntry entry = archive.GetEntry("a");
+        // ruleid: H-CS-018
+        var outPath = Path.Combine("/tmp/out", entry.FullName);
+        // ok: H-CS-018
+        var safePath = Path.Combine("/tmp/out", Path.GetFileName(entry.FullName));
+
+        var tvp = new TokenValidationParameters {
+            // ruleid: H-CS-019
+            RequireSignedTokens = false,
+            // ruleid: H-CS-021
+            ValidateLifetime = false
+        };
+        var okTvp = new TokenValidationParameters {
+            // ok: H-CS-019
+            RequireSignedTokens = true,
+            // ok: H-CS-021
+            ValidateLifetime = true
+        };
+        var doc = new XmlDocument {
+            // ruleid: H-CS-020
+            XmlResolver = new XmlUrlResolver()
+        };
+        var safeDoc = new XmlDocument {
+            // ok: H-CS-020
+            XmlResolver = null
+        };
+        _ = (outPath, safePath, tvp, okTvp, doc, safeDoc);
     }
 }

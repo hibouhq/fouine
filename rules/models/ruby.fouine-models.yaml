@@ -10,3 +10,5 @@ return_types:
     return_types: [File]
   - call_equals: [IO.new]
     return_types: [IO]
+  - call_equals: [Zip::Entry.new]
+    return_types: [Zip::Entry]

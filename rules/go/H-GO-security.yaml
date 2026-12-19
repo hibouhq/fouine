@@ -210,3 +210,53 @@ rules:
     metadata:
       cwe: CWE-1004
     pattern: "HttpOnly: false"
+  - id: H-GO-029
+    concern: security
+    name: zip-entry-path-traversal
+    languages: [go]
+    severity: ERROR
+    message: Archive entry name joined directly into a filesystem path without containment validation (Zip-Slip, CWE-22).
+    metadata:
+      cwe: CWE-22
+    pattern-either:
+      - patterns:
+          - pattern: filepath.Join($DIR, $ENTRY.Name)
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [zip.File, "*zip.File", tar.Header, "*tar.Header"]
+      - patterns:
+          - pattern: path.Join($DIR, $ENTRY.Name)
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [zip.File, "*zip.File", tar.Header, "*tar.Header"]
+  - id: H-GO-030
+    concern: security
+    name: jwt-none-alg
+    languages: [go]
+    severity: ERROR
+    message: JWT signing or verification permits the unsigned 'none' algorithm (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: jwt.UnsafeAllowNoneSignatureType
+      - pattern: jwt.SigningMethodNone
+  - id: H-GO-031
+    concern: security
+    name: pprof-default-mux-exposed
+    languages: [go]
+    severity: WARNING
+    message: Blank import of net/http/pprof registers profiling endpoints on http.DefaultServeMux (CWE-200).
+    metadata:
+      cwe: CWE-200
+    pattern: _ "net/http/pprof"
+  - id: H-GO-032
+    concern: security
+    name: tls-client-cert-unverified
+    languages: [go]
+    severity: WARNING
+    message: TLS server accepts client certificates without verifying them against a trusted CA (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: "ClientAuth: tls.RequireAnyClientCert"
+      - pattern: "ClientAuth: tls.RequestClientCert"

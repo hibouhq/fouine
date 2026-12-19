@@ -45,7 +45,7 @@ propagators:
   - method_names: [append, add, put]
     from_arg: 0
     to_receiver: true
-  - call_equals: [String.format]
+  - call_equals: [String.format, URLDecoder.decode, java.net.URLDecoder.decode]
     from_arg: 0
 
 sinks:
@@ -85,3 +85,6 @@ return_types:
   - receiver_types: [java.sql.Connection, Connection]
     method_names: [createStatement, prepareStatement]
     return_types: [java.sql.Statement]
+  - receiver_types: [ZipInputStream, java.util.zip.ZipInputStream]
+    method_names: [getNextEntry, nextEntry]
+    return_types: [java.util.zip.ZipEntry]

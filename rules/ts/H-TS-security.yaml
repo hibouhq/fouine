@@ -190,3 +190,32 @@ rules:
     patterns:
       - pattern: Object.setPrototypeOf($O, $P)
       - pattern-not: Object.setPrototypeOf($O, null)
+  - id: H-TS-030
+    concern: security
+    name: graphql-introspection-enabled
+    languages: [ts]
+    severity: WARNING
+    message: GraphQL server explicitly enables introspection, exposing schema details in production (CWE-200).
+    metadata:
+      cwe: CWE-200
+    pattern: "new ApolloServer({ ..., introspection: true, ... })"
+  - id: H-TS-031
+    concern: security
+    name: libxmljs-noent-xxe
+    languages: [ts]
+    severity: ERROR
+    message: libxmljs enables external entity expansion via noent true, risking XXE (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: "libxmljs.parseXml($XML, { ..., noent: true, ... })"
+      - pattern: "libxmljs.parseXmlString($XML, { ..., noent: true, ... })"
+  - id: H-TS-032
+    concern: security
+    name: express-cookie-httponly-false
+    languages: [ts]
+    severity: WARNING
+    message: Express res.cookie() explicitly sets httpOnly false, exposing the cookie to client-side scripts (CWE-1004).
+    metadata:
+      cwe: CWE-1004
+    pattern: "$RES.cookie($NAME, $VAL, { ..., httpOnly: false, ... })"

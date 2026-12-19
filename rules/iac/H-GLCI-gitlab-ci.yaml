@@ -42,3 +42,45 @@ rules:
         - attr: declares_inline_secret_variable
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-GLCI-004
+    concern: security
+    name: docker-tls-certdir-disabled
+    languages: [kubernetes]
+    cwe: [CWE-295]
+    severity: ERROR
+    message: "GitLab CI `{name}` disables Docker-in-Docker TLS by setting DOCKER_TLS_CERTDIR to an empty string (CWE-295)."
+    match:
+      kinds: [GitLabCiFile, GitLabCiJob]
+      where:
+        - attr: disables_docker_tls_certdir
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GLCI-005
+    concern: security
+    name: unpinned-external-include
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "GitLab CI `{name}` includes a remote URL without integrity hash or a project file without a 40-char commit SHA ref (CWE-829)."
+    match:
+      kinds: [GitLabCiFile]
+      where:
+        - attr: has_unpinned_external_include
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GLCI-006
+    concern: security
+    name: security-job-allow-failure
+    languages: [kubernetes]
+    cwe: [CWE-754]
+    severity: WARNING
+    message: "GitLab CI security job `{name}` sets allow_failure: true, permitting failed checks to merge silently (CWE-754)."
+    match:
+      kinds: [GitLabCiJob]
+      where:
+        - attr: security_job_allows_failure
+          op: eq
+          value: "true"

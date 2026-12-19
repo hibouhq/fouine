@@ -37,17 +37,17 @@ sources:
 
 sanitizers:
   - category: int-parse
-    call_equals: [parseInt, Number, parseFloat, BigInt]
+    call_equals: [parseInt, Number, parseFloat, BigInt, validator.isInt]
   - category: path-clean
     call_equals: [path.basename]
     call_suffixes: [.basename]
   - category: html-escape
-    call_equals: [escapeHtml, encodeURIComponent, encodeURI, DOMPurify.sanitize]
+    call_equals: [escapeHtml, encodeURIComponent, encodeURI, DOMPurify.sanitize, validator.escape]
     call_suffixes: [.sanitize, .escape]
 
 propagators:
   - method_names: [trim, trimStart, trimEnd, toLowerCase, toUpperCase, slice, substring, replace, replaceAll, concat, join, toString]
-  - call_equals: [JSON.parse, JSON.stringify, Buffer.from, path.join, path.resolve, decodeURIComponent, decodeURI]
+  - call_equals: [JSON.parse, JSON.stringify, Buffer.from, path.join, path.resolve, decodeURIComponent, decodeURI, querystring.unescape]
     from_arg: 0
   - method_names: [push, set]
     from_arg: 0

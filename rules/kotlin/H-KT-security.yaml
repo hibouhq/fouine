@@ -102,3 +102,54 @@ rules:
       - pattern: MODE_WORLD_WRITEABLE
       - pattern: Context.MODE_WORLD_READABLE
       - pattern: Context.MODE_WORLD_WRITEABLE
+  - id: H-KT-016
+    concern: security
+    name: zip-entry-path-traversal
+    languages: [kotlin]
+    severity: ERROR
+    message: Archive entry name passed directly into File/Paths.get without canonical containment check (Zip-Slip, CWE-22).
+    metadata:
+      cwe: CWE-22
+    pattern-either:
+      - patterns:
+          - pattern: File($DIR, $ENTRY.name)
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [ZipEntry, java.util.zip.ZipEntry]
+      - patterns:
+          - pattern: Paths.get($DIR, $ENTRY.name)
+          - metavariable-type:
+              metavariable: $ENTRY
+              types: [ZipEntry, java.util.zip.ZipEntry]
+  - id: H-KT-017
+    concern: security
+    name: jwt-unverified
+    languages: [kotlin]
+    severity: ERROR
+    message: JWT decoded without verifying cryptographic signature (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: $PARSER.parseClaimsJwt($TOK)
+      - pattern: JWT.decode($TOK)
+  - id: H-KT-018
+    concern: security
+    name: xmlinputfactory-external-entities
+    languages: [kotlin]
+    severity: ERROR
+    message: StAX XMLInputFactory enables external entities, exposing XXE risk (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: $F.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, true)
+      - pattern: $F.setProperty("javax.xml.stream.isSupportingExternalEntities", true)
+  - id: H-KT-019
+    concern: security
+    tags: [android]
+    name: android-cleartext-connection-spec
+    languages: [kotlin]
+    severity: WARNING
+    message: OkHttp ConnectionSpec.CLEARTEXT permits unencrypted HTTP traffic (CWE-319).
+    metadata:
+      cwe: CWE-319
+    pattern: ConnectionSpec.CLEARTEXT

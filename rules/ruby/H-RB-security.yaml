@@ -142,3 +142,47 @@ rules:
     patterns:
       - pattern: ERB.new($TPL, ...)
       - pattern-not: ERB.new("...", ...)
+  - id: H-RB-013
+    concern: security
+    name: zip-entry-path-traversal
+    languages: [ruby]
+    severity: ERROR
+    message: Archive entry name joined directly into a filesystem path without containment validation (Zip-Slip, CWE-22).
+    metadata:
+      cwe: CWE-22
+    pattern-either:
+      - pattern: $ENTRY.extract(File.join($DIR, $ENTRY.name))
+      - patterns:
+          - pattern: File.join($DIR, $ENTRY.name)
+          - metavariable-type:
+              metavariable: $ENTRY
+              type: Zip::Entry
+  - id: H-RB-014
+    concern: security
+    name: jwt-unverified
+    languages: [ruby]
+    severity: ERROR
+    message: JWT.decode called with signature verification disabled (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: JWT.decode($TOK, $KEY, false)
+      - pattern: JWT.decode($TOK, $KEY, false, ...)
+  - id: H-RB-015
+    concern: security
+    name: nokogiri-noent-xxe
+    languages: [ruby]
+    severity: ERROR
+    message: Nokogiri enables NOENT entity substitution, risking XXE disclosure (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern: Nokogiri::XML::ParseOptions::NOENT
+  - id: H-RB-016
+    concern: security
+    name: rails-force-ssl-disabled
+    languages: [ruby]
+    severity: WARNING
+    message: Rails configuration explicitly disables force_ssl, allowing plaintext HTTP traffic (CWE-319).
+    metadata:
+      cwe: CWE-319
+    pattern: config.force_ssl = false

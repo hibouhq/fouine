@@ -57,3 +57,17 @@ rules:
         - attr: package_signature_verification_disabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-ANS-005
+    concern: security
+    name: credential-task-missing-no-log
+    languages: [kubernetes]
+    cwe: [CWE-532]
+    severity: WARNING
+    message: "Ansible task supplies credential parameters without `no_log: true`, risking secret exposure in task logs."
+    match:
+      kinds: [AnsibleTask]
+      where:
+        - attr: credential_task_missing_no_log
+          op: eq
+          value: "true"

@@ -119,3 +119,17 @@ rules:
         - attr: issue
           op: eq
           value: "predictable_tmp_write"
+  - id: H-SH-010
+    concern: security
+    name: chmod-world-writable
+    languages: [shell]
+    cwe: [CWE-732]
+    severity: WARNING
+    message: chmod sets world-writable permissions (777 or a+rwx), allowing local users to modify files (CWE-732).
+    metadata:
+      cwe: CWE-732
+    pattern-either:
+      - pattern: chmod 777 ...
+      - pattern: chmod 0777 ...
+      - pattern: chmod -R 777 ...
+      - pattern: chmod a+rwx ...

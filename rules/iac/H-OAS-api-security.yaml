@@ -57,3 +57,31 @@ rules:
         - attr: has_unconstrained_server_url
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-OAS-005
+    concern: security
+    name: http-basic-auth-scheme
+    languages: [kubernetes]
+    cwe: [CWE-522]
+    severity: WARNING
+    message: "OpenAPI document declares HTTP Basic authentication. Prefer OAuth2/OIDC or short-lived scoped tokens."
+    match:
+      kinds: [OpenApiSpec]
+      where:
+        - attr: declares_http_basic_auth
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-OAS-006
+    concern: security
+    name: oauth2-operation-empty-scopes
+    languages: [kubernetes]
+    cwe: [CWE-285]
+    severity: WARNING
+    message: "OpenAPI operation requires an OAuth2 scheme with an empty scope list; specify least-privilege scopes."
+    match:
+      kinds: [OpenApiOperation]
+      where:
+        - attr: oauth2_empty_scopes
+          op: eq
+          value: "true"

@@ -928,6 +928,46 @@ pub fn analyze_terraform_plan_json(path: &RepoPath, src: &str, limits: FuelLimit
                     let list: Vec<&str> = u.iter().map(String::as_str).collect();
                     attrs.insert("unknown_attributes".into(), list.join(","));
                 }
+                if !root_unknown && !root_sensitive {
+                    let key_unknown_or_sens = |k: &str| {
+                        unk.is_some_and(|u| u.contains(k)) || sens.is_some_and(|s| s.contains(k))
+                    };
+                    match rtype {
+                        "aws_sns_topic"
+                            if !key_unknown_or_sens("kms_master_key_id")
+                                && attrs
+                                    .get("kms_master_key_id")
+                                    .is_none_or(|v| v.trim().is_empty()) =>
+                        {
+                            attrs.insert("sns_encryption_disabled".into(), "true".into());
+                        }
+                        "aws_dynamodb_table"
+                            if r.pointer("/values/server_side_encryption")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|item| {
+                                        item.get("enabled").and_then(serde_json::Value::as_bool)
+                                            == Some(false)
+                                    })
+                                }) =>
+                        {
+                            attrs.insert("dynamodb_encryption_disabled".into(), "true".into());
+                        }
+                        "google_kms_crypto_key"
+                            if !key_unknown_or_sens("rotation_period")
+                                && !matches!(
+                                    attrs.get("purpose").map(String::as_str),
+                                    Some("ASYMMETRIC_SIGN" | "ASYMMETRIC_DECRYPT" | "MAC")
+                                )
+                                && attrs
+                                    .get("rotation_period")
+                                    .is_none_or(|v| v.trim().is_empty()) =>
+                        {
+                            attrs.insert("kms_rotation_disabled".into(), "true".into());
+                        }
+                        _ => {}
+                    }
+                }
                 out.resources.push(ResourceNode {
                     id: addr.to_string(),
                     kind: rtype.to_string(),
@@ -1522,6 +1562,35 @@ fn evaluate_tf_resources(
             "single"
         };
         attrs.insert("instance_mode".into(), instance_mode.into());
+        match rtype.as_str() {
+            "aws_sns_topic"
+                if attrs
+                    .get("kms_master_key_id")
+                    .is_none_or(|v| v.trim().trim_matches('"').is_empty()) =>
+            {
+                attrs.insert("sns_encryption_disabled".into(), "true".into());
+            }
+            "aws_dynamodb_table"
+                if hcl_nested_block_bool(body, "server_side_encryption", "enabled")
+                    == Some(false) =>
+            {
+                attrs.insert("dynamodb_encryption_disabled".into(), "true".into());
+            }
+            "google_kms_crypto_key" => {
+                let purpose = attrs
+                    .get("purpose")
+                    .map(|s| s.trim().trim_matches('"'))
+                    .unwrap_or("ENCRYPT_DECRYPT");
+                if !matches!(purpose, "ASYMMETRIC_SIGN" | "ASYMMETRIC_DECRYPT" | "MAC")
+                    && attrs
+                        .get("rotation_period")
+                        .is_none_or(|v| v.trim().trim_matches('"').is_empty())
+                {
+                    attrs.insert("kms_rotation_disabled".into(), "true".into());
+                }
+            }
+            _ => {}
+        }
 
         attrs.insert("raw_body".into(), body.to_string());
 
@@ -1640,6 +1709,61 @@ fn scan_hcl_blocks(src: &str) -> Vec<HclBlock<'_>> {
     }
 
     blocks
+}
+
+/// Scans `body` for a top-level nested `<block_name> { ... }` block and extracts a boolean field.
+fn hcl_nested_block_bool(body: &str, block_name: &str, field: &str) -> Option<bool> {
+    let mut in_target = false;
+    let mut depth = 0usize;
+    for raw in body.lines() {
+        let line = strip_hcl_inline_comment(raw).trim();
+        if !in_target {
+            if let Some(rest) = line.strip_prefix(block_name)
+                && rest.trim_start().starts_with('{')
+            {
+                in_target = true;
+                depth = rest
+                    .matches('{')
+                    .count()
+                    .saturating_sub(rest.matches('}').count());
+                if depth == 0 {
+                    // Single-line block: e.g. `server_side_encryption { enabled = false }`
+                    if let Some(inner) = rest
+                        .trim_start()
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        && let Some((lhs, rhs)) = inner.split_once('=')
+                        && lhs.trim() == field
+                    {
+                        return match rhs.trim() {
+                            "true" => Some(true),
+                            "false" => Some(false),
+                            _ => None,
+                        };
+                    }
+                    in_target = false;
+                }
+            }
+            continue;
+        }
+        if depth == 1
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == field
+        {
+            return match rhs.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+        depth = depth
+            .saturating_add(line.matches('{').count())
+            .saturating_sub(line.matches('}').count());
+        if depth == 0 {
+            in_target = false;
+        }
+    }
+    None
 }
 
 fn extract_quoted_strings(s: &str) -> Vec<String> {

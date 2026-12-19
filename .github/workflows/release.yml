@@ -135,6 +135,8 @@ jobs:
           ./release-artifacts/fouine-linux-amd64 rules verify ./rules
           ./release-artifacts/fouine-linux-amd64 \
             rules compile ./rules --bundle-version "$VERSION" -o "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack"
+          ./release-artifacts/fouine-linux-amd64 \
+            rules verify --rpack "release-artifacts/fouine-rules-${{ github.ref_name }}.rpack" ./rules
 
       - name: Generate SHA256SUMS
         run: |

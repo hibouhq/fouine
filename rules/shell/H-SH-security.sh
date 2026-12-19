@@ -79,3 +79,12 @@ echo "$msg" >> /var/tmp/log.txt
 tmpfile=$(mktemp)
 echo "$msg" > "$tmpfile"
 
+# ruleid: H-SH-010
+chmod 777 "$tmpfile"
+# ruleid: H-SH-010
+chmod -R 777 /tmp/work
+# ruleid: H-SH-010
+chmod a+rwx "$tmpfile"
+# ok: H-SH-010
+chmod 600 "$tmpfile"
+

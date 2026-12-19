@@ -367,3 +367,87 @@ rules:
         - attr: logging_service
           op: in
           values: ['"none"', none]
+  - kind: GraphRule
+    id: H-TF-026
+    concern: security
+    name: aws-ecr-mutable-image-tags
+    languages: [terraform]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "Terraform ECR repository `{id}` permits mutable image tags; set image_tag_mutability = \"IMMUTABLE\" (CWE-829)."
+    match:
+      kinds: [aws_ecr_repository]
+      where:
+        - attr: image_tag_mutability
+          op: in
+          values: ['"MUTABLE"', MUTABLE]
+  - kind: GraphRule
+    id: H-TF-027
+    concern: security
+    name: aws-sns-topic-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "Terraform SNS topic `{id}` omits kms_master_key_id, leaving topic messages unencrypted at rest (CWE-311)."
+    match:
+      kinds: [aws_sns_topic]
+      where:
+        - attr: sns_encryption_disabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-TF-028
+    concern: security
+    name: aws-dynamodb-encryption-disabled
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "Terraform DynamoDB table `{id}` disables server_side_encryption (CWE-311)."
+    match:
+      kinds: [aws_dynamodb_table]
+      where:
+        - attr: dynamodb_encryption_disabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-TF-029
+    concern: security
+    name: azure-keyvault-purge-protection-disabled
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: WARNING
+    message: "Terraform Azure Key Vault `{id}` disables purge_protection_enabled, risking irreversible key deletion (CWE-284)."
+    match:
+      kinds: [azurerm_key_vault]
+      where:
+        - attr: purge_protection_enabled
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-030
+    concern: security
+    name: azure-postgresql-ssl-disabled
+    languages: [terraform]
+    cwe: [CWE-319]
+    severity: ERROR
+    message: "Terraform Azure PostgreSQL server `{id}` disables SSL enforcement (CWE-319)."
+    match:
+      kinds: [azurerm_postgresql_server]
+      where:
+        - attr: ssl_enforcement_enabled
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-031
+    concern: security
+    name: gcp-kms-key-rotation-disabled
+    languages: [terraform]
+    cwe: [CWE-326]
+    severity: WARNING
+    message: "Terraform GCP KMS crypto key `{id}` omits rotation_period for symmetric encryption (CWE-326)."
+    match:
+      kinds: [google_kms_crypto_key]
+      where:
+        - attr: kms_rotation_disabled
+          op: eq
+          value: "true"

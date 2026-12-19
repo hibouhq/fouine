@@ -239,6 +239,16 @@ fn extract_k8s_resource(
             attributes.insert("hostPID".into(), host_pid.to_string());
             attributes.insert("hostIPC".into(), host_ipc.to_string());
             attributes.insert("volume_types".into(), volume_types.join(","));
+            if ps
+                .get("hostAliases")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                attributes.insert("has_host_aliases".into(), "true".into());
+            }
+            if ps.get("shareProcessNamespace").and_then(Value::as_bool) == Some(true) {
+                attributes.insert("shareProcessNamespace".into(), "true".into());
+            }
 
             let pod_run_as_non_root = ps
                 .get("securityContext")
@@ -648,6 +658,17 @@ fn extract_k8s_resource(
             }
         }
     } else if kind == "Ingress" {
+        if val
+            .pointer("/spec/rules")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty())
+            && !val
+                .pointer("/spec/tls")
+                .and_then(Value::as_array)
+                .is_some_and(|t| !t.is_empty())
+        {
+            attributes.insert("ingress_missing_tls".into(), "true".into());
+        }
         if let Some(rules) = val.pointer("/spec/rules").and_then(Value::as_array) {
             for rule in rules {
                 if let Some(paths) = rule.pointer("/http/paths").and_then(Value::as_array) {
@@ -667,6 +688,14 @@ fn extract_k8s_resource(
                     }
                 }
             }
+        }
+    } else if kind == "ServiceAccount" {
+        if val
+            .get("automountServiceAccountToken")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            attributes.insert("service_account_automount_explicit".into(), "true".into());
         }
     } else if kind == "Route"
         && val.pointer("/spec/to/kind").and_then(Value::as_str) == Some("Service")

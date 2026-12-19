@@ -892,6 +892,14 @@ pub fn analyze_github_actions_with_snippets(
     // Note: YAML 1.1 parsers may parse `on:` as boolean key `"true"`.
     let on_val = doc.get("on").or_else(|| doc.get("true"));
     let (triggers, untrusted_trigger) = parse_triggers(on_val);
+    let is_workflow_run = triggers.iter().any(|t| t == "workflow_run");
+    let is_pr_or_untrusted = untrusted_trigger
+        || triggers.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "pull_request" | "pull_request_review" | "pull_request_review_comment"
+            )
+        });
     let (wf_perm_explicit, wf_write_all) = evaluate_permissions(doc.get("permissions"));
     let wf_env = collect_env_map(path, &line_idx, doc.get("env"));
     let (wf_env_keys, wf_tainted_env) = (wf_env.keys, wf_env.tainted);
@@ -1034,6 +1042,7 @@ pub fn analyze_github_actions_with_snippets(
             let mut has_unquoted_eval = false;
             let mut deprecated_syntax = false;
             let mut uses_cache = false;
+            let mut downloads_artifact = false;
             let mut checks_out_pr_head = false;
             let mut runs_script_after_checkout = false;
             let mut has_unpinned_action = job_val
@@ -1051,6 +1060,11 @@ pub fn analyze_github_actions_with_snippets(
                         }
                         if uses.contains("actions/cache") {
                             uses_cache = true;
+                        }
+                        if uses.contains("actions/download-artifact")
+                            || uses.contains("action-download-artifact")
+                        {
+                            downloads_artifact = true;
                         }
                         if uses.contains("actions/checkout")
                             && let Some(ref_val) = step
@@ -1274,6 +1288,24 @@ pub fn analyze_github_actions_with_snippets(
                 deprecated_syntax.to_string(),
             );
             job_attrs.insert("uses_cache".to_string(), uses_cache.to_string());
+            if is_workflow_run && downloads_artifact {
+                job_attrs.insert("workflow_run_downloads_artifact".into(), "true".into());
+            }
+            let high_timeout_risk = is_self_hosted_runner(job_val.get("runs-on"))
+                || job_val
+                    .get("services")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty())
+                || job_val.pointer("/strategy/matrix").is_some();
+            if job_val.get("uses").is_none()
+                && job_val.get("timeout-minutes").is_none()
+                && high_timeout_risk
+            {
+                job_attrs.insert("missing_timeout_minutes".into(), "true".into());
+            }
+            if is_pr_or_untrusted && is_self_hosted_runner(job_val.get("runs-on")) {
+                job_attrs.insert("untrusted_self_hosted_runner".into(), "true".into());
+            }
 
             facts.resources.push(ResourceNode {
                 id: format!("gha-job:{}:{job_id}", path.as_str()),
@@ -1368,6 +1400,81 @@ fn variables_map_has_inline_secret(val: Option<&Value>) -> bool {
     false
 }
 
+fn is_self_hosted_runner(runs_on: Option<&Value>) -> bool {
+    let is_sh = |s: &str| s.trim().eq_ignore_ascii_case("self-hosted");
+    match runs_on {
+        Some(Value::String(s)) => is_sh(s),
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).any(is_sh),
+        Some(Value::Object(map)) => {
+            let group_hit = map.get("group").and_then(Value::as_str).is_some_and(is_sh);
+            let label_hit = match map.get("labels") {
+                Some(Value::String(s)) => is_sh(s),
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).any(is_sh),
+                _ => false,
+            };
+            group_hit || label_hit
+        }
+        _ => false,
+    }
+}
+
+fn variables_disable_docker_tls(vars: Option<&Value>) -> bool {
+    let Some(map) = vars.and_then(Value::as_object) else {
+        return false;
+    };
+    match map.get("DOCKER_TLS_CERTDIR") {
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Object(obj)) => obj.get("value").and_then(Value::as_str) == Some(""),
+        _ => false,
+    }
+}
+
+fn is_security_gitlab_job(job_name: &str, job_obj: &serde_json::Map<String, Value>) -> bool {
+    const TOKENS: &[&str] = &[
+        "sast",
+        "secret",
+        "security",
+        "audit",
+        "dast",
+        "dependency_scanning",
+        "container_scanning",
+    ];
+    let name_l = job_name.to_ascii_lowercase();
+    if TOKENS.iter().any(|t| name_l.contains(t)) {
+        return true;
+    }
+    if job_obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .is_some_and(|st| {
+            let st_l = st.to_ascii_lowercase();
+            TOKENS.iter().any(|t| st_l.contains(t))
+        })
+    {
+        return true;
+    }
+    job_obj
+        .get("artifacts")
+        .and_then(|a| a.get("reports"))
+        .and_then(Value::as_object)
+        .is_some_and(|reports| {
+            reports.keys().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "sast"
+                        | "secret_detection"
+                        | "dependency_scanning"
+                        | "container_scanning"
+                        | "dast"
+                )
+            })
+        })
+}
+
+fn is_hex_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn collect_gitlab_jobs(
     cur_path: &RepoPath,
     cur_src: &str,
@@ -1394,6 +1501,7 @@ fn collect_gitlab_jobs(
     };
 
     let mut include_edges = Vec::new();
+    let mut has_unpinned_external_include = false;
     if let Some(inc) = doc.get("include") {
         let items: Vec<&Value> = match inc {
             Value::Array(arr) => arr.iter().collect(),
@@ -1402,6 +1510,9 @@ fn collect_gitlab_jobs(
         for item in items {
             match item {
                 Value::String(s) => {
+                    if s.starts_with("http://") || s.starts_with("https://") {
+                        has_unpinned_external_include = true;
+                    }
                     if let Some(target) = resolve_repo_root_local(s)
                         && let Some(target_src) = workspace_files.get(&target)
                     {
@@ -1458,6 +1569,22 @@ fn collect_gitlab_jobs(
                             ));
                         }
                     } else {
+                        if map.get("remote").and_then(Value::as_str).is_some()
+                            && map
+                                .get("integrity")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty())
+                        {
+                            has_unpinned_external_include = true;
+                        }
+                        if map.get("project").and_then(Value::as_str).is_some()
+                            && !map
+                                .get("ref")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_hex_sha40)
+                        {
+                            has_unpinned_external_include = true;
+                        }
                         for remote_key in ["remote", "project", "template"] {
                             if let Some(val) = map.get(remote_key).and_then(Value::as_str) {
                                 facts.boundary_notices.push((
@@ -1483,6 +1610,12 @@ fn collect_gitlab_jobs(
     file_attrs.insert("uses_cache".to_string(), file_has_cache.to_string());
     if variables_map_has_inline_secret(doc.get("variables")) {
         file_attrs.insert("declares_inline_secret_variable".into(), "true".into());
+    }
+    if variables_disable_docker_tls(doc.get("variables")) {
+        file_attrs.insert("disables_docker_tls_certdir".into(), "true".into());
+    }
+    if has_unpinned_external_include {
+        file_attrs.insert("has_unpinned_external_include".into(), "true".into());
     }
     let default_gitlab_image = extract_gitlab_image_name(doc.get("image"))
         .or_else(|| extract_gitlab_image_name(doc.pointer("/default/image")));
@@ -1670,6 +1803,14 @@ fn collect_gitlab_jobs(
         }
         if variables_map_has_inline_secret(job_obj.get("variables")) {
             attrs.insert("declares_inline_secret_variable".into(), "true".into());
+        }
+        if variables_disable_docker_tls(job_obj.get("variables")) {
+            attrs.insert("disables_docker_tls_certdir".into(), "true".into());
+        }
+        if is_security_gitlab_job(job_name, job_obj)
+            && job_obj.get("allow_failure").and_then(Value::as_bool) == Some(true)
+        {
+            attrs.insert("security_job_allows_failure".into(), "true".into());
         }
         facts.resources.push(ResourceNode {
             id: format!("gitlab-job:{}:{job_name}", cur_path.as_str()),

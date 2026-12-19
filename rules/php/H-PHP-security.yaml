@@ -126,3 +126,43 @@ rules:
       - metavariable-regex:
           metavariable: $VAL
           regex: '^["'']?0["'']?$'
+  - id: H-PHP-016
+    concern: security
+    name: jwt-none-alg
+    languages: [php]
+    severity: ERROR
+    message: JWT encoding or key configuration permits the unsigned 'none' algorithm (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: JWT::encode($P, $K, "none")
+      - pattern: JWT::encode($P, $K, 'none')
+      - pattern: new Key($K, "none")
+      - pattern: new Key($K, 'none')
+  - id: H-PHP-017
+    concern: security
+    name: libxml-noent-xxe
+    languages: [php]
+    severity: ERROR
+    message: XML parsing enables LIBXML_NOENT entity substitution, risking XXE disclosure (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: simplexml_load_string($XML, $CLS, LIBXML_NOENT)
+      - pattern: $DOM->loadXML($XML, LIBXML_NOENT)
+  - id: H-PHP-018
+    concern: security
+    name: session-cookie-secure-disabled
+    languages: [php]
+    severity: WARNING
+    message: Session cookie Secure flag is explicitly disabled, allowing transmission over plaintext HTTP (CWE-614).
+    metadata:
+      cwe: CWE-614
+    patterns:
+      - pattern: ini_set($KEY, $VAL)
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: '^["'']session\.cookie_secure["'']$'
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: '^["'']?0["'']?$'

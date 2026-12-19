@@ -178,3 +178,68 @@ rules:
         - attr: args
           op: not_contains
           value: "--no-install-recommends"
+  - kind: GraphRule
+    id: H-DOCKER-011
+    concern: reliability
+    name: healthcheck-none
+    languages: [dockerfile]
+    severity: WARNING
+    message: "Dockerfile `{name}` disables container health probing via HEALTHCHECK NONE."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: eq
+          value: HEALTHCHECK
+        - attr: args
+          op: regex
+          value: "(?i)^NONE\\b"
+  - kind: GraphRule
+    id: H-DOCKER-012
+    concern: security
+    name: copy-sensitive-host-path
+    languages: [dockerfile]
+    cwe: [CWE-538]
+    severity: ERROR
+    message: "Dockerfile `{name}` copies a sensitive host file or directory (.env, .git, SSH key, or cert key) into the image layer (CWE-538)."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: in
+          values: [COPY, ADD]
+        - attr: copies_sensitive_source
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-DOCKER-013
+    concern: performance
+    name: pip-install-missing-no-cache-dir
+    languages: [dockerfile]
+    severity: NOTE
+    message: "Dockerfile `{name}` runs pip install without --no-cache-dir or BuildKit cache mount, inflating image layers."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: eq
+          value: RUN
+        - attr: pip_install_without_no_cache
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-DOCKER-014
+    concern: performance
+    name: apk-add-missing-no-cache
+    languages: [dockerfile]
+    severity: NOTE
+    message: "Dockerfile `{name}` runs apk add without --no-cache or BuildKit cache mount, retaining package index bytes in the layer."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: eq
+          value: RUN
+        - attr: apk_add_without_no_cache
+          op: eq
+          value: "true"

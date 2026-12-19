@@ -191,3 +191,40 @@ rules:
       - pattern: $T.extractall(...)
       - pattern-not: $T.extractall(..., filter="data")
       - pattern-not: $T.extractall(..., filter='data')
+  - id: H-PY-028
+    concern: security
+    name: jwt-none-alg
+    languages: [python]
+    severity: ERROR
+    message: JWT encoding/decoding permits unsigned 'none' algorithm or fetches unverified claims (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: jwt.encode(..., algorithm="none")
+      - pattern: jwt.encode(..., algorithm='none')
+      - pattern: jwt.decode(..., algorithms=["none"])
+      - pattern: jwt.get_unverified_claims($TOK)
+  - id: H-PY-029
+    concern: security
+    name: lxml-resolve-entities-xxe
+    languages: [python]
+    severity: ERROR
+    message: lxml XMLParser enables resolve_entities=True, risking XXE disclosure (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern-either:
+      - pattern: etree.XMLParser(..., resolve_entities=True, ...)
+      - pattern: lxml.etree.XMLParser(..., resolve_entities=True, ...)
+  - id: H-PY-030
+    concern: security
+    name: zipfile-extractall-unvalidated
+    languages: [python]
+    severity: WARNING
+    message: zipfile.ZipFile.extractall() extracts archive entries without path containment checks (CWE-22).
+    metadata:
+      cwe: CWE-22
+    patterns:
+      - pattern: $Z.extractall(...)
+      - metavariable-type:
+          metavariable: $Z
+          types: [zipfile.ZipFile, ZipFile]

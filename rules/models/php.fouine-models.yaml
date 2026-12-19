@@ -29,9 +29,11 @@ sanitizers:
     call_equals: [escapeshellarg, escapeshellcmd]
   - category: url-allowlist
     call_equals: [urlencode, rawurlencode]
+  - category: sql-param
+    call_equals: [mysqli_real_escape_string, pg_escape_string]
 
 propagators:
-  - call_equals: [trim, ltrim, rtrim, strtolower, strtoupper, substr, str_replace, sprintf, filter_var, realpath, strip_tags]
+  - call_equals: [trim, ltrim, rtrim, strtolower, strtoupper, substr, str_replace, sprintf, filter_var, realpath, strip_tags, urldecode, rawurldecode, base64_decode]
     from_arg: 0
 
 sinks:

@@ -98,3 +98,17 @@ void shell_and_stack(const char *cmd, size_t n) {
     (void)a;
     (void)b;
 }
+
+void curl_and_xml(void *curl, const char *buf, int len, const char *file) {
+    // ruleid: H-CPP-012
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_ALL);
+    // ok: H-CPP-012
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+
+    // ruleid: H-CPP-013
+    xmlReadMemory(buf, len, NULL, NULL, XML_PARSE_NOENT);
+    // ruleid: H-CPP-013
+    xmlReadFile(file, NULL, XML_PARSE_NOENT);
+    // ok: H-CPP-013
+    xmlReadFile(file, NULL, XML_PARSE_NONET);
+}

@@ -59,3 +59,31 @@ rules:
         - attr: sql_public_network_enabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-ARM-005
+    concern: security
+    name: keyvault-purge-protection-disabled
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: WARNING
+    message: "Azure Key Vault disables purge protection, risking irreversible deletion of keys and secrets."
+    match:
+      kinds: [Microsoft.KeyVault/vaults]
+      where:
+        - attr: keyvault_purge_protection_disabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-ARM-006
+    concern: security
+    name: postgresql-ssl-disabled
+    languages: [terraform]
+    cwe: [CWE-319]
+    severity: ERROR
+    message: "Azure PostgreSQL server disables SSL enforcement, exposing database traffic in transit."
+    match:
+      kinds: [Microsoft.DBforPostgreSQL/servers]
+      where:
+        - attr: postgresql_ssl_disabled
+          op: eq
+          value: "true"

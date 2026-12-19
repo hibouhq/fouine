@@ -1940,6 +1940,15 @@ fn find_var_assigned_rhs<'a>(
                 continue;
             }
             i + 2
+        } else if i + 4 < n
+            && all_tokens[i + 1].text == ","
+            && is_ident_token(all_tokens[i + 2].text)
+            && matches!(all_tokens[i + 3].text, "=" | ":=")
+        {
+            if matches!(prev, Some("return" | "if" | "while" | "for" | ",")) {
+                continue;
+            }
+            i + 4
         } else {
             continue;
         };
@@ -2086,7 +2095,10 @@ fn expr_matches_any_type<'a>(
     if depth > 6 || expr.is_empty() || targets.is_empty() {
         return false;
     }
-    let expr = strip_outer_parens(expr);
+    let mut expr = strip_outer_parens(expr);
+    while expr.len() > 1 && expr.last().is_some_and(|t| t.text == "?") {
+        expr = strip_outer_parens(&expr[..expr.len() - 1]);
+    }
     if expr.is_empty() {
         return false;
     }
@@ -2208,6 +2220,11 @@ fn expr_matches_any_type<'a>(
             && inferred_matches(intra_ret)
         {
             return true;
+        }
+        if matches!(method_name, "unwrap" | "expect" | "unwrap_or_default")
+            && let Some(recv) = recv_opt
+        {
+            return expr_matches_any_type(recv, targets, all_tokens, ctx, depth + 1, visited);
         }
     }
 

@@ -294,3 +294,59 @@ rules:
         - attr: missing_health_probes
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-K8S-022
+    concern: security
+    name: ingress-missing-tls
+    languages: [kubernetes, helm]
+    cwe: [CWE-319]
+    severity: WARNING
+    message: "Kubernetes Ingress `{name}` exposes HTTP rules without a spec.tls section (CWE-319)."
+    match:
+      kinds: [Ingress]
+      where:
+        - attr: ingress_missing_tls
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-023
+    concern: security
+    name: service-account-automount-token
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "ServiceAccount `{name}` explicitly enables automountServiceAccountToken: true (CWE-250)."
+    match:
+      kinds: [ServiceAccount]
+      where:
+        - attr: service_account_automount_explicit
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-024
+    concern: security
+    name: pod-host-aliases
+    languages: [kubernetes, helm]
+    cwe: [CWE-345]
+    severity: WARNING
+    message: "Workload `{name}` injects custom /etc/hosts entries via spec.hostAliases (CWE-345)."
+    match:
+      kinds: [Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob]
+      where:
+        - attr: has_host_aliases
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-025
+    concern: security
+    name: pod-share-process-namespace
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "Workload `{name}` shares the PID namespace across containers via shareProcessNamespace: true (CWE-250)."
+    match:
+      kinds: [Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob]
+      where:
+        - attr: shareProcessNamespace
+          op: eq
+          value: "true"

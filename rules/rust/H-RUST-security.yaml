@@ -161,3 +161,36 @@ rules:
       - pattern: env::set_var($K, $V)
       - pattern: std::env::remove_var($K)
       - pattern: env::remove_var($K)
+  - id: H-RUST-023
+    concern: security
+    name: zip-archive-raw-entry-name
+    languages: [rust]
+    severity: ERROR
+    message: Joining raw zip entry name() without enclosed_name() risks Zip-Slip path traversal (CWE-22).
+    metadata:
+      cwe: CWE-22
+    patterns:
+      - pattern: $DIR.join($ENTRY.name())
+      - metavariable-type:
+          metavariable: $ENTRY
+          types: [ZipFile, "zip::read::ZipFile"]
+  - id: H-RUST-024
+    concern: security
+    name: jwt-exp-validation-disabled
+    languages: [rust]
+    severity: WARNING
+    message: Disabling JWT expiration validation allows indefinitely replayed tokens (CWE-613).
+    metadata:
+      cwe: CWE-613
+    pattern: $V.validate_exp = false
+  - id: H-RUST-025
+    concern: security
+    name: actix-cors-send-wildcard
+    languages: [rust]
+    severity: WARNING
+    message: CORS configuration sends a wildcard origin header instead of an explicit allowlist (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern-either:
+      - pattern: $C.send_wildcard()
+      - pattern: $C.allow_any_origin()

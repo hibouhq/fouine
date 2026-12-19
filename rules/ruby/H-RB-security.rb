@@ -97,4 +97,25 @@ def render_rails(fragment, params)
   ERB.new(fragment)
   # ok: H-RB-012
   ERB.new("<p>static</p>")
+
+  entry = Zip::Entry.new("archive.zip", "item")
+  # ruleid: H-RB-013
+  File.join("/tmp/out", entry.name)
+  # ok: H-RB-013
+  File.join("/tmp/out", "fixed.txt")
+
+  # ruleid: H-RB-014
+  JWT.decode(token, nil, false)
+  # ok: H-RB-014
+  JWT.decode(token, secret, true, algorithm: "HS256")
+
+  # ruleid: H-RB-015
+  opts = Nokogiri::XML::ParseOptions::NOENT
+  # ok: H-RB-015
+  safe_opts = Nokogiri::XML::ParseOptions::NONET
+
+  # ruleid: H-RB-016
+  config.force_ssl = false
+  # ok: H-RB-016
+  config.force_ssl = true
 end

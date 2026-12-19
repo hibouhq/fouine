@@ -2,7 +2,7 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-pub fn test_cases(builder: reqwest::ClientBuilder, validation: &mut Validation, x: u32) {
+pub fn test_cases(builder: reqwest::ClientBuilder, validation: &mut Validation, x: u32, archive: &mut ZipArchive<File>) {
     // ruleid: H-RUST-006
     let _ = builder.danger_accept_invalid_certs(true);
 
@@ -72,4 +72,20 @@ pub fn test_cases(builder: reqwest::ClientBuilder, validation: &mut Validation, 
     env::remove_var("MODE");
     // ok: H-RUST-022
     let _v = std::env::var("MODE");
+
+    let entry = archive.by_index(0).unwrap();
+    // ruleid: H-RUST-023
+    let _out = base.join(entry.name());
+    // ok: H-RUST-023
+    let _safe_out = base.join("fixed.txt");
+
+    // ruleid: H-RUST-024
+    validation.validate_exp = false;
+    // ok: H-RUST-024
+    validation.validate_exp = true;
+
+    // ruleid: H-RUST-025
+    let _cors = cors.send_wildcard();
+    // ruleid: H-RUST-025
+    let _cors2 = cors.allow_any_origin();
 }

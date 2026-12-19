@@ -99,3 +99,31 @@ rules:
         - attr: sqs_encryption_disabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-CFN-008
+    concern: security
+    name: ecr-mutable-image-tags
+    languages: [terraform]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "CloudFormation ECR repository permits mutable image tags. Set ImageTagMutability to IMMUTABLE."
+    match:
+      kinds: [AWS::ECR::Repository]
+      where:
+        - attr: ecr_tag_mutability_mutable
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-009
+    concern: security
+    name: sns-topic-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "CloudFormation SNS topic omits KmsMasterKeyId, leaving messages unencrypted at rest."
+    match:
+      kinds: [AWS::SNS::Topic]
+      where:
+        - attr: sns_encryption_disabled
+          op: eq
+          value: "true"

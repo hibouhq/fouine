@@ -93,3 +93,19 @@ def test_cases(user_input, data, url, xml_path, app):
     tar.extractall("/tmp/out", filter="data")
     # ok: H-PY-027
     tar.extractall("/tmp/out", filter='data')
+
+    # ruleid: H-PY-028
+    jwt.encode({"sub": "a"}, "", algorithm="none")
+    # ruleid: H-PY-028
+    jwt.get_unverified_claims(data)
+    # ok: H-PY-028
+    jwt.encode({"sub": "a"}, "k", algorithm="HS256")
+
+    # ruleid: H-PY-029
+    etree.XMLParser(resolve_entities=True)
+    # ok: H-PY-029
+    etree.XMLParser(resolve_entities=False)
+
+    zf = zipfile.ZipFile("bundle.zip")
+    # ruleid: H-PY-030
+    zf.extractall("/tmp/out")

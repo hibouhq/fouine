@@ -107,3 +107,45 @@ rules:
       - pattern: TypeNameHandling.Auto
       - pattern: TypeNameHandling.Objects
       - pattern: TypeNameHandling.Arrays
+  - id: H-CS-018
+    concern: security
+    name: zip-entry-path-traversal
+    languages: [csharp]
+    severity: ERROR
+    message: Archive entry FullName passed directly to Path.Combine without canonical containment check (Zip-Slip, CWE-22).
+    metadata:
+      cwe: CWE-22
+    patterns:
+      - pattern: Path.Combine($DIR, $ENTRY.FullName)
+      - metavariable-type:
+          metavariable: $ENTRY
+          types: [ZipArchiveEntry, System.IO.Compression.ZipArchiveEntry]
+  - id: H-CS-019
+    concern: security
+    name: jwt-unverified
+    languages: [csharp]
+    severity: ERROR
+    message: JWT validation disables signature requirements (RequireSignedTokens or ValidateIssuerSigningKey false, CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: RequireSignedTokens = false
+      - pattern: ValidateIssuerSigningKey = false
+  - id: H-CS-020
+    concern: security
+    name: xml-document-xmlresolver-enabled
+    languages: [csharp]
+    severity: ERROR
+    message: Assigning XmlUrlResolver enables external entity resolution and risks XXE (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern: XmlResolver = new XmlUrlResolver(...)
+  - id: H-CS-021
+    concern: security
+    name: jwt-lifetime-validation-disabled
+    languages: [csharp]
+    severity: WARNING
+    message: JWT TokenValidationParameters disables token expiration checks via ValidateLifetime = false (CWE-613).
+    metadata:
+      cwe: CWE-613
+    pattern: ValidateLifetime = false

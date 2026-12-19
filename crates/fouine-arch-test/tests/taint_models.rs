@@ -164,3 +164,33 @@ class DbController {
 "#;
     assert_hit_lines(&pack, "DbController.kt", kt_src, "H-KT-001", &[5]);
 }
+
+#[test]
+fn archive_and_decoder_taint_models_flow_and_sanitize() {
+    let pack = CompiledRulePack::builtin_default();
+
+    let java_src = r#"import java.io.File;
+import java.net.URLDecoder;
+import javax.servlet.http.HttpServletRequest;
+class DecodeController {
+    void load(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("f");
+        String decoded = URLDecoder.decode(raw, "UTF-8");
+        new File("/srv/" + decoded);
+        String clean = FilenameUtils.getName(decoded);
+        new File("/srv/" + clean);
+    }
+}
+"#;
+    assert_hit_lines(&pack, "DecodeController.java", java_src, "H-JAVA-003", &[8]);
+
+    let php_src = r#"<?php
+function q($db) {
+    $raw = urldecode($_GET["id"]);
+    mysqli_query($db, "SELECT id FROM users WHERE id = " . $raw);
+    $safe = mysqli_real_escape_string($db, $_GET["id"]);
+    mysqli_query($db, "SELECT id FROM users WHERE id = " . $safe);
+}
+"#;
+    assert_hit_lines(&pack, "q.php", php_src, "H-PHP-001", &[4]);
+}

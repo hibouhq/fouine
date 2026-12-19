@@ -1,6 +1,7 @@
 package demo
 
 import (
+	"archive/tar"
 	"crypto/des"
 	"crypto/md5"
 	"crypto/rand"
@@ -8,11 +9,13 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/http/cgi"
+	// ruleid: H-GO-031
+	_ "net/http/pprof"
 	"os"
 	"syscall"
 )
 
-func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) }) {
+func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) }, tr *tar.Reader) {
 	// ruleid: H-GO-009
 	_, _ = des.NewCipher([]byte("12345678"))
 
@@ -111,5 +114,25 @@ func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) 
 	_ = &http.Cookie{
 		// ok: H-GO-028
 		HttpOnly: true,
+	}
+
+	hdr, _ := tr.Next()
+	// ruleid: H-GO-029
+	_ = filepath.Join(dst, hdr.Name)
+	// ok: H-GO-029
+	_ = filepath.Join(dst, filepath.Base(hdr.Name))
+
+	// ruleid: H-GO-030
+	_ = jwt.UnsafeAllowNoneSignatureType
+	// ruleid: H-GO-030
+	_ = jwt.SigningMethodNone
+
+	_ = &tls.Config{
+		// ruleid: H-GO-032
+		ClientAuth: tls.RequireAnyClientCert,
+	}
+	_ = &tls.Config{
+		// ok: H-GO-032
+		ClientAuth: tls.RequireAndVerifyClientCert,
 	}
 }

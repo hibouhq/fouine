@@ -42,7 +42,7 @@ sanitizers:
 
 propagators:
   - method_names: [strip, lstrip, rstrip, lower, upper, replace, format, join, decode, encode]
-  - call_equals: [str, bytes, os.path.join, json.loads, json.dumps, urllib.parse.unquote]
+  - call_equals: [str, bytes, os.path.join, json.loads, json.dumps, urllib.parse.unquote, urllib.parse.unquote_plus]
     from_arg: 0
   - method_names: [append, extend]
     from_arg: 0
@@ -83,3 +83,5 @@ return_types:
     return_types: [Cursor]
   - call_equals: [requests.Session, httpx.Client]
     return_types: [Session, Client]
+  - call_equals: [zipfile.ZipFile, ZipFile]
+    return_types: [zipfile.ZipFile]

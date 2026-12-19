@@ -99,5 +99,20 @@ export function testCases(code: string, tok: string, html: string) {
   // ok: H-TS-029
   Object.setPrototypeOf(nextImageSafe, null);
 
+  // ruleid: H-TS-030
+  new ApolloServer({ typeDefs, introspection: true });
+  // ok: H-TS-030
+  new ApolloServer({ typeDefs, introspection: false });
+
+  // ruleid: H-TS-031
+  libxmljs.parseXml(code, { noent: true });
+  // ok: H-TS-031
+  libxmljs.parseXml(code, { noent: false });
+
+  // ruleid: H-TS-032
+  res.cookie("sid", code, { httpOnly: false, secure: true });
+  // ok: H-TS-032
+  res.cookie("sid", code, { httpOnly: true, secure: true });
+
   return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r, nextImageBad, nextImageSafe, helmetBad, helmetSafe };
 }
