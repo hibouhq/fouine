@@ -41,5 +41,52 @@
   {"family": "github_actions", "target": "iac/.github/workflows/ci.yml", "rule_id": "H-SH-002", "label": "positive", "critical": true},
   {"family": "github_actions", "target": "iac/.github/workflows/ci.yml", "rule_id": "H-SH-010", "label": "positive", "critical": true},
   {"family": "github_actions", "target": "iac/.github/workflows/safe.yml", "rule_id": "H-SH-002", "label": "safe", "critical": false},
-  {"family": "github_actions", "target": "iac/.github/workflows/safe.yml", "rule_id": "H-SH-010", "label": "safe", "critical": false}
+  {"family": "github_actions", "target": "iac/.github/workflows/safe.yml", "rule_id": "H-SH-010", "label": "safe", "critical": false},
+
+  {"family": "csharp", "target": "csharp/SecurityHoldout.cs", "rule_id": "H-CS-008", "label": "positive", "critical": true},
+  {"family": "csharp", "target": "csharp/SecurityHoldout.cs", "rule_id": "H-CS-009", "label": "positive", "critical": false},
+  {"family": "csharp", "target": "csharp/SecurityHoldout.cs", "rule_id": "H-CS-011", "label": "positive", "critical": true},
+  {"family": "csharp", "target": "csharp/SafeHoldout.cs", "rule_id": "H-CS-008", "label": "safe", "critical": false},
+  {"family": "csharp", "target": "csharp/SafeHoldout.cs", "rule_id": "H-CS-009", "label": "safe", "critical": false},
+  {"family": "csharp", "target": "csharp/SafeHoldout.cs", "rule_id": "H-CS-011", "label": "safe", "critical": false},
+
+  {"family": "php", "target": "php/security_holdout.php", "rule_id": "H-PHP-007", "label": "positive", "critical": true},
+  {"family": "php", "target": "php/security_holdout.php", "rule_id": "H-PHP-008", "label": "positive", "critical": true},
+  {"family": "php", "target": "php/security_holdout.php", "rule_id": "H-PHP-011", "label": "positive", "critical": true},
+  {"family": "php", "target": "php/safe_holdout.php", "rule_id": "H-PHP-007", "label": "safe", "critical": false},
+  {"family": "php", "target": "php/safe_holdout.php", "rule_id": "H-PHP-008", "label": "safe", "critical": false},
+  {"family": "php", "target": "php/safe_holdout.php", "rule_id": "H-PHP-011", "label": "safe", "critical": false},
+
+  {"family": "kotlin", "target": "kotlin/SecurityHoldout.kt", "rule_id": "H-KT-007", "label": "positive", "critical": false},
+  {"family": "kotlin", "target": "kotlin/SecurityHoldout.kt", "rule_id": "H-KT-008", "label": "positive", "critical": true},
+  {"family": "kotlin", "target": "kotlin/SecurityHoldout.kt", "rule_id": "H-KT-010", "label": "positive", "critical": false},
+  {"family": "kotlin", "target": "kotlin/SafeHoldout.kt", "rule_id": "H-KT-007", "label": "safe", "critical": false},
+  {"family": "kotlin", "target": "kotlin/SafeHoldout.kt", "rule_id": "H-KT-008", "label": "safe", "critical": false},
+  {"family": "kotlin", "target": "kotlin/SafeHoldout.kt", "rule_id": "H-KT-010", "label": "safe", "critical": false},
+
+  {"family": "go", "target": "go/security_holdout.go", "rule_id": "H-GO-021", "label": "positive", "critical": false},
+  {"family": "go", "target": "go/security_holdout.go", "rule_id": "H-GO-022", "label": "positive", "critical": false},
+  {"family": "go", "target": "go/security_holdout.go", "rule_id": "H-GO-023", "label": "positive", "critical": false},
+  {"family": "go", "target": "go/safe_holdout.go", "rule_id": "H-GO-021", "label": "safe", "critical": false},
+  {"family": "go", "target": "go/safe_holdout.go", "rule_id": "H-GO-022", "label": "safe", "critical": false},
+  {"family": "go", "target": "go/safe_holdout.go", "rule_id": "H-GO-023", "label": "safe", "critical": false},
+
+  {"family": "python", "target": "python/security_holdout.py", "rule_id": "H-PY-021", "label": "positive", "critical": true},
+  {"family": "python", "target": "python/security_holdout.py", "rule_id": "H-PY-022", "label": "positive", "critical": false},
+  {"family": "python", "target": "python/security_holdout.py", "rule_id": "H-PY-023", "label": "positive", "critical": true},
+  {"family": "python", "target": "python/safe_holdout.py", "rule_id": "H-PY-021", "label": "safe", "critical": false},
+  {"family": "python", "target": "python/safe_holdout.py", "rule_id": "H-PY-022", "label": "safe", "critical": false},
+  {"family": "python", "target": "python/safe_holdout.py", "rule_id": "H-PY-023", "label": "safe", "critical": false},
+
+  {"family": "rust", "target": "rust/security_holdout.rs", "rule_id": "H-RUST-016", "label": "positive", "critical": false},
+  {"family": "rust", "target": "rust/security_holdout.rs", "rule_id": "H-RUST-017", "label": "positive", "critical": false},
+  {"family": "rust", "target": "rust/safe_holdout.rs", "rule_id": "H-RUST-016", "label": "safe", "critical": false},
+  {"family": "rust", "target": "rust/safe_holdout.rs", "rule_id": "H-RUST-017", "label": "safe", "critical": false},
+
+  {"family": "terraform", "target": "iac/terraform/main.tf", "rule_id": "H-TF-016", "label": "positive", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/main.tf", "rule_id": "H-TF-017", "label": "positive", "critical": true},
+  {"family": "terraform", "target": "iac/terraform/main.tf", "rule_id": "H-TF-018", "label": "positive", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/safe.tf", "rule_id": "H-TF-016", "label": "safe", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/safe.tf", "rule_id": "H-TF-017", "label": "safe", "critical": false},
+  {"family": "terraform", "target": "iac/terraform/safe.tf", "rule_id": "H-TF-018", "label": "safe", "critical": false}
 ]

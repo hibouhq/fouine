@@ -1,0 +1,44 @@
+rules:
+  - id: H-KT-007
+    concern: security
+    name: weak-hash
+    languages: [kotlin]
+    severity: WARNING
+    message: Cryptographically weak hash algorithm (MD5/SHA-1) requested from MessageDigest (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - pattern: MessageDigest.getInstance("MD5")
+      - pattern: MessageDigest.getInstance("SHA-1")
+      - pattern: MessageDigest.getInstance("SHA1")
+  - id: H-KT-008
+    concern: security
+    name: runtime-exec
+    languages: [kotlin]
+    severity: ERROR
+    message: Runtime.getRuntime().exec() executes OS commands and risks injection (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern: Runtime.getRuntime().exec($CMD)
+  - id: H-KT-009
+    concern: security
+    name: weak-random
+    languages: [kotlin]
+    severity: WARNING
+    message: Non-cryptographic java.util.Random instantiated; use SecureRandom for security-sensitive values (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern-either:
+      - pattern: java.util.Random(...)
+      - pattern: Random()
+  - id: H-KT-010
+    concern: security
+    name: webview-javascript-enabled
+    languages: [kotlin]
+    severity: WARNING
+    message: WebView enables JavaScript execution, expanding XSS and bridge attack surface (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern-either:
+      - pattern: javaScriptEnabled = true
+      - pattern: setJavaScriptEnabled(true)

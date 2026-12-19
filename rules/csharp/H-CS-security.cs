@@ -1,0 +1,59 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.Serialization.Formatters.Binary;
+using System.Security.Cryptography;
+using System.Xml;
+
+class SecurityCases {
+    void Check(Stream s) {
+        // ruleid: H-CS-008
+        var bf = new BinaryFormatter();
+        _ = bf.Deserialize(s);
+
+        // ruleid: H-CS-009
+        using var md5 = MD5.Create();
+        // ruleid: H-CS-009
+        using var sha1 = SHA1.Create();
+        // ruleid: H-CS-009
+        using var md5p = new MD5CryptoServiceProvider();
+        // ruleid: H-CS-009
+        using var sha1p = new SHA1CryptoServiceProvider();
+        // ok: H-CS-009
+        using var sha256 = SHA256.Create();
+
+        // ruleid: H-CS-010
+        ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, err) => true;
+        // ruleid: H-CS-010
+        var cb = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+        // ok: H-CS-010
+        ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, err) => err == System.Net.Security.SslPolicyErrors.None;
+
+        var settings = new XmlReaderSettings {
+            // ruleid: H-CS-011
+            DtdProcessing = DtdProcessing.Parse
+        };
+        var safeSettings = new XmlReaderSettings {
+            // ok: H-CS-011
+            DtdProcessing = DtdProcessing.Prohibit
+        };
+
+        var psi = new ProcessStartInfo("tool") {
+            // ruleid: H-CS-012
+            UseShellExecute = true
+        };
+        var safePsi = new ProcessStartInfo("tool") {
+            // ok: H-CS-012
+            UseShellExecute = false
+        };
+
+        // ruleid: H-CS-013
+        var r1 = new Random();
+        // ruleid: H-CS-013
+        var r2 = new System.Random(42);
+        // ok: H-CS-013
+        var r3 = RandomNumberGenerator.GetInt32(100);
+    }
+}

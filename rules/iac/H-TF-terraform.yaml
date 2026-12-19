@@ -229,3 +229,45 @@ rules:
         - attr: value
           op: regex
           value: '^"\$\{(var|local)\.[a-zA-Z_][a-zA-Z0-9_-]*\}"$'
+  - kind: GraphRule
+    id: H-TF-016
+    concern: security
+    name: aws-sqs-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "Terraform SQS queue `{id}` disables server-side encryption (CWE-311)."
+    match:
+      kinds: [aws_sqs_queue]
+      where:
+        - attr: sqs_managed_sse_enabled
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-017
+    concern: security
+    name: azure-storage-public-blob
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform Azure storage account `{id}` allows public nested blob access (CWE-284)."
+    match:
+      kinds: [azurerm_storage_account]
+      where:
+        - attr: allow_nested_items_to_be_public
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-TF-018
+    concern: security
+    name: gcp-sql-public-ip
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: WARNING
+    message: "Terraform GCP Cloud SQL instance `{id}` enables a public IPv4 address (CWE-284)."
+    match:
+      kinds: [google_sql_database_instance]
+      where:
+        - attr: ipv4_enabled
+          op: eq
+          value: "true"

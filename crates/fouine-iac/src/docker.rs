@@ -188,6 +188,78 @@ fn sanitize_instruction_args(instr: &str, raw: &str) -> String {
     out.join(" ")
 }
 
+/// Returns true if an `ARG`/`ENV` instruction explicitly disables a well-known TLS
+/// verification toggle (`NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, or
+/// `GIT_SSL_NO_VERIFY=1/true`) without exposing raw values in `ResourceNode` attributes.
+fn has_disabled_tls_toggle(instr: &str, raw: &str) -> bool {
+    if !matches!(instr, "ARG" | "ENV") {
+        return false;
+    }
+    let is_disabled = |key: &str, val: &str| {
+        let v = unquote_docker_token(val.trim());
+        if key.eq_ignore_ascii_case("NODE_TLS_REJECT_UNAUTHORIZED")
+            || key.eq_ignore_ascii_case("PYTHONHTTPSVERIFY")
+        {
+            v == "0" || v.eq_ignore_ascii_case("false")
+        } else if key.eq_ignore_ascii_case("GIT_SSL_NO_VERIFY") {
+            v == "1" || v.eq_ignore_ascii_case("true")
+        } else {
+            false
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if instr == "ENV" && !trimmed.contains('=') {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let key = parts.next().unwrap_or("");
+        return parts.next().is_some_and(|val| is_disabled(key, val));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let k_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &trimmed[k_start..i];
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            let v_start = i;
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && quote == b'"' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            if is_disabled(key, &trimmed[v_start..i]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Strip matching surrounding quotes from a Dockerfile scalar token (e.g. `USER "0"`).
 fn unquote_docker_token(raw: &str) -> &str {
     raw.strip_prefix('"')
@@ -881,6 +953,9 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 attrs.insert("instruction".into(), instr.clone());
                 attrs.insert("args".into(), sanitize_instruction_args(&instr, &raw));
                 attrs.insert("stage".into(), stage_label.clone());
+                if has_disabled_tls_toggle(&instr, &raw) {
+                    attrs.insert("tls_verification_disabled".into(), "true".into());
+                }
                 instr_ordinal += 1;
                 let res_idx = unit.resources.len();
                 unit.resources.push(ResourceNode {
@@ -991,6 +1066,9 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 attrs.insert("instruction".into(), instr.clone());
                 attrs.insert("args".into(), sanitize_instruction_args(&instr, &joined));
                 attrs.insert("stage".into(), stage_label.clone());
+                if has_disabled_tls_toggle(&instr, &joined) {
+                    attrs.insert("tls_verification_disabled".into(), "true".into());
+                }
                 let mut edges = Vec::new();
                 if instr == "COPY"
                     && let Some(from_src) = rest.iter().find_map(|tok| tok.strip_prefix("--from="))

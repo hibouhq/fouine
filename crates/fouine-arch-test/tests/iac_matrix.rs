@@ -473,6 +473,62 @@ fn pairs() -> Vec<(String, Files, Files)> {
             ),
         ),
     ));
+    cases.push((
+        "H-TF-016".into(),
+        one(
+            "main.tf",
+            "resource \"aws_sqs_queue\" \"jobs\" {\n  sqs_managed_sse_enabled = false\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"aws_sqs_queue\" \"jobs\" {\n  sqs_managed_sse_enabled = true\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-017".into(),
+        one(
+            "main.tf",
+            "resource \"azurerm_storage_account\" \"assets\" {\n  allow_nested_items_to_be_public = true\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"azurerm_storage_account\" \"assets\" {\n  allow_nested_items_to_be_public = false\n}\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-TF-018".into(),
+        one(
+            "main.tf",
+            "resource \"google_sql_database_instance\" \"db\" {\n  settings {\n    ip_configuration {\n      ipv4_enabled = true\n    }\n  }\n}\n".into(),
+        ),
+        one(
+            "main.tf",
+            "resource \"google_sql_database_instance\" \"db\" {\n  settings {\n    ip_configuration {\n      ipv4_enabled = false\n    }\n  }\n}\n".into(),
+        ),
+    ));
+    let pinned_docker = |line: &str| {
+        one(
+            "Dockerfile",
+            format!(
+                "FROM alpine:3.20@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nUSER app\n{line}\n"
+            ),
+        )
+    };
+    cases.push((
+        "H-DOCKER-008".into(),
+        pinned_docker("ENV NODE_TLS_REJECT_UNAUTHORIZED=0"),
+        pinned_docker("ENV NODE_TLS_REJECT_UNAUTHORIZED=1"),
+    ));
+    cases.push((
+        "H-DOCKER-009".into(),
+        pinned_docker("RUN sudo apt-get update"),
+        pinned_docker("RUN apt-get update"),
+    ));
+    cases.push((
+        "H-DOCKER-010".into(),
+        pinned_docker("RUN apt-get install -y ca-certificates"),
+        pinned_docker("RUN apt-get install -y --no-install-recommends ca-certificates"),
+    ));
     cases
 }
 

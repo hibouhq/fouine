@@ -1,0 +1,63 @@
+rules:
+  - id: H-CS-008
+    concern: security
+    name: binaryformatter-deserialize
+    languages: [csharp]
+    severity: ERROR
+    message: BinaryFormatter enables unsafe .NET deserialization and remote code execution (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern: new BinaryFormatter()
+  - id: H-CS-009
+    concern: security
+    name: weak-hash
+    languages: [csharp]
+    severity: WARNING
+    message: Cryptographically weak hash algorithm (MD5/SHA-1) instantiated (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - pattern: MD5.Create()
+      - pattern: SHA1.Create()
+      - pattern: new MD5CryptoServiceProvider()
+      - pattern: new SHA1CryptoServiceProvider()
+  - id: H-CS-010
+    concern: security
+    name: tls-skip-verify
+    languages: [csharp]
+    severity: ERROR
+    message: TLS server certificate validation callback bypassed (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: ServicePointManager.ServerCertificateValidationCallback = ($S, $C, $CH, $E) => true
+      - pattern: HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+  - id: H-CS-011
+    concern: security
+    name: xxe-dtd-processing-parse
+    languages: [csharp]
+    severity: ERROR
+    message: XML reader enables DtdProcessing.Parse, exposing applications to XXE attacks (CWE-611).
+    metadata:
+      cwe: CWE-611
+    pattern: DtdProcessing.Parse
+  - id: H-CS-012
+    concern: security
+    name: process-use-shell-execute
+    languages: [csharp]
+    severity: WARNING
+    message: ProcessStartInfo enables UseShellExecute = true, expanding shell injection surface (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern: UseShellExecute = true
+  - id: H-CS-013
+    concern: security
+    name: weak-random
+    languages: [csharp]
+    severity: WARNING
+    message: Non-cryptographic System.Random used; use RandomNumberGenerator for security-sensitive values (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern-either:
+      - pattern: new Random(...)
+      - pattern: new System.Random(...)

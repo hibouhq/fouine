@@ -31,6 +31,9 @@ imported IDs against the same normalization used during import.
 | H-DOCKER-005 | [add-remote-url](../rules/iac/H-DOCKER-dockerfile.yaml) | security | Checkov [`CKV_DOCKER_4`](https://www.checkov.io/5.Policy%20Index/dockerfile.html) · Trivy [`AVD-DS-0005`](https://avd.aquasec.com/misconfig/dockerfile/general/avd-ds-0005/) · KICS [`4b410d24-1cbe-4430-a632-62c9a931cf1c`](https://docs.kics.io/latest/queries/dockerfile-queries/4b410d24-1cbe-4430-a632-62c9a931cf1c/) | Remote HTTP(S) sources only. |
 | H-DOCKER-006 | [chmod-777](../rules/iac/H-DOCKER-dockerfile.yaml) | security | — | Literal mode check. |
 | H-DOCKER-007 | [expose-ssh](../rules/iac/H-DOCKER-dockerfile.yaml) | security | Checkov [`CKV_DOCKER_1`](https://www.checkov.io/5.Policy%20Index/dockerfile.html) · KICS [`5907595b-5b6d-4142-b173-dbb0e73fbff8`](https://docs.kics.io/latest/queries/dockerfile-queries/5907595b-5b6d-4142-b173-dbb0e73fbff8/) | Explicit SSH port. |
+| H-DOCKER-008 | [tls-reject-unauthorized-zero](../rules/iac/H-DOCKER-dockerfile.yaml) | security | — | Explicit `NODE_TLS_REJECT_UNAUTHORIZED=0` in ARG/ENV. |
+| H-DOCKER-009 | [run-uses-sudo](../rules/iac/H-DOCKER-dockerfile.yaml) | maintainability | — | Flags `sudo` inside `RUN`; prefer `USER`. |
+| H-DOCKER-010 | [apt-get-no-install-recommends](../rules/iac/H-DOCKER-dockerfile.yaml) | performance | — | Flags `apt-get install` without `--no-install-recommends`. |
 
 ## Kubernetes
 
@@ -73,6 +76,9 @@ imported IDs against the same normalization used during import.
 | H-TF-013 | [quoted-variable-type](../rules/iac/H-TF-terraform.yaml) | maintainability | — | Quoted primitive constraints. |
 | H-TF-014 | [conflicting-module-iteration](../rules/iac/H-TF-terraform.yaml) | reliability | — | [Module iteration conflict](https://opentofu.org/docs/v1.11/language/meta-arguments/count/). No stable external ID recorded. |
 | H-TF-015 | [redundant-output-interpolation](../rules/iac/H-TF-terraform.yaml) | maintainability | TFLint language plugin [`terraform_deprecated_interpolation`](https://github.com/terraform-linters/tflint-ruleset-terraform/blob/main/docs/rules/terraform_deprecated_interpolation.md) | Simple output references only. Plugin documentation only, binary on hold. |
+| H-TF-016 | [aws-sqs-unencrypted](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `sqs_managed_sse_enabled = false`. |
+| H-TF-017 | [azure-storage-public-blob](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `allow_nested_items_to_be_public = true`. |
+| H-TF-018 | [gcp-sql-public-ip](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `ipv4_enabled = true` on Cloud SQL instance. |
 
 ## Code and diagnostics
 
@@ -93,6 +99,12 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-CS-005 | [unsafe-deserialization](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-006 | [open-redirect](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-007 | [reflected-xss](../rules/csharp/H-CS-taint.yaml) | security | — |
+| H-CS-008 | [binaryformatter-deserialize](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-009 | [weak-hash](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-010 | [tls-skip-verify](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-011 | [xxe-dtd-processing-parse](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-012 | [process-use-shell-execute](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-013 | [weak-random](../rules/csharp/H-CS-security.yaml) | security | — |
 | H-GO-001 | [sql-injection](../rules/go/H-GO-taint.yaml) | security | — |
 | H-GO-002 | [command-injection](../rules/go/H-GO-taint.yaml) | security | — |
 | H-GO-003 | [path-traversal](../rules/go/H-GO-taint.yaml) | security | — |
@@ -151,6 +163,10 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-KT-004 | [ssrf](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-005 | [open-redirect](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-006 | [unsafe-deserialization](../rules/kotlin/H-KT-taint.yaml) | security | — |
+| H-KT-007 | [weak-hash](../rules/kotlin/H-KT-security.yaml) | security | — |
+| H-KT-008 | [runtime-exec](../rules/kotlin/H-KT-security.yaml) | security | — |
+| H-KT-009 | [weak-random](../rules/kotlin/H-KT-security.yaml) | security | — |
+| H-KT-010 | [webview-javascript-enabled](../rules/kotlin/H-KT-security.yaml) | security | — |
 | H-META-001 | [invalid-suppression](../rules/meta/H-META-invalid-suppression.yaml) | unclassified | — |
 | H-PHP-001 | [sql-injection](../rules/php/H-PHP-taint.yaml) | security | — |
 | H-PHP-002 | [command-injection](../rules/php/H-PHP-taint.yaml) | security | — |
@@ -158,6 +174,11 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-PHP-004 | [reflected-xss](../rules/php/H-PHP-taint.yaml) | security | — |
 | H-PHP-005 | [unsafe-deserialization](../rules/php/H-PHP-taint.yaml) | security | — |
 | H-PHP-006 | [code-injection](../rules/php/H-PHP-taint.yaml) | security | — |
+| H-PHP-007 | [unsafe-unserialize](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-008 | [curl-ssl-verify-false](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-009 | [weak-hash](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-010 | [extract-variable-overwrite](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-011 | [dynamic-eval](../rules/php/H-PHP-security.yaml) | security | — |
 | H-PY-001 | [sql-injection](../rules/python/H-PY-taint.yaml) | security | — |
 | H-PY-002 | [command-injection](../rules/python/H-PY-taint.yaml) | security | — |
 | H-PY-003 | [path-traversal](../rules/python/H-PY-taint.yaml) | security | — |

@@ -126,3 +126,55 @@ rules:
         - attr: args
           op: regex
           value: "(?i)(^|\\s)22(/tcp)?(\\s|$)"
+  - kind: GraphRule
+    id: H-DOCKER-008
+    concern: security
+    name: tls-reject-unauthorized-zero
+    languages: [dockerfile]
+    cwe: [CWE-295]
+    severity: ERROR
+    message: "Dockerfile `{name}` disables TLS certificate verification via ARG/ENV toggle (CWE-295)."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: in
+          values: [ARG, ENV]
+        - attr: tls_verification_disabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-DOCKER-009
+    concern: maintainability
+    name: run-uses-sudo
+    languages: [dockerfile]
+    severity: NOTE
+    message: "Dockerfile `{name}` invokes sudo in a RUN instruction; switch USER instead of installing/invoking sudo."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: eq
+          value: RUN
+        - attr: args
+          op: regex
+          value: "(?i)(^|[\\s;&|])sudo\\s+"
+  - kind: GraphRule
+    id: H-DOCKER-010
+    concern: performance
+    name: apt-get-no-install-recommends
+    languages: [dockerfile]
+    severity: NOTE
+    message: "Dockerfile `{name}` runs apt-get install without --no-install-recommends, inflating image size."
+    match:
+      kinds: [DockerInstruction]
+      where:
+        - attr: instruction
+          op: eq
+          value: RUN
+        - attr: args
+          op: regex
+          value: "(?i)apt-get\\s+.*install\\b"
+        - attr: args
+          op: not_contains
+          value: "--no-install-recommends"

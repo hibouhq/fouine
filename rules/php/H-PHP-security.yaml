@@ -1,0 +1,55 @@
+rules:
+  - id: H-PHP-007
+    concern: security
+    name: unsafe-unserialize
+    languages: [php]
+    severity: ERROR
+    message: PHP unserialize() without allowed_classes restriction enables object injection (CWE-502).
+    metadata:
+      cwe: CWE-502
+    patterns:
+      - pattern: unserialize($DATA)
+      - pattern-not: unserialize($DATA, ["allowed_classes" => false])
+      - pattern-not: unserialize($DATA, ['allowed_classes' => false])
+  - id: H-PHP-008
+    concern: security
+    name: curl-ssl-verify-false
+    languages: [php]
+    severity: ERROR
+    message: cURL disables TLS peer certificate verification via CURLOPT_SSL_VERIFYPEER (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYPEER, false)
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYPEER, 0)
+  - id: H-PHP-009
+    concern: security
+    name: weak-hash
+    languages: [php]
+    severity: WARNING
+    message: Cryptographically weak hash function (md5/sha1) called (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - pattern: md5($X)
+      - pattern: sha1($X)
+  - id: H-PHP-010
+    concern: security
+    name: extract-variable-overwrite
+    languages: [php]
+    severity: WARNING
+    message: Calling extract() without EXTR_SKIP can overwrite local variables (CWE-621).
+    metadata:
+      cwe: CWE-621
+    patterns:
+      - pattern: extract($X)
+      - pattern-not: extract($X, EXTR_SKIP)
+  - id: H-PHP-011
+    concern: security
+    name: dynamic-eval
+    languages: [php]
+    severity: ERROR
+    message: Dynamic code execution via eval() exposes code-injection risk (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern: eval($X)
