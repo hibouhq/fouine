@@ -501,17 +501,21 @@ impl LspServerState {
                 parts.push(&[0]);
             }
             let include_kustomize_json = has_kustomization(&self.buffers);
+            let mut iac_inputs = DetMap::new();
             for (p, src) in &self.buffers {
-                if is_iac_path(p)
-                    || (include_kustomize_json && fouine_iac::is_kustomize_input_path(p))
-                {
-                    parts.push(p.as_str().as_bytes());
-                    parts.push(src.as_bytes());
+                if fouine_iac::is_iac_workspace_entry(p, src, include_kustomize_json) {
+                    iac_inputs.insert(p.clone(), src.clone());
                 }
             }
-            ContentDigest::hash("fouine.lsp-iac.v4", &parts)
+            let inv_digest =
+                fouine_iac::IacInvocationKey::from_workspace_files("lsp", &iac_inputs, Vec::new())
+                    .digest();
+            parts.push(inv_digest.as_bytes());
+            ContentDigest::hash("fouine.lsp-iac.v5", &parts)
         };
-        let mut iac_units = if !self.buffers.keys().any(is_iac_path) {
+        let mut iac_units = if !self.buffers.iter().any(|(p, s)| {
+            fouine_iac::is_iac_workspace_entry(p, s, has_kustomization(&self.buffers))
+        }) {
             self.cached_iac = None;
             Vec::new()
         } else if let Some((cached_digest, cached)) = &self.cached_iac
@@ -519,8 +523,14 @@ impl LspServerState {
         {
             cached.clone()
         } else {
-            let mut computed =
-                analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
+            let include_kustomize_json = has_kustomization(&self.buffers);
+            let mut iac_inputs = DetMap::new();
+            for (p, src) in &self.buffers {
+                if fouine_iac::is_iac_workspace_entry(p, src, include_kustomize_json) {
+                    iac_inputs.insert(p.clone(), src.clone());
+                }
+            }
+            let mut computed = analyze_iac_workspace(&iac_inputs, self.config.limits, Some(&known));
             let skipped_refs: Vec<&RepoPath> = self.skipped_inputs.iter().collect();
             fouine_iac::k8s::invalidate_policy_absence_for_inputs(
                 &mut computed,
@@ -1219,12 +1229,20 @@ impl LspServerState {
         };
 
         let mut rows = Vec::new();
+        let mut total_count = 0usize;
+        let mut hidden_blocker_count = 0usize;
+        let mut concern_counts: DetMap<String, usize> = DetMap::new();
         for f in &self.last_findings {
             if let Some(ref pf) = path_filter
                 && &f.path != pf
             {
                 continue;
             }
+            total_count += 1;
+            *concern_counts
+                .entry(f.concern.as_str().to_string())
+                .or_insert(0) += 1;
+            let rule_tags = self.pack.rule_tags(f.rule_id.as_str());
             let category = self.rule_category(f);
             let sev_str = match f.severity {
                 FindingSeverity::Error => "high",
@@ -1232,8 +1250,11 @@ impl LspServerState {
                 FindingSeverity::Note => "low",
             };
             if let Some(ref clauses) = parsed_query
-                && !matches_local_query(clauses, f, category, sev_str)
+                && !matches_local_query(clauses, f, category, sev_str, rule_tags)
             {
+                if f.suppression.is_none() && f.severity == FindingSeverity::Error {
+                    hidden_blocker_count += 1;
+                }
                 continue;
             }
 
@@ -1278,6 +1299,7 @@ impl LspServerState {
                 "type": category,
                 "category": category,
                 "concern": f.concern,
+                "tags": rule_tags,
                 "origin": "local",
                 "provenance": "local",
                 "rule": f.rule_id.as_str(),
@@ -1291,7 +1313,12 @@ impl LspServerState {
                 "webUrl": ""
             }));
         }
-        json!({ "findings": rows })
+        json!({
+            "findings": rows,
+            "totalCount": total_count,
+            "hiddenBlockerCount": hidden_blocker_count,
+            "concernCounts": concern_counts,
+        })
     }
 }
 
@@ -1345,9 +1372,7 @@ fn has_kustomization(buffers: &DetMap<RepoPath, String>) -> bool {
 }
 
 fn is_iac_path(path: &RepoPath) -> bool {
-    fouine_iac::is_dockerfile_path(path)
-        || fouine_iac::is_terraform_path(path)
-        || fouine_iac::is_helm_input_path(path)
+    fouine_iac::is_iac_input_path(path)
 }
 
 fn line_at_0based(src: &str, line_0: u32) -> Option<&str> {
@@ -1579,8 +1604,8 @@ fn parse_local_query(query: &str) -> Result<Vec<Vec<LocalQueryTerm>>, String> {
         let (field, val) = if let Some((k, v)) = body.split_once(':') {
             let key = k.to_ascii_lowercase();
             match key.as_str() {
-                "severity" | "concern" | "type" | "category" | "file" | "path" | "rule" | "cwe"
-                | "status" => {
+                "severity" | "concern" | "tag" | "type" | "category" | "file" | "path" | "rule"
+                | "cwe" | "status" => {
                     if v.is_empty() {
                         return Err(format!("missing value after `{key}:`"));
                     }
@@ -1637,12 +1662,14 @@ fn matches_local_query(
     f: &Finding,
     category: &str,
     sev_str: &str,
+    rule_tags: &[String],
 ) -> bool {
     or_groups.iter().any(|group| {
         group.iter().all(|term| {
             let matched = match term.field.as_deref() {
                 Some("severity") => sev_str == term.value,
                 Some("concern") => f.concern.as_str() == term.value,
+                Some("tag") => rule_tags.iter().any(|t| t == &term.value),
                 Some("type" | "category") => {
                     category == term.value || (term.value == "code" && category == "sast")
                 }

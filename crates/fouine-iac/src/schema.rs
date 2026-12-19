@@ -1,0 +1,550 @@
+#![forbid(unsafe_code)]
+
+use serde_json::Value;
+
+use fouine_core::{ContentDigest, DetMap, DiagnosticCode, FileId, FuelLimits, RepoPath};
+use fouine_ir::{
+    FileSpan, ImportScope, LanguageId, OriginSpan, ResourceNode, SourceSpan, SpanTable, UnitFacts,
+};
+
+fn empty_schema_unit(path: &RepoPath, src: &str) -> UnitFacts {
+    UnitFacts {
+        file_id: FileId::from_path(path),
+        path: path.clone(),
+        language: LanguageId::Kubernetes,
+        content_digest: ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]),
+        declarations: Vec::new(),
+        imports: ImportScope::default(),
+        callables: DetMap::new(),
+        resources: Vec::new(),
+        suppressions: Vec::new(),
+        invalid_suppression_lines: Vec::new(),
+        ast_findings: Vec::new(),
+        spans: SpanTable::default(),
+        skipped: None,
+        boundary_notices: Vec::new(),
+    }
+}
+
+fn origin_for_needle(path: &RepoPath, src: &str, needle: &str) -> OriginSpan {
+    let start = src.find(needle).unwrap_or(0) as u32;
+    let end = start + needle.len() as u32;
+    OriginSpan {
+        template_span: FileSpan {
+            path: path.clone(),
+            span: SourceSpan::new(start, end),
+        },
+        value_origin: None,
+        helper_chain: Vec::new(),
+    }
+}
+
+/// Versioned local CRD schema index mapping `(apiVersion, kind)` to required `spec` fields.
+#[derive(Clone, Debug, Default)]
+pub struct CrdSchemaIndex {
+    required_spec_fields: DetMap<(String, String), Vec<String>>,
+}
+
+impl CrdSchemaIndex {
+    /// Registers any `CustomResourceDefinition` YAML documents found in `src`.
+    pub fn index_crd_yaml(&mut self, src: &str) {
+        if !src.contains("CustomResourceDefinition") {
+            return;
+        }
+        for raw_doc in src.split("\n---") {
+            let trimmed = raw_doc.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_saphyr::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if val.get("kind").and_then(Value::as_str) != Some("CustomResourceDefinition") {
+                continue;
+            }
+            let Some(group) = val.pointer("/spec/group").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(kind) = val.pointer("/spec/names/kind").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(versions) = val.pointer("/spec/versions").and_then(Value::as_array) {
+                for ver in versions {
+                    let Some(ver_name) = ver.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let required: Vec<String> = ver
+                        .pointer("/schema/openAPIV3Schema/properties/spec/required")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let api_version = format!("{group}/{ver_name}");
+                    self.required_spec_fields
+                        .insert((api_version, kind.to_string()), required);
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.required_spec_fields.is_empty()
+    }
+
+    pub fn required_for(&self, api_version: &str, kind: &str) -> Option<&[String]> {
+        self.required_spec_fields
+            .get(&(api_version.to_string(), kind.to_string()))
+            .map(Vec::as_slice)
+    }
+}
+
+/// Validates custom resource nodes in `units` against local CRDs indexed from
+/// `workspace_files`, recording `crd_schema_matched`, `crd_schema_valid`, and
+/// `crd_missing_required`.
+pub fn validate_local_crds(units: &mut [UnitFacts], workspace_files: &DetMap<RepoPath, String>) {
+    let mut index = CrdSchemaIndex::default();
+    for (path, src) in workspace_files {
+        if crate::is_k8s_manifest_path(path) {
+            index.index_crd_yaml(src);
+        }
+    }
+    if index.is_empty() {
+        return;
+    }
+
+    for unit in units.iter_mut() {
+        let has_matching_cr = unit.resources.iter().any(|res| {
+            res.attributes
+                .get("api_version")
+                .is_some_and(|av| index.required_for(av, &res.kind).is_some())
+        });
+        if !has_matching_cr {
+            continue;
+        }
+        let Some(raw_src) = workspace_files.get(&unit.path) else {
+            continue;
+        };
+        let mut cr_specs: DetMap<(String, String, String), Value> = DetMap::new();
+        for raw_doc in raw_src.split("\n---") {
+            let trimmed = raw_doc.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_saphyr::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let (Some(api_v), Some(kind), Some(name)) = (
+                val.get("apiVersion").and_then(Value::as_str),
+                val.get("kind").and_then(Value::as_str),
+                val.pointer("/metadata/name").and_then(Value::as_str),
+            ) {
+                let spec = val
+                    .get("spec")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Default::default()));
+                cr_specs.insert(
+                    (api_v.to_string(), kind.to_string(), name.to_string()),
+                    spec,
+                );
+            }
+        }
+
+        for res in &mut unit.resources {
+            let Some(api_v) = res.attributes.get("api_version").cloned() else {
+                continue;
+            };
+            let Some(required) = index.required_for(&api_v, &res.kind) else {
+                continue;
+            };
+            res.attributes
+                .insert("crd_schema_matched".to_string(), "true".to_string());
+            let spec_obj = cr_specs
+                .get(&(api_v, res.kind.clone(), res.name.clone()))
+                .and_then(Value::as_object);
+            let mut missing = Vec::new();
+            for req_field in required {
+                let present = spec_obj.is_some_and(|m| m.contains_key(req_field));
+                if !present {
+                    missing.push(req_field.clone());
+                }
+            }
+            if missing.is_empty() {
+                res.attributes
+                    .insert("crd_schema_valid".to_string(), "true".to_string());
+            } else {
+                missing.sort();
+                res.attributes
+                    .insert("crd_schema_valid".to_string(), "false".to_string());
+                res.attributes
+                    .insert("crd_missing_required".to_string(), missing.join(","));
+            }
+        }
+    }
+}
+
+/// Detects YAML 1.1 ambiguous unquoted booleans (`yes`, `no`, `on`, `off`, `y`, `n`)
+/// and duplicate mapping keys within the same indentation scope.
+pub fn detect_yaml_ambiguities(src: &str) -> Vec<(u32, String)> {
+    let mut issues = Vec::new();
+    let mut scope_keys: Vec<(usize, DetMap<String, u32>)> = Vec::new();
+
+    for (idx, line) in src.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "---" {
+            scope_keys.clear();
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let (effective_indent, effective_text) =
+            if let Some(after_dash) = trimmed.strip_prefix("- ") {
+                // New sequence item resets nested mapping keys at deeper indentation,
+                // while still checking inline `key: val` entries on the same line.
+                while let Some((top_indent, _)) = scope_keys.last() {
+                    if *top_indent > indent {
+                        scope_keys.pop();
+                    } else {
+                        break;
+                    }
+                }
+                scope_keys.push((indent + 2, DetMap::new()));
+                let inner = after_dash.trim();
+                if inner.contains(':') {
+                    (indent + 2, inner)
+                } else {
+                    continue;
+                }
+            } else {
+                (indent, trimmed)
+            };
+        let Some((raw_key, raw_val)) = effective_text.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || key.contains(' ') {
+            continue;
+        }
+
+        while let Some((top_indent, _)) = scope_keys.last() {
+            if *top_indent > effective_indent {
+                scope_keys.pop();
+            } else {
+                break;
+            }
+        }
+        if scope_keys.last().is_none_or(|(i, _)| *i < effective_indent) {
+            scope_keys.push((effective_indent, DetMap::new()));
+        }
+        if let Some((_, keys)) = scope_keys.last_mut() {
+            if let Some(prev_line) = keys.get(key) {
+                issues.push((
+                    line_no,
+                    format!("Duplicate YAML mapping key '{key}' (first seen at line {prev_line})"),
+                ));
+            } else {
+                keys.insert(key.to_string(), line_no);
+            }
+        }
+
+        let val = raw_val.split('#').next().unwrap_or("").trim();
+        if matches!(
+            val.to_ascii_lowercase().as_str(),
+            "yes" | "no" | "on" | "off" | "y" | "n"
+        ) {
+            issues.push((
+                line_no,
+                format!("Ambiguous unquoted YAML 1.1 boolean '{val}' for key '{key}'"),
+            ));
+        }
+    }
+
+    issues
+}
+
+pub fn is_ansible_path(path: &RepoPath) -> bool {
+    let s = path.as_str();
+    let is_yaml = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
+    if !is_yaml {
+        return false;
+    }
+    (s.contains("roles/") && s.contains("/tasks/"))
+        || s.starts_with("playbooks/")
+        || s.contains("/playbooks/")
+        || path.file_name().starts_with("ansible")
+}
+
+fn load_ansible_role_defaults(
+    task_path: &RepoPath,
+    workspace_files: &DetMap<RepoPath, String>,
+) -> DetMap<String, (String, String)> {
+    let mut defaults = DetMap::new();
+    let s = task_path.as_str();
+    let Some(idx) = s.find("/tasks/") else {
+        return defaults;
+    };
+    let role_root = &s[..idx];
+    for ext in ["yml", "yaml"] {
+        let candidate = format!("{role_root}/defaults/main.{ext}");
+        let Ok(def_path) = RepoPath::new(&candidate) else {
+            continue;
+        };
+        let Some(def_src) = workspace_files.get(&def_path) else {
+            continue;
+        };
+        let Ok(Value::Object(map)) = serde_saphyr::from_str::<Value>(def_src) else {
+            continue;
+        };
+        for (k, v) in map {
+            let val_s = match v {
+                Value::String(s) => s,
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            defaults.insert(k, (val_s, candidate.clone()));
+        }
+    }
+    defaults
+}
+
+fn substitute_jinja_defaults(
+    raw: &str,
+    defaults: &DetMap<String, (String, String)>,
+    used_sources: &mut Vec<String>,
+) -> String {
+    let mut out = raw.to_string();
+    for (k, (v, origin)) in defaults {
+        let pat_tight = format!("{{{{{k}}}}}");
+        let pat_spaced = format!("{{{{ {k} }}}}");
+        if out.contains(&pat_tight) || out.contains(&pat_spaced) {
+            out = out.replace(&pat_tight, v).replace(&pat_spaced, v);
+            used_sources.push(format!("{k}@{origin}"));
+        }
+    }
+    out
+}
+
+/// Analyzes Ansible task/playbook YAML files with role `defaults/main.yml` provenance.
+pub fn analyze_ansible(
+    path: &RepoPath,
+    src: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+) -> UnitFacts {
+    let mut facts = empty_schema_unit(path, src);
+    let defaults = load_ansible_role_defaults(path, workspace_files);
+    let Ok(doc) = serde_saphyr::from_str::<Value>(src) else {
+        facts.boundary_notices.push((
+            DiagnosticCode::InvalidKubernetesYaml.as_str().to_string(),
+            "Cannot parse Ansible YAML".to_string(),
+        ));
+        return facts;
+    };
+
+    let Some(items) = doc.as_array() else {
+        return facts;
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if facts.resources.len() >= limits.max_graph_nodes {
+            facts.boundary_notices.push((
+                DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                format!("Ansible task limit exceeded ({})", limits.max_graph_nodes),
+            ));
+            break;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed-task")
+            .to_string();
+        let mut attrs = DetMap::new();
+        attrs.insert("source_kind".to_string(), "ansible".to_string());
+        let mut prov = Vec::new();
+        if let Some(become_val) = obj.get("become") {
+            let s = match become_val {
+                Value::Bool(b) => b.to_string(),
+                Value::String(s) => substitute_jinja_defaults(s, &defaults, &mut prov),
+                _ => String::new(),
+            };
+            attrs.insert("become".to_string(), s);
+        }
+        for mod_key in [
+            "shell",
+            "command",
+            "ansible.builtin.shell",
+            "ansible.builtin.command",
+        ] {
+            if let Some(cmd) = obj.get(mod_key).and_then(Value::as_str) {
+                let resolved = substitute_jinja_defaults(cmd, &defaults, &mut prov);
+                attrs.insert("module".to_string(), mod_key.to_string());
+                attrs.insert("command".to_string(), resolved);
+            }
+        }
+        if !prov.is_empty() {
+            prov.sort();
+            prov.dedup();
+            attrs.insert("default_provenance".to_string(), prov.join(","));
+        }
+
+        facts.resources.push(ResourceNode {
+            id: format!("ansible:{}:{idx}:{name}", path.as_str()),
+            kind: "AnsibleTask".to_string(),
+            name: name.clone(),
+            namespace: None,
+            deployment_unit: path.parent().map(ToString::to_string),
+            attributes: attrs,
+            attribute_origins: DetMap::new(),
+            labels: DetMap::new(),
+            edges: Vec::new(),
+            origin: Some(origin_for_needle(path, src, &name)),
+        });
+    }
+
+    facts
+}
+
+/// Detects OpenAPI 3.x or Swagger 2.0 API schema documents (YAML or JSON).
+pub fn looks_like_openapi(src: &str) -> bool {
+    if src.contains("apiVersion:") && src.contains("kind:") {
+        return false;
+    }
+    src.contains("openapi: 3.")
+        || src.contains("openapi: \"3.")
+        || src.contains("\"openapi\": \"3.")
+        || src.contains("\"openapi\":\"3.")
+        || src.contains("swagger: \"2.0\"")
+        || src.contains("\"swagger\": \"2.0\"")
+}
+
+/// Analyzes OpenAPI 3.x / Swagger 2.0 documents for global security defaults,
+/// unauthenticated operations, and insecure HTTP server schemes.
+pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) -> UnitFacts {
+    let mut facts = empty_schema_unit(path, src);
+    let doc: Value = if src.trim_start().starts_with('{') {
+        match serde_json::from_str(src) {
+            Ok(v) => v,
+            Err(_) => return facts,
+        }
+    } else {
+        match serde_saphyr::from_str(src) {
+            Ok(v) => v,
+            Err(_) => return facts,
+        }
+    };
+
+    let version = doc
+        .get("openapi")
+        .or_else(|| doc.get("swagger"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let has_global_security = doc
+        .get("security")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let server_scheme = doc
+        .get("servers")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("url"))
+        .and_then(Value::as_str)
+        .map(|u| {
+            if u.starts_with("https://") {
+                "https"
+            } else if u.starts_with("http://") {
+                "http"
+            } else {
+                "relative"
+            }
+        })
+        .unwrap_or("unknown")
+        .to_string();
+
+    let mut spec_attrs = DetMap::new();
+    spec_attrs.insert("source_kind".to_string(), "openapi".to_string());
+    spec_attrs.insert("openapi_version".to_string(), version);
+    spec_attrs.insert(
+        "has_global_security".to_string(),
+        has_global_security.to_string(),
+    );
+    spec_attrs.insert("http_server_scheme".to_string(), server_scheme.clone());
+    facts.resources.push(ResourceNode {
+        id: format!("openapi-spec:{}", path.as_str()),
+        kind: "OpenApiSpec".to_string(),
+        name: path.file_name().to_string(),
+        namespace: None,
+        deployment_unit: path.parent().map(ToString::to_string),
+        attributes: spec_attrs,
+        attribute_origins: DetMap::new(),
+        labels: DetMap::new(),
+        edges: Vec::new(),
+        origin: Some(origin_for_needle(path, src, "paths")),
+    });
+
+    if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
+        for (route, methods_val) in paths {
+            let Some(methods) = methods_val.as_object() else {
+                continue;
+            };
+            for (method, op) in methods {
+                if !matches!(
+                    method.to_ascii_lowercase().as_str(),
+                    "get" | "post" | "put" | "patch" | "delete" | "options" | "head"
+                ) {
+                    continue;
+                }
+                if facts.resources.len() >= limits.max_graph_nodes {
+                    facts.boundary_notices.push((
+                        DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                        format!(
+                            "OpenAPI operation limit exceeded ({})",
+                            limits.max_graph_nodes
+                        ),
+                    ));
+                    return facts;
+                }
+                let authenticated = match op.get("security").and_then(Value::as_array) {
+                    Some(arr) => !arr.is_empty(),
+                    None => has_global_security,
+                };
+                let mut op_attrs = DetMap::new();
+                op_attrs.insert("source_kind".to_string(), "openapi".to_string());
+                op_attrs.insert("route".to_string(), route.clone());
+                op_attrs.insert("method".to_string(), method.to_ascii_uppercase());
+                op_attrs.insert(
+                    "operation_authenticated".to_string(),
+                    authenticated.to_string(),
+                );
+                op_attrs.insert("http_server_scheme".to_string(), server_scheme.clone());
+                let op_name = format!("{} {route}", method.to_ascii_uppercase());
+                facts.resources.push(ResourceNode {
+                    id: format!("openapi-op:{}:{method}:{route}", path.as_str()),
+                    kind: "OpenApiOperation".to_string(),
+                    name: op_name,
+                    namespace: None,
+                    deployment_unit: path.parent().map(ToString::to_string),
+                    attributes: op_attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: Some(origin_for_needle(path, src, route)),
+                });
+            }
+        }
+    }
+
+    facts
+}

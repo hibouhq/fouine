@@ -324,7 +324,10 @@ fn deep_merge_yaml(
     match (base, overlay) {
         (Value::Object(mut bmap), Value::Object(omap)) => {
             for (k, v) in omap {
-                if let Some(existing) = bmap.remove(&k) {
+                // Standard Helm semantics: setting a key to `null` deletes it from the base map.
+                if v.is_null() {
+                    bmap.remove(&k);
+                } else if let Some(existing) = bmap.remove(&k) {
                     bmap.insert(k, deep_merge_yaml(existing, v, remaining_depth - 1)?);
                 } else {
                     bmap.insert(k, v);
@@ -332,7 +335,347 @@ fn deep_merge_yaml(
             }
             Ok(Value::Object(bmap))
         }
+        // Arrays and scalars replace the base value.
         (_, ov) => Ok(ov),
+    }
+}
+
+fn parse_set_scalar(raw: &str) -> Value {
+    match raw {
+        "null" | "~" => Value::Null,
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        other => {
+            if let Ok(n) = other.parse::<i64>() {
+                Value::Number(n.into())
+            } else if let Ok(f) = other.parse::<f64>()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                Value::Number(num)
+            } else {
+                Value::String(other.to_string())
+            }
+        }
+    }
+}
+
+/// Applies ordered Helm `--set` dotted overrides (e.g. `security.privileged=true`, `key=null` to delete).
+pub fn apply_set_overrides(
+    root: &mut Value,
+    overrides: &[(String, String)],
+    max_depth: usize,
+) -> Result<(), SkipReason> {
+    for (dotted_key, raw_val) in overrides {
+        let segs: Vec<&str> = dotted_key.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        if segs.len() > max_depth.max(1) {
+            return Err(SkipReason::ResourceLimit);
+        }
+        if !root.is_object() {
+            *root = Value::Object(Map::new());
+        }
+        let val = parse_set_scalar(raw_val);
+        let mut cur = &mut *root;
+        for seg in &segs[..segs.len() - 1] {
+            let map = cur.as_object_mut().ok_or(SkipReason::ResourceLimit)?;
+            cur = map
+                .entry((*seg).to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !cur.is_object() {
+                *cur = Value::Object(Map::new());
+            }
+        }
+        let leaf = segs[segs.len() - 1];
+        if let Some(map) = cur.as_object_mut() {
+            if val.is_null() {
+                map.remove(leaf);
+            } else {
+                map.insert(leaf.to_string(), val);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Renders an independent Helm release from an ordered list of values files and `--set`
+/// overrides, scoping every resource to `deployment_unit = helm:<chart>:<release>` (`ADR-018`).
+pub fn analyze_helm_release_with_overrides(
+    root: &str,
+    files: &DetMap<RepoPath, String>,
+    release_name: &str,
+    ordered_value_files: &[RepoPath],
+    set_overrides: &[(String, String)],
+    limits: FuelLimits,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> Vec<UnitFacts> {
+    let prefix = if root.is_empty() {
+        String::new()
+    } else {
+        format!("{root}/")
+    };
+    let tpl_prefix = format!("{prefix}templates/");
+    let mut helpers: Vec<(RepoPath, &str)> = Vec::new();
+    let mut templates: Vec<(RepoPath, &str)> = Vec::new();
+    let mut chart_name = root.rsplit('/').next().unwrap_or("chart").to_string();
+
+    for (path, src) in files {
+        let ps = path.as_str();
+        if !prefix.is_empty() && !ps.starts_with(&prefix) {
+            continue;
+        }
+        let rel = ps.strip_prefix(&prefix).unwrap_or(ps);
+        if rel == "Chart.yaml" {
+            if let Ok(val) = serde_saphyr::from_str::<Value>(src)
+                && let Some(n) = val.get("name").and_then(|v| v.as_str())
+            {
+                chart_name = n.to_string();
+            }
+        } else if ps.starts_with(&tpl_prefix) {
+            if ps.ends_with(".tpl") {
+                helpers.push((path.clone(), src.as_str()));
+            } else if ps.ends_with(".yaml") || ps.ends_with(".yml") {
+                templates.push((path.clone(), src.as_str()));
+            }
+        }
+    }
+    if templates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut merged = Value::Object(Map::new());
+    let mut winning_path = RepoPath::new(format!("{prefix}values.yaml"))
+        .unwrap_or_else(|_| RepoPath::new("values.yaml").unwrap());
+    let mut base_path = if let Some(bp) = files
+        .keys()
+        .find(|p| p.as_str() == format!("{prefix}values.yaml"))
+    {
+        if let Ok(v) = serde_saphyr::from_str::<Value>(&files[bp]) {
+            merged = deep_merge_yaml(merged.clone(), v, limits.max_expr_depth).unwrap_or(merged);
+        }
+        winning_path = bp.clone();
+        Some(bp.clone())
+    } else {
+        None
+    };
+
+    for vp in ordered_value_files {
+        if base_path.as_ref() == Some(vp) {
+            continue;
+        }
+        if let Some(src) = files.get(vp) {
+            if let Ok(v) = serde_saphyr::from_str::<Value>(src)
+                && let Ok(next) = deep_merge_yaml(merged.clone(), v, limits.max_expr_depth)
+            {
+                merged = next;
+                winning_path = vp.clone();
+            }
+            if base_path.is_none() {
+                base_path = Some(vp.clone());
+            }
+        }
+    }
+    let _ = apply_set_overrides(&mut merged, set_overrides, limits.max_expr_depth);
+    let merged_yaml = serde_saphyr::to_string(&merged).unwrap_or_default();
+
+    let input = HelmChartInput {
+        chart_name: chart_name.clone(),
+        values_path: winning_path,
+        values_source: &merged_yaml,
+        helpers,
+        templates,
+    };
+    let rendered_docs = render_helm_chart(&input, limits);
+    let dep_unit = format!("helm:{chart_name}:{release_name}");
+    let mut out = Vec::new();
+    for (tpl_path, res) in rendered_docs {
+        if let Ok(prov) = res {
+            let orig_tpl_src = files.get(&tpl_path).map(String::as_str).unwrap_or("");
+            let mut unit = k8s::analyze_k8s_documents(
+                &tpl_path,
+                &prov.rendered,
+                Some(&prov),
+                Some(dep_unit.clone()),
+                known_rule_ids,
+            );
+            unit.suppressions = extract_suppressions(
+                orig_tpl_src,
+                known_rule_ids,
+                SuppressionPolicy::RequireJustification,
+            )
+            .records;
+            unit.language = LanguageId::Helm;
+            out.push(unit);
+        }
+    }
+    k8s::annotate_k8s_cross_resource_facts(&mut out);
+    out
+}
+
+/// Discovers GitOps Flux `HelmRelease` and Argo CD `Application` manifests referencing local
+/// charts and renders each release independently with source attribution back to the GitOps file.
+pub fn analyze_gitops_helm_releases(
+    files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> Vec<UnitFacts> {
+    let mut out = Vec::new();
+    let variant_limit = limits.max_iac_variants.max(1);
+    let mut count = 0usize;
+
+    for (path, src) in files {
+        if !(path.extension().is_some_and(|e| e == "yaml" || e == "yml")) {
+            continue;
+        }
+        if !src.contains("kind: HelmRelease") && !src.contains("kind: Application") {
+            continue;
+        }
+        for raw_doc in src.split("\n---") {
+            let Ok(doc) = serde_saphyr::from_str::<Value>(raw_doc.trim()) else {
+                continue;
+            };
+            let kind = doc.get("kind").and_then(Value::as_str).unwrap_or("");
+            let name = doc
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("release");
+            if count >= variant_limit {
+                break;
+            }
+            if kind == "HelmRelease" {
+                let Some(chart_rel) = doc
+                    .pointer("/spec/chart/spec/chart")
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let chart_root = chart_rel
+                    .trim()
+                    .trim_start_matches("./")
+                    .trim_end_matches('/');
+                if !files
+                    .keys()
+                    .any(|p| p.as_str() == format!("{chart_root}/Chart.yaml"))
+                {
+                    continue;
+                }
+                count += 1;
+                let mut overrides = Vec::new();
+                if let Some(inline_vals) = doc.pointer("/spec/values")
+                    && !inline_vals.is_null()
+                {
+                    flatten_inline_values("", inline_vals, &mut overrides);
+                }
+                let mut units = analyze_helm_release_with_overrides(
+                    chart_root,
+                    files,
+                    &format!("flux:{name}"),
+                    &[],
+                    &overrides,
+                    limits,
+                    known_rule_ids,
+                );
+                for u in &mut units {
+                    for r in &mut u.resources {
+                        r.attributes
+                            .insert("gitops_source".into(), path.as_str().to_string());
+                        r.attributes
+                            .insert("gitops_kind".into(), "HelmRelease".into());
+                    }
+                }
+                out.append(&mut units);
+            } else if kind == "Application" {
+                let Some(chart_rel) = doc.pointer("/spec/source/path").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let chart_root = chart_rel
+                    .trim()
+                    .trim_start_matches("./")
+                    .trim_end_matches('/');
+                if !files
+                    .keys()
+                    .any(|p| p.as_str() == format!("{chart_root}/Chart.yaml"))
+                {
+                    continue;
+                }
+                count += 1;
+                let mut val_paths = Vec::new();
+                if let Some(vfs) = doc
+                    .pointer("/spec/source/helm/valueFiles")
+                    .and_then(Value::as_array)
+                {
+                    for vf in vfs.iter().filter_map(Value::as_str) {
+                        let full = format!("{chart_root}/{}", vf.trim_start_matches("./"));
+                        if let Ok(rp) = RepoPath::new(&full) {
+                            val_paths.push(rp);
+                        }
+                    }
+                }
+                let mut set_overrides = Vec::new();
+                if let Some(inline_vals) = doc
+                    .pointer("/spec/source/helm/values")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_saphyr::from_str::<Value>(s).ok())
+                {
+                    flatten_inline_values("", &inline_vals, &mut set_overrides);
+                }
+                if let Some(params) = doc
+                    .pointer("/spec/source/helm/parameters")
+                    .and_then(Value::as_array)
+                {
+                    for p in params {
+                        if let (Some(k), Some(v)) = (
+                            p.get("name").and_then(Value::as_str),
+                            p.get("value").and_then(Value::as_str),
+                        ) {
+                            set_overrides.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+                let mut units = analyze_helm_release_with_overrides(
+                    chart_root,
+                    files,
+                    &format!("argocd:{name}"),
+                    &val_paths,
+                    &set_overrides,
+                    limits,
+                    known_rule_ids,
+                );
+                for u in &mut units {
+                    for r in &mut u.resources {
+                        r.attributes
+                            .insert("gitops_source".into(), path.as_str().to_string());
+                        r.attributes
+                            .insert("gitops_kind".into(), "Application".into());
+                    }
+                }
+                out.append(&mut units);
+            }
+        }
+    }
+    out
+}
+
+fn flatten_inline_values(prefix: &str, val: &Value, out: &mut Vec<(String, String)>) {
+    if let Value::Object(map) = val {
+        for (k, v) in map {
+            let next = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if v.is_object() {
+                flatten_inline_values(&next, v, out);
+            } else if v.is_null() {
+                out.push((next, "null".into()));
+            } else if let Some(s) = v.as_str() {
+                out.push((next, s.to_string()));
+            } else {
+                out.push((next, v.to_string()));
+            }
+        }
     }
 }
 

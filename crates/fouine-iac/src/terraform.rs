@@ -80,6 +80,7 @@ struct TfModuleCall {
 struct TfModuleInfo {
     var_defaults: DetMap<String, (String, RepoPath, SourceSpan)>,
     locals: DetMap<String, (String, RepoPath, SourceSpan)>,
+    outputs: DetMap<String, (String, RepoPath, SourceSpan)>,
     module_calls: Vec<TfModuleCall>,
     tf_files: Vec<RepoPath>,
 }
@@ -106,6 +107,7 @@ pub fn analyze_terraform_workspace(
                 let info = modules.entry(dir.clone()).or_insert_with(|| TfModuleInfo {
                     var_defaults: DetMap::new(),
                     locals: DetMap::new(),
+                    outputs: DetMap::new(),
                     module_calls: Vec::new(),
                     tf_files: Vec::new(),
                 });
@@ -194,6 +196,35 @@ pub fn analyze_terraform_workspace(
         );
     }
 
+    // Propagate child module outputs (`module.<name>.<out>`) back to callers.
+    let mut output_updates: Vec<(String, String, (String, FileSpan))> = Vec::new();
+    for (dir, info) in &modules {
+        for call in &info.module_calls {
+            if (call.source.starts_with("./") || call.source.starts_with("../"))
+                && let Some(child_dir) = resolve_relative_dir(dir, &call.source)
+                && let Some(child_info) = modules.get(&child_dir)
+            {
+                for (oname, (oval, opath, ospan)) in &child_info.outputs {
+                    let key = format!("module.{}.{oname}", call.module_name);
+                    output_updates.push((
+                        dir.clone(),
+                        key,
+                        (
+                            oval.clone(),
+                            FileSpan {
+                                path: opath.clone(),
+                                span: *ospan,
+                            },
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for (dir, key, val) in output_updates {
+        effective_vars.entry(dir).or_default().insert(key, val);
+    }
+
     // Evaluate resources in every `.tf` file with its resolved module variable environment.
     let mut out_units = Vec::new();
     let mut total_nodes = 0usize;
@@ -245,6 +276,7 @@ pub fn analyze_terraform_workspace(
     }
 
     annotate_terraform_companion_facts(&mut out_units);
+    annotate_terraform_sg_attachments(&mut out_units);
     out_units
 }
 
@@ -381,6 +413,7 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
         raw_bucket: Option<String>,
         resolved_from_var: bool,
         effective: bool,
+        pab_flags: [Option<bool>; 4],
     }
 
     let mut incomplete_modules: DetSet<String> = DetSet::new();
@@ -428,6 +461,24 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
                 let raw_bucket = res.attributes.get("bucket").cloned();
                 let resolved_from_var = res.attribute_origins.contains_key("bucket");
                 let effective = companion_is_effective(kind_idx, &res.attributes);
+                let pab_flags = if kind_idx == 0 {
+                    [
+                        res.attributes
+                            .get("block_public_acls")
+                            .map(|v| v.trim().trim_matches('"') == "true"),
+                        res.attributes
+                            .get("block_public_policy")
+                            .map(|v| v.trim().trim_matches('"') == "true"),
+                        res.attributes
+                            .get("ignore_public_acls")
+                            .map(|v| v.trim().trim_matches('"') == "true"),
+                        res.attributes
+                            .get("restrict_public_buckets")
+                            .map(|v| v.trim().trim_matches('"') == "true"),
+                    ]
+                } else {
+                    [None; 4]
+                };
                 companions_by_mod
                     .entry(dep)
                     .or_default()
@@ -438,6 +489,7 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
                         raw_bucket,
                         resolved_from_var,
                         effective,
+                        pab_flags,
                     });
             }
         }
@@ -456,6 +508,7 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
             }
         }
         let mut matched = vec![[false; 3]; buckets.len()];
+        let mut matched_pab: Vec<Option<[Option<bool>; 4]>> = vec![None; buckets.len()];
         let mut ambiguous_buckets = vec![false; buckets.len()];
         for indices in by_literal.values() {
             if indices.len() > 1 {
@@ -474,6 +527,7 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
                 ref raw_bucket,
                 resolved_from_var,
                 effective,
+                pab_flags,
             } in companions
             {
                 let Some(raw) = raw_bucket.as_deref() else {
@@ -489,6 +543,9 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
                         let bi = indices[0];
                         if effective {
                             matched[bi][kind_idx] = true;
+                        }
+                        if kind_idx == 0 {
+                            matched_pab[bi] = Some(pab_flags);
                         }
                         edges_to_add.push((
                             u_idx,
@@ -544,6 +601,18 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
         let mod_incomplete = incomplete_modules.contains(mod_dir);
         for (bi, b) in buckets.iter().enumerate() {
             let res = &mut units[b.unit_idx].resources[b.res_idx];
+            if let Some(flags) = matched_pab[bi] {
+                for (name, flag) in [
+                    ("s3_block_public_acls", flags[0]),
+                    ("s3_block_public_policy", flags[1]),
+                    ("s3_ignore_public_acls", flags[2]),
+                    ("s3_restrict_public_buckets", flags[3]),
+                ] {
+                    if let Some(v) = flag {
+                        res.attributes.insert(name.into(), v.to_string());
+                    }
+                }
+            }
             for (kind_idx, attr) in TF_ABSENCE_ATTRS.iter().enumerate() {
                 if matched[bi][kind_idx] {
                     res.attributes.insert((*attr).into(), "true".into());
@@ -575,6 +644,324 @@ pub fn annotate_terraform_companion_facts(units: &mut [UnitFacts]) {
         units[u_idx].boundary_notices.sort();
         units[u_idx].boundary_notices.dedup();
     }
+}
+
+/// Links standalone Terraform security group rules (`aws_security_group_rule`,
+/// `aws_vpc_security_group_ingress_rule`, `aws_vpc_security_group_egress_rule`) to
+/// `aws_security_group` nodes within the same module directory (`ADR-021`).
+pub fn annotate_terraform_sg_attachments(units: &mut [UnitFacts]) {
+    let mut sg_index: DetMap<(String, String), (usize, usize)> = DetMap::new();
+    for (u_idx, unit) in units.iter().enumerate() {
+        if unit.language != LanguageId::Terraform {
+            continue;
+        }
+        let mod_dir = unit.path.parent().unwrap_or("root").to_string();
+        for (r_idx, res) in unit.resources.iter().enumerate() {
+            if res.kind == "aws_security_group" {
+                let dep = res
+                    .deployment_unit
+                    .clone()
+                    .unwrap_or_else(|| mod_dir.clone());
+                sg_index.insert((dep, res.name.clone()), (u_idx, r_idx));
+            }
+        }
+    }
+
+    let mut edges_to_add: Vec<(usize, usize, ResourceEdge)> = Vec::new();
+    let mut open_sgs: DetSet<(usize, usize)> = DetSet::new();
+    for (u_idx, unit) in units.iter().enumerate() {
+        if unit.language != LanguageId::Terraform {
+            continue;
+        }
+        let mod_dir = unit.path.parent().unwrap_or("root").to_string();
+        for (r_idx, res) in unit.resources.iter().enumerate() {
+            if !matches!(
+                res.kind.as_str(),
+                "aws_security_group_rule"
+                    | "aws_vpc_security_group_ingress_rule"
+                    | "aws_vpc_security_group_egress_rule"
+            ) {
+                continue;
+            }
+            let Some(sg_ref) = res.attributes.get("security_group_id") else {
+                continue;
+            };
+            let trimmed = sg_ref.trim().trim_matches('"');
+            let inner = trimmed
+                .strip_prefix("${")
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(trimmed);
+            let Some(rest) = inner.strip_prefix("aws_security_group.") else {
+                continue;
+            };
+            let Some((sg_name, attr)) = rest.split_once('.') else {
+                continue;
+            };
+            if attr != "id" {
+                continue;
+            }
+            let dep = res
+                .deployment_unit
+                .clone()
+                .unwrap_or_else(|| mod_dir.clone());
+            if let Some(&(sg_u, sg_r)) = sg_index.get(&(dep, sg_name.to_string())) {
+                edges_to_add.push((
+                    u_idx,
+                    r_idx,
+                    ResourceEdge {
+                        target_kind: "aws_security_group".into(),
+                        target_name: sg_name.to_string(),
+                        target_namespace: None,
+                        relation: "attaches_to_sg".into(),
+                    },
+                ));
+                let is_ingress = res.kind == "aws_vpc_security_group_ingress_rule"
+                    || res
+                        .attributes
+                        .get("type")
+                        .is_some_and(|t| t.trim().trim_matches('"') == "ingress");
+                let is_open_cidr = res
+                    .attributes
+                    .get("effective_cidr")
+                    .or_else(|| res.attributes.get("cidr_ipv6"))
+                    .is_some_and(|c| c.contains("0.0.0.0/0") || c.contains("::/0"));
+                if is_ingress && is_open_cidr {
+                    open_sgs.insert((sg_u, sg_r));
+                }
+            }
+        }
+    }
+    for (u_idx, r_idx, edge) in edges_to_add {
+        let edges = &mut units[u_idx].resources[r_idx].edges;
+        if !edges.contains(&edge) {
+            edges.push(edge);
+        }
+    }
+    for (sg_u, sg_r) in open_sgs {
+        units[sg_u].resources[sg_r]
+            .attributes
+            .insert("has_open_sg_attachment".into(), "true".into());
+    }
+}
+
+/// Returns true if `src` looks like a `terraform show -json` / `tofu show -json` plan document.
+pub fn looks_like_terraform_plan_json(src: &str) -> bool {
+    src.contains("\"format_version\"") && src.contains("\"planned_values\"")
+}
+
+fn collect_sensitive_or_unknown_keys(
+    val: &serde_json::Value,
+    prefix: &str,
+    out: &mut DetSet<String>,
+) {
+    match val {
+        serde_json::Value::Bool(true) => {
+            if prefix.is_empty() {
+                out.insert("*".to_string());
+            } else {
+                out.insert(prefix.to_string());
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_sensitive_or_unknown_keys(v, &next, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let next = if prefix.is_empty() {
+                "*".to_string()
+            } else {
+                format!("{prefix}[]")
+            };
+            for item in arr {
+                collect_sensitive_or_unknown_keys(item, &next, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Offline Terraform / OpenTofu Plan JSON scorer (`ADR-021`, Hibou `ADR-070`).
+/// Keeps plan nodes distinct from HCL source (`source_kind = "terraform_plan_json"`),
+/// redacts every key marked sensitive in `after_sensitive`, and omits keys marked unknown
+/// in `after_unknown` while listing them in `unknown_attributes`.
+pub fn analyze_terraform_plan_json(path: &RepoPath, src: &str, limits: FuelLimits) -> UnitFacts {
+    let mut unit = UnitFacts {
+        file_id: FileId::from_path(path),
+        path: path.clone(),
+        language: LanguageId::Terraform,
+        content_digest: ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]),
+        declarations: Vec::new(),
+        imports: ImportScope::default(),
+        callables: DetMap::new(),
+        resources: Vec::new(),
+        suppressions: Vec::new(),
+        invalid_suppression_lines: Vec::new(),
+        ast_findings: Vec::new(),
+        spans: SpanTable::default(),
+        skipped: None,
+        boundary_notices: Vec::new(),
+    };
+
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(src) else {
+        unit.boundary_notices.push((
+            DiagnosticCode::IncompleteTerraformBlock.as_str().into(),
+            "Cannot parse Terraform plan JSON document".into(),
+        ));
+        return unit;
+    };
+
+    let mut sensitive_by_addr: DetMap<String, DetSet<String>> = DetMap::new();
+    let mut unknown_by_addr: DetMap<String, DetSet<String>> = DetMap::new();
+    if let Some(changes) = doc.get("resource_changes").and_then(|v| v.as_array()) {
+        for ch in changes {
+            let Some(addr) = ch.get("address").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(sens) = ch.pointer("/change/after_sensitive") {
+                let set = sensitive_by_addr.entry(addr.to_string()).or_default();
+                collect_sensitive_or_unknown_keys(sens, "", set);
+            }
+            if let Some(unk) = ch.pointer("/change/after_unknown") {
+                let set = unknown_by_addr.entry(addr.to_string()).or_default();
+                collect_sensitive_or_unknown_keys(unk, "", set);
+            }
+        }
+    }
+
+    let dep_unit = format!("tfplan:{}", path.as_str());
+    struct PlanWalkCtx<'a> {
+        max_depth: usize,
+        max_nodes: usize,
+        dep_unit: &'a str,
+        sens_map: &'a DetMap<String, DetSet<String>>,
+        unk_map: &'a DetMap<String, DetSet<String>>,
+    }
+    fn walk_module(
+        module: &serde_json::Value,
+        depth: usize,
+        ctx: &PlanWalkCtx<'_>,
+        out: &mut UnitFacts,
+    ) {
+        if depth > ctx.max_depth {
+            out.boundary_notices.push((
+                DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                "Terraform plan JSON module depth exceeded max_expr_depth".into(),
+            ));
+            return;
+        }
+        if let Some(resources) = module.get("resources").and_then(|v| v.as_array()) {
+            for r in resources {
+                if out.resources.len() >= ctx.max_nodes {
+                    out.boundary_notices.push((
+                        DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                        "Terraform plan JSON node limit exceeded".into(),
+                    ));
+                    return;
+                }
+                let addr = r
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let rtype = r.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let rname = r.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let provider = r
+                    .get("provider_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let sens = ctx.sens_map.get(addr);
+                let unk = ctx.unk_map.get(addr);
+                let mut attrs = DetMap::new();
+                attrs.insert("source_kind".into(), "terraform_plan_json".into());
+                if !provider.is_empty() {
+                    attrs.insert("provider".into(), provider.to_string());
+                }
+                let mut redacted_any = false;
+                let root_sensitive = sens.is_some_and(|s| s.contains("*"));
+                let root_unknown = unk.is_some_and(|u| u.contains("*"));
+                if let Some(values) = r.get("values").and_then(|v| v.as_object()) {
+                    for (k, v) in values {
+                        let dot_prefix = format!("{k}.");
+                        let arr_prefix = format!("{k}[");
+                        let is_sens = root_sensitive
+                            || sens.is_some_and(|s| {
+                                s.contains(k)
+                                    || s.iter().any(|sk| {
+                                        sk.starts_with(&dot_prefix) || sk.starts_with(&arr_prefix)
+                                    })
+                            });
+                        if is_sens {
+                            redacted_any = true;
+                            continue;
+                        }
+                        if root_unknown
+                            || unk.is_some_and(|u| {
+                                u.contains(k)
+                                    || u.iter().any(|uk| {
+                                        uk.starts_with(&dot_prefix) || uk.starts_with(&arr_prefix)
+                                    })
+                            })
+                        {
+                            continue;
+                        }
+                        let rendered = match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Null => continue,
+                            other => other.to_string(),
+                        };
+                        attrs.insert(k.clone(), rendered);
+                    }
+                }
+                if redacted_any {
+                    attrs.insert("sensitive_redacted".into(), "true".into());
+                }
+                if let Some(u) = unk
+                    && !u.is_empty()
+                {
+                    let list: Vec<&str> = u.iter().map(String::as_str).collect();
+                    attrs.insert("unknown_attributes".into(), list.join(","));
+                }
+                out.resources.push(ResourceNode {
+                    id: addr.to_string(),
+                    kind: rtype.to_string(),
+                    name: rname.to_string(),
+                    namespace: None,
+                    deployment_unit: Some(ctx.dep_unit.to_string()),
+                    attributes: attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: None,
+                });
+            }
+        }
+        if let Some(children) = module.get("child_modules").and_then(|v| v.as_array()) {
+            for child in children {
+                walk_module(child, depth + 1, ctx, out);
+            }
+        }
+    }
+
+    if let Some(root_mod) = doc.pointer("/planned_values/root_module") {
+        let ctx = PlanWalkCtx {
+            max_depth: limits.max_expr_depth,
+            max_nodes: limits.max_graph_nodes,
+            dep_unit: &dep_unit,
+            sens_map: &sensitive_by_addr,
+            unk_map: &unknown_by_addr,
+        };
+        walk_module(root_mod, 0, &ctx, &mut unit);
+    }
+    unit.boundary_notices.sort();
+    unit.boundary_notices.dedup();
+    unit
 }
 
 /// Conservatively removes negative Terraform companion absence facts only for module
@@ -814,7 +1201,7 @@ fn resolve_tf_expr_bounded(
         }
         let lookup_key = if let Some(vname) = cur.strip_prefix("var.") {
             vname.trim().to_string()
-        } else if cur.starts_with("local.") {
+        } else if cur.starts_with("local.") || cur.starts_with("module.") {
             cur.clone()
         } else {
             return Ok(resolved);
@@ -875,6 +1262,18 @@ fn parse_tf_declarations(path: &RepoPath, dir: &str, src: &str, info: &mut TfMod
                     let val = rhs.trim().trim_matches('"').to_string();
                     info.var_defaults
                         .insert(vname.clone(), (val, path.clone(), span));
+                }
+            }
+        } else if block_kind == "output"
+            && let Some(oname) = labels.first()
+        {
+            for line in body.lines() {
+                if let Some((lhs, rhs)) = strip_hcl_inline_comment(line).trim().split_once('=')
+                    && lhs.trim() == "value"
+                {
+                    let val = rhs.trim().trim_matches('"').to_string();
+                    info.outputs
+                        .insert(oname.clone(), (val, path.clone(), span));
                 }
             }
         } else if block_kind == "module"
@@ -1112,6 +1511,17 @@ fn evaluate_tf_resources(
                 }
             }
         }
+        if let Some(prov) = attrs.get("provider").cloned() {
+            attrs.insert("provider_alias".into(), prov.trim_matches('"').to_string());
+        }
+        let instance_mode = if attrs.contains_key("for_each") {
+            "for_each"
+        } else if attrs.contains_key("count") {
+            "count"
+        } else {
+            "single"
+        };
+        attrs.insert("instance_mode".into(), instance_mode.into());
 
         attrs.insert("raw_body".into(), body.to_string());
 

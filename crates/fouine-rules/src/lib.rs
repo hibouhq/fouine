@@ -63,6 +63,8 @@ const RPACK_MAGIC: &[u8; 4] = b"FRPK";
 // Authors may raise it, including to a prerelease of a later engine.
 pub const FRPK_V2_ENGINE_FLOOR: &str = "0.1.0";
 pub const TF_COMPANION_ENGINE_FLOOR: &str = "0.3.0";
+pub const CST_ADVANCED_OPS_ENGINE_FLOOR: &str = "0.3.0";
+pub const DYNAMIC_TAINT_ENGINE_FLOOR: &str = "0.3.0";
 
 fn validate_engine_floor(raw: &str) -> Result<semver::Version, String> {
     let version = semver::Version::parse(raw)
@@ -448,6 +450,11 @@ impl CompiledRulePack {
          -> Result<(), RuleCompileError> {
             for p in preds {
                 if matches!(p.op, AttrOp::Regex | AttrOp::NotRegex) {
+                    reject_backtracking_regex(&p.value).map_err(|msg| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!("unsupported regex in GraphRule `{rule_id}`: {msg}"),
+                    })?;
                     regex::Regex::new(&p.value).map_err(|e| RuleCompileError {
                         code: DiagnosticCode::RuleUnsupportedOp,
                         source: rule_id.to_string(),
@@ -464,6 +471,59 @@ impl CompiledRulePack {
             Ok(())
         };
 
+        fn validate_rule_clause(
+            clause: &RuleClause,
+            rule_id: &str,
+            floor: &mut String,
+        ) -> Result<(), RuleCompileError> {
+            match clause {
+                RuleClause::PatternRegex(pat) => {
+                    reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!("unsupported pattern-regex in rule `{rule_id}`: {msg}"),
+                    })?;
+                    regex::Regex::new(pat).map_err(|e| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!("invalid pattern-regex in rule `{rule_id}`: {e}"),
+                    })?;
+                }
+                RuleClause::MetavariableRegex { regex: pat, .. } => {
+                    *floor = max_engine_version(floor, CST_ADVANCED_OPS_ENGINE_FLOOR);
+                    reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!(
+                            "unsupported metavariable-regex in rule `{rule_id}`: {msg}"
+                        ),
+                    })?;
+                    regex::Regex::new(pat).map_err(|e| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!("invalid metavariable-regex in rule `{rule_id}`: {e}"),
+                    })?;
+                }
+                RuleClause::PatternEither(items) | RuleClause::Patterns(items) => {
+                    for item in items {
+                        validate_rule_clause(item, rule_id, floor)?;
+                    }
+                }
+                RuleClause::MetavariablePattern { clause: inner, .. } => {
+                    *floor = max_engine_version(floor, CST_ADVANCED_OPS_ENGINE_FLOOR);
+                    validate_rule_clause(inner, rule_id, floor)?;
+                }
+                RuleClause::MetavariableComparison { .. } | RuleClause::FocusMetavariable(_) => {
+                    *floor = max_engine_version(floor, CST_ADVANCED_OPS_ENGINE_FLOOR);
+                }
+                RuleClause::Pattern(_)
+                | RuleClause::PatternInside(_)
+                | RuleClause::PatternNot(_)
+                | RuleClause::PatternNotInside(_) => {}
+            }
+            Ok(())
+        }
+
         for rule in &self.rules {
             if rule.languages.contains(&LanguageId::Unknown) {
                 return Err(RuleCompileError {
@@ -471,6 +531,36 @@ impl CompiledRulePack {
                     source: rule.id.as_str().to_string(),
                     message: format!("rule `{}` uses unsupported language `unknown`", rule.id),
                 });
+            }
+            if let Some(ref pat) = rule.regex_pattern {
+                reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: rule.id.as_str().to_string(),
+                    message: format!("unsupported regex_pattern in rule `{}`: {msg}", rule.id),
+                })?;
+                regex::Regex::new(pat).map_err(|e| RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: rule.id.as_str().to_string(),
+                    message: format!("invalid regex_pattern in rule `{}`: {e}", rule.id),
+                })?;
+            }
+            if let Some(ref clause) = rule.rule_clause {
+                validate_rule_clause(clause, rule.id.as_str(), &mut floor)?;
+            }
+            if let Some(ref dt) = rule.dynamic_taint {
+                floor = max_engine_version(&floor, DYNAMIC_TAINT_ENGINE_FLOOR);
+                for src in &dt.sources {
+                    validate_rule_clause(&src.clause, rule.id.as_str(), &mut floor)?;
+                }
+                for prop in &dt.propagators {
+                    validate_rule_clause(prop, rule.id.as_str(), &mut floor)?;
+                }
+                for san in &dt.sanitizers {
+                    validate_rule_clause(&san.clause, rule.id.as_str(), &mut floor)?;
+                }
+                for sink in &dt.sinks {
+                    validate_rule_clause(&sink.clause, rule.id.as_str(), &mut floor)?;
+                }
             }
             if let RuleMode::Graph(Some(ref spec)) = rule.mode {
                 check_predicates(&spec.where_clauses, rule.id.as_str(), &mut floor)?;
@@ -498,11 +588,28 @@ impl CompiledRulePack {
             });
         }
         for sr in &self.secret_rules {
+            reject_backtracking_regex(&sr.pattern).map_err(|msg| RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: sr.id.clone(),
+                message: format!("unsupported regex in secret rule `{}`: {msg}", sr.id),
+            })?;
             regex::Regex::new(&sr.pattern).map_err(|e| RuleCompileError {
                 code: DiagnosticCode::RuleUnsupportedOp,
                 source: sr.id.clone(),
                 message: format!("invalid regex in secret rule `{}`: {e}", sr.id),
             })?;
+            if let Some(ref pp) = sr.path_pattern {
+                reject_backtracking_regex(pp).map_err(|msg| RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: sr.id.clone(),
+                    message: format!("unsupported path_pattern in secret rule `{}`: {msg}", sr.id),
+                })?;
+                regex::Regex::new(pp).map_err(|e| RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: sr.id.clone(),
+                    message: format!("invalid path_pattern in secret rule `{}`: {e}", sr.id),
+                })?;
+            }
         }
         Ok(floor)
     }
@@ -749,6 +856,23 @@ impl CompiledRulePack {
                 })
                 .collect()
         })
+    }
+
+    /// Returns secondary author tags for a compiled rule (`ADR-020 §1.1`).
+    pub fn rule_tags(&self, rule_id: &str) -> &[String] {
+        if let Ok(i) = self.rules.binary_search_by(|r| r.id.as_str().cmp(rule_id)) {
+            return &self.rules[i].tags;
+        }
+        &[]
+    }
+
+    /// Returns a map of rule ID -> secondary author tags for rules that declare tags.
+    pub fn rule_tags_map(&self) -> DetMap<String, Vec<String>> {
+        self.rules
+            .iter()
+            .filter(|r| !r.tags.is_empty())
+            .map(|r| (r.id.as_str().to_string(), r.tags.clone()))
+            .collect()
     }
 
     /// FRPK v2 = magic, big-endian version and exactly one zstd frame.
@@ -1435,6 +1559,8 @@ pub struct CompiledRule {
     pub path_includes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_excludes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1595,6 +1721,11 @@ fn compile_fouine_v1_rule(
         .and_then(|v| v.as_str())
         .map(String::from);
     if let Some(ref pat) = regex_pattern {
+        reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: file_label.into(),
+            message: format!("unsupported regex in rule {id}: {msg}"),
+        })?;
         regex::Regex::new(pat).map_err(|e| RuleCompileError {
             code: DiagnosticCode::RuleUnsupportedOp,
             source: file_label.into(),
@@ -1603,6 +1734,7 @@ fn compile_fouine_v1_rule(
     }
 
     let (path_includes, path_excludes) = extract_rule_paths(val.get("paths"));
+    let tags = extract_rule_tags(file_label, &id, val, concern)?;
 
     Ok(CompiledRule {
         id: RuleId::new(id),
@@ -1620,6 +1752,7 @@ fn compile_fouine_v1_rule(
         fix: val.get("fix").and_then(|v| v.as_str()).map(String::from),
         path_includes,
         path_excludes,
+        tags,
     })
 }
 
@@ -1734,6 +1867,11 @@ fn compile_opengrep_rule(
         .and_then(|v| v.as_str())
         .map(String::from);
     if let Some(ref pat) = regex_pattern {
+        reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: file_label.into(),
+            message: format!("unsupported regex in rule {id}: {msg}"),
+        })?;
         regex::Regex::new(pat).map_err(|e| RuleCompileError {
             code: DiagnosticCode::RuleUnsupportedOp,
             source: file_label.into(),
@@ -1811,6 +1949,7 @@ fn compile_opengrep_rule(
         .unwrap_or(&id)
         .to_string();
     let (path_includes, path_excludes) = extract_rule_paths(val.get("paths"));
+    let tags = extract_rule_tags(file_label, &id, val, concern)?;
 
     Ok(CompiledRule {
         id: RuleId::new(&id),
@@ -1828,6 +1967,7 @@ fn compile_opengrep_rule(
         fix: val.get("fix").and_then(|v| v.as_str()).map(String::from),
         path_includes,
         path_excludes,
+        tags,
     })
 }
 
@@ -2668,6 +2808,11 @@ fn compile_rule_clause(val: &serde_json::Value) -> Result<Option<RuleClause>, Ru
         .and_then(|v| v.as_str())
         .filter(|_| val.get("id").is_none())
     {
+        reject_backtracking_regex(re).map_err(|msg| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: "pattern-regex".into(),
+            message: format!("unsupported pattern-regex: {msg}"),
+        })?;
         regex::Regex::new(re).map_err(|e| RuleCompileError {
             code: DiagnosticCode::RuleUnsupportedOp,
             source: "pattern-regex".into(),
@@ -2702,6 +2847,11 @@ fn compile_rule_clause(val: &serde_json::Value) -> Result<Option<RuleClause>, Ru
                 message: "metavariable-regex requires string `metavariable` and `regex`".into(),
             });
         };
+        reject_backtracking_regex(re).map_err(|msg| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: "metavariable-regex".into(),
+            message: format!("unsupported metavariable regex: {msg}"),
+        })?;
         regex::Regex::new(re).map_err(|e| RuleCompileError {
             code: DiagnosticCode::RuleUnsupportedOp,
             source: "metavariable-regex".into(),
@@ -2943,6 +3093,65 @@ fn rule_classification(
     Ok((concern, Vec::new()))
 }
 
+/// Extracts and validates optional secondary author `tags:` (`ADR-020 §1.1`).
+/// Tags must be lowercase ASCII slugs and may never use reserved engine classification markers.
+fn extract_rule_tags(
+    file: &str,
+    id: &str,
+    rule: &serde_json::Value,
+    concern: Concern,
+) -> Result<Vec<String>, RuleCompileError> {
+    let Some(raw) = rule.get("tags") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| RuleCompileError {
+        code: DiagnosticCode::RuleUnsupportedOp,
+        source: file.into(),
+        message: format!("rule `{id}` `tags` must be a list of lowercase ASCII slugs"),
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: file.into(),
+            message: format!("rule `{id}` `tags` entries must be strings"),
+        })?;
+        let slug = s.trim();
+        let valid_slug = !slug.is_empty()
+            && slug
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+        if !valid_slug {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: file.into(),
+                message: format!(
+                    "rule `{id}` has invalid tag `{slug}` (expected lowercase ASCII slug)"
+                ),
+            });
+        }
+        if matches!(
+            slug,
+            "security" | "secret" | "secrets" | "vulnerability" | "cve" | "cwe"
+        ) && !(concern == Concern::Security && slug == "security")
+        {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: file.into(),
+                message: format!("rule `{id}` cannot declare reserved engine tag `{slug}`"),
+            });
+        }
+        out.push(slug.to_string());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 fn extract_and_validate_cwes(
     file_label: &str,
     rule_id: &str,
@@ -3141,4 +3350,168 @@ pub fn run_search_rules(
     }
     let _ = AhoCorasick::new::<_, &str>([]);
     matches
+}
+
+/// Explicitly rejects PCRE backtracking constructs (lookaround assertions and
+/// numbered backreferences) because Fouine enforces linear-time non-backtracking
+/// regex execution (`ADR-007`).
+pub fn reject_backtracking_regex(pattern: &str) -> Result<(), String> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_char_class = false;
+    let mut char_class_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if !in_char_class && i + 1 < bytes.len() {
+                let next = bytes[i + 1];
+                if (b'1'..=b'9').contains(&next) {
+                    return Err(format!(
+                        "backreference '\\{}' is refused: Fouine enforces linear-time non-backtracking regexes (ADR-007)",
+                        next as char
+                    ));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' && !in_char_class {
+            in_char_class = true;
+            char_class_start = i;
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_char_class {
+            // Leading `]` right after `[` or `[^` is a literal character, not class terminator.
+            let is_literal_first =
+                i == char_class_start + 1 || (i == char_class_start + 2 && bytes[i - 1] == b'^');
+            if !is_literal_first {
+                in_char_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_char_class && b == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b'?' {
+            let third = bytes[i + 2];
+            if third == b'=' || third == b'!' {
+                return Err(format!(
+                    "lookahead '(?{}' is refused: Fouine enforces linear-time non-backtracking regexes (ADR-007)",
+                    third as char
+                ));
+            }
+            if third == b'<'
+                && i + 3 < bytes.len()
+                && (bytes[i + 3] == b'=' || bytes[i + 3] == b'!')
+            {
+                return Err(format!(
+                    "lookbehind '(?<{}' is refused: Fouine enforces linear-time non-backtracking regexes (ADR-007)",
+                    bytes[i + 3] as char
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Configuration for the optional, isolated offline Rego policy hook (`ADR-017`).
+/// Disabled by default with zero runtime overhead.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegoPolicyConfig {
+    pub enabled: bool,
+    pub fuel_limit: u64,
+}
+
+impl Default for RegoPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fuel_limit: 10_000,
+        }
+    }
+}
+
+/// Declarative offline policy entry evaluated through the bounded optional Rego
+/// compatibility hook (`ADR-017`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegoPolicyRule {
+    pub rule_id: RuleId,
+    pub concern: Concern,
+    pub severity: FindingSeverity,
+    pub package: String,
+    pub resource_kind: String,
+    pub required_attr: String,
+    pub expected_value: String,
+    pub message: String,
+}
+
+/// Evaluates optional offline Rego policy rules against `UnitFacts.resources`
+/// with strict fuel accounting and normal ID/suppression/provenance reuse (`ADR-017`).
+/// Returns immediately with zero allocations when `!config.enabled` or `policies.is_empty()`.
+pub fn evaluate_optional_rego(
+    config: &RegoPolicyConfig,
+    policies: &[RegoPolicyRule],
+    units: &[UnitFacts],
+) -> Result<Vec<fouine_taint::Finding>, DiagnosticCode> {
+    if !config.enabled || policies.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut fuel_used = 0u64;
+    let mut findings = Vec::new();
+
+    for unit in units {
+        for res in &unit.resources {
+            for policy in policies {
+                fuel_used = fuel_used.saturating_add(1);
+                if fuel_used > config.fuel_limit {
+                    return Err(DiagnosticCode::ResourceBudgetExceeded);
+                }
+                if res.kind != policy.resource_kind {
+                    continue;
+                }
+                let actual = res.attributes.get(&policy.required_attr);
+                if actual.map(String::as_str) == Some(policy.expected_value.as_str()) {
+                    continue;
+                }
+                let suppression = unit
+                    .suppressions
+                    .iter()
+                    .find(|s| s.rule_ids.iter().any(|rid| rid == &policy.rule_id))
+                    .map(|s| fouine_taint::InSourceSuppression::in_source(s.justification.clone()));
+                // Without raw source text in UnitFacts, emit a valid 1-based anchor
+                // instead of placing raw byte offsets into line-1 columns.
+                let region = fouine_core::SpanRegion {
+                    start_line: 1,
+                    start_column: 1,
+                    end_line: 1,
+                    end_column: 1,
+                };
+                let fp = fouine_taint::compute_match_based_id(
+                    &unit.path,
+                    policy.rule_id.as_str(),
+                    &res.id,
+                    &policy.required_attr,
+                    0,
+                );
+                findings.push(fouine_taint::Finding {
+                    rule_id: policy.rule_id.clone(),
+                    rule_name: format!("rego.{}.{}", policy.package, policy.resource_kind),
+                    concern: policy.concern,
+                    cwe_ids: Vec::new(),
+                    severity: policy.severity,
+                    message: policy.message.clone(),
+                    path: unit.path.clone(),
+                    region,
+                    match_based_id: fp,
+                    flow_hash: None,
+                    code_flow: Vec::new(),
+                    suppression,
+                    dependencies: None,
+                });
+            }
+        }
+    }
+
+    Ok(findings)
 }

@@ -203,10 +203,142 @@ match:
     assert!(CompiledRulePack::from_bytes(&spoofed_frame).is_err());
 
     // Unsupported LanguageId::Unknown must be rejected on write and decode.
-    let mut bad_lang = base_pack;
+    let mut bad_lang = base_pack.clone();
     bad_lang.rules[0].languages = vec![fouine_ir::LanguageId::Unknown];
     assert!(bad_lang.derive_min_engine_version().is_err());
     assert!(bad_lang.to_bytes().is_err());
     let bad_lang_frame = frame(&serde_json::to_vec(&bad_lang).unwrap());
     assert!(CompiledRulePack::from_bytes(&bad_lang_frame).is_err());
+
+    // Invalid CST PatternRegex and LanguageId::Unknown taint model must be rejected.
+    let mut bad_cst = base_pack.clone();
+    bad_cst.rules[0].rule_clause = Some(fouine_rules::RuleClause::MetavariableRegex {
+        metavariable: "$X".into(),
+        regex: "[unclosed".into(),
+    });
+    assert!(bad_cst.derive_min_engine_version().is_err());
+    assert!(bad_cst.to_bytes().is_err());
+
+    let mut bad_model = base_pack;
+    bad_model
+        .taint_models
+        .by_language
+        .insert(fouine_ir::LanguageId::Unknown, Default::default());
+    assert!(bad_model.derive_min_engine_version().is_err());
+    assert!(bad_model.to_bytes().is_err());
+
+    // `protects` GraphJoinSpec raises the floor to 0.3.0.
+    let join_pack = CompiledRulePack::compile_yaml_documents(&[(
+        "join.yaml",
+        r#"apiVersion: fouine.hibou.dev/v1
+kind: GraphRule
+id: local/TF-JOIN-001
+concern: security
+cwe: [CWE-732]
+languages: [terraform]
+match:
+  kinds: [aws_s3_bucket]
+  join:
+    via_edge: protects
+    binding_kinds: [aws_s3_bucket_public_access_block]
+    subject_edge: protects
+    target_edge: protects
+    target_kinds: [aws_s3_bucket]
+"#,
+    )])
+    .unwrap();
+    assert_eq!(join_pack.min_engine_version, "0.3.0");
+    assert_eq!(join_pack.derive_min_engine_version().unwrap(), "0.3.0");
+}
+
+#[test]
+fn cst_and_taint_dsl_operators_raise_engine_floor_and_reject_secret_backtracking() {
+    let base = CompiledRulePack::compile_yaml_documents(&[(
+        "base.yaml",
+        r#"rules:
+  - id: acme/BASE-001
+    name: base-rule
+    concern: security
+    metadata:
+      cwe: ["CWE-79"]
+    languages: [java]
+    severity: ERROR
+    message: test
+    pattern: "foo($X)"
+"#,
+    )])
+    .unwrap();
+    assert_eq!(base.derive_min_engine_version().unwrap(), "0.1.0");
+
+    for clause in [
+        fouine_rules::RuleClause::FocusMetavariable("$X".into()),
+        fouine_rules::RuleClause::MetavariableRegex {
+            metavariable: "$X".into(),
+            regex: "abc+".into(),
+        },
+        fouine_rules::RuleClause::MetavariablePattern {
+            metavariable: "$X".into(),
+            clause: Box::new(fouine_rules::RuleClause::PatternRegex("abc".into())),
+        },
+        fouine_rules::RuleClause::MetavariableComparison {
+            metavariable: "$X".into(),
+            op: fouine_rules::CmpOp::Gt,
+            rhs: "1".into(),
+            base: None,
+            bitand_mask: None,
+        },
+    ] {
+        let mut p = base.clone();
+        p.rules[0].rule_clause = Some(clause);
+        assert_eq!(p.derive_min_engine_version().unwrap(), "0.3.0");
+    }
+
+    // Dynamic taint mode with label/requires stays in DynamicTaintClauses and raises floor to 0.3.0.
+    let taint_pack = CompiledRulePack::compile_yaml_documents(&[(
+        "taint.yaml",
+        r#"rules:
+  - id: acme/TAINT-001
+    name: taint-rule
+    concern: security
+    metadata:
+      cwe: ["CWE-89"]
+    languages: [java]
+    severity: ERROR
+    mode: taint
+    message: test taint
+    pattern-sources:
+      - pattern: "src($X)"
+        label: USER
+    pattern-sinks:
+      - pattern: "sink($X)"
+        requires: USER
+"#,
+    )])
+    .unwrap();
+    assert_eq!(taint_pack.min_engine_version, "0.3.0");
+    assert_eq!(taint_pack.derive_min_engine_version().unwrap(), "0.3.0");
+
+    // Backtracking regex in secret path_pattern is explicitly refused.
+    let mut bad_secret = base;
+    bad_secret
+        .secret_rules
+        .push(fouine_rules::secrets::CompiledSecretRule {
+            id: "acme/SEC-BAD".into(),
+            name: "bad-secret".into(),
+            message: "bad".into(),
+            pattern: "tok_[a-z]+".into(),
+            secret_group: None,
+            path_pattern: Some("foo(?=bar)".into()),
+            min_entropy_milli: 0,
+            min_digits: 0,
+            min_uppercase: 0,
+            min_lowercase: 0,
+            ignore_if_contains: Vec::new(),
+            severity: fouine_taint::FindingSeverity::Error,
+            confidence: "high".into(),
+            keywords: Vec::new(),
+            references: Vec::new(),
+            cwe_id: 798,
+        });
+    assert!(bad_secret.derive_min_engine_version().is_err());
 }

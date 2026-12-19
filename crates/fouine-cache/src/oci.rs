@@ -691,6 +691,129 @@ impl OciRulepackClient {
         })
     }
 
+    /// Pulls a runtime `.rpack` from an OCI v2 registry and enforces a full
+    /// [`PublisherTrustPolicy`] over its [`SignedPackManifest`] annotations without ever
+    /// downloading an attached `FOUINE_TESTS_MEDIA_TYPE` layer (`ADR-019`, Hibou `ADR-071`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pull_rpack_with_policy(
+        &self,
+        base_url: &str,
+        repository: &str,
+        tag_or_digest: &str,
+        expected_sha256: Option<&str>,
+        policy: &PublisherTrustPolicy,
+        min_snapshot_epoch: Option<u64>,
+        cache: &RulepackBlobCache,
+    ) -> Result<PulledRpack, CacheError> {
+        let base = base_url.trim_end_matches('/');
+        let manifest_ref = match expected_sha256 {
+            Some(sha) if tag_or_digest.is_empty() => format!("sha256:{sha}"),
+            _ => tag_or_digest.to_string(),
+        };
+        let (manifest, manifest_sha) = self.fetch_manifest(base, repository, &manifest_ref)?;
+        let layer = manifest
+            .layers
+            .iter()
+            .find(|layer| layer.media_type == FOUINE_RPACK_MEDIA_TYPE)
+            .ok_or_else(|| {
+                CacheError::Http("missing FRPK v2 layer, rebuild and repin the pack".into())
+            })?;
+        if layer.size > MAX_RPACK_BYTES as u64
+            || manifest
+                .layers
+                .iter()
+                .filter(|layer| layer.media_type == FOUINE_RPACK_MEDIA_TYPE)
+                .count()
+                != 1
+        {
+            return Err(CacheError::Http(
+                "oversized or ambiguous runtime layer".into(),
+            ));
+        }
+        let layer_sha = layer
+            .digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| CacheError::Http("OCI layer digest missing sha256: prefix".into()))?
+            .to_ascii_lowercase();
+        if layer_sha.len() != 64 || !layer_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CacheError::PackDigestMismatch);
+        }
+        if let Some(exp) = expected_sha256 {
+            let exp_lower = exp.to_ascii_lowercase();
+            if manifest_sha != exp_lower && layer_sha != exp_lower {
+                return Err(CacheError::PackDigestMismatch);
+            }
+        }
+
+        let req_ann = |key: &str| -> Result<String, CacheError> {
+            manifest
+                .annotations
+                .get(key)
+                .cloned()
+                .ok_or_else(|| CacheError::Http(format!("missing manifest annotation `{key}`")))
+        };
+        let signed = SignedPackManifest {
+            version: req_ann(ANN_VERSION)?,
+            format_version: req_ann(ANN_FORMAT_VERSION)?
+                .parse::<u32>()
+                .map_err(|_| CacheError::Http("invalid manifest format_version".into()))?,
+            min_engine_version: req_ann(ANN_MIN_ENGINE_VERSION)?,
+            runtime_sha256: layer_sha.clone(),
+            tests_sha256: manifest.annotations.get(ANN_TESTS_SHA256).cloned(),
+            publisher: req_ann(ANN_PUBLISHER)?,
+            namespace: req_ann(ANN_NAMESPACE)?,
+            registry: req_ann(ANN_REGISTRY)?,
+            key_id: req_ann(ANN_KEY_ID)?,
+            expires_at: manifest.annotations.get(ANN_EXPIRES_AT).cloned(),
+            snapshot_epoch: req_ann(ANN_SNAPSHOT_EPOCH)?
+                .parse::<u64>()
+                .map_err(|_| CacheError::Http("invalid manifest snapshot_epoch".into()))?,
+            signature: req_ann(ANN_MANIFEST_SIGNATURE)?,
+        };
+
+        let blob_url = format!("{base}/v2/{repository}/blobs/sha256:{layer_sha}");
+        let mut resp = self.oci_get(&blob_url, None)?;
+        let mut rpack_bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take((MAX_RPACK_BYTES + 1) as u64)
+            .read_to_end(&mut rpack_bytes)?;
+        if rpack_bytes.len() > MAX_RPACK_BYTES {
+            return Err(CacheError::Http(format!(
+                "rulepack blob exceeded {MAX_RPACK_BYTES} byte cap"
+            )));
+        }
+        if rpack_bytes.len() as u64 != layer.size || sha256_hex(&rpack_bytes) != layer_sha {
+            return Err(CacheError::PackDigestMismatch);
+        }
+
+        verify_signed_pack_manifest(
+            &signed,
+            &rpack_bytes,
+            None,
+            false,
+            policy,
+            min_snapshot_epoch,
+        )?;
+
+        let (blob_path, _) = cache.put_blob(&rpack_bytes)?;
+        let _ = cache.record_ref_alias(&format!("sha256:{manifest_sha}"), &layer_sha);
+        if !tag_or_digest.is_empty() {
+            let _ =
+                cache.record_ref_alias(&format!("{base}/{repository}:{tag_or_digest}"), &layer_sha);
+        }
+
+        Ok(PulledRpack {
+            blob_path,
+            rpack_bytes,
+            manifest_sha256: manifest_sha,
+            layer_sha256: layer_sha,
+            version: Some(signed.version),
+            min_engine_version: Some(signed.min_engine_version),
+            format_version: Some(signed.format_version),
+        })
+    }
+
     /// Pushes a compiled `.rpack` blob + annotated OCI manifest at `<repo>:<version>` AND
     /// updates `<repo>:index` OCI Image Index (`fouine rules push`, `ADR-014 §4.1`).
     #[allow(clippy::too_many_arguments)]
@@ -771,6 +894,71 @@ impl OciRulepackClient {
             digest: format!("sha256:{manifest_sha}"),
             size: manifest_bytes.len() as u64,
             annotations,
+        });
+        let index_bytes = serde_json::to_vec(&index)?;
+        let _ = self.oci_put(&index_url, OCI_INDEX_MEDIA_TYPE, &index_bytes);
+
+        Ok(manifest_sha)
+    }
+
+    /// Pushes a FRPK v2 runtime pack plus an optional isolated `FOUINE_TESTS_MEDIA_TYPE` layer
+    /// bound together by a [`SignedPackManifest`] (`ADR-019`, Hibou `ADR-071`).
+    pub fn push_signed_rpack(
+        &self,
+        base_url: &str,
+        repository: &str,
+        version: &str,
+        manifest: &SignedPackManifest,
+        runtime_bytes: &[u8],
+        tests_bytes: Option<&[u8]>,
+    ) -> Result<String, CacheError> {
+        let base = base_url.trim_end_matches('/');
+        let cfg_bytes = serde_json::to_vec(manifest)?;
+        let cfg_sha = sha256_hex(&cfg_bytes);
+        self.upload_blob(base, repository, &cfg_sha, &cfg_bytes)?;
+
+        let rt_sha = sha256_hex(runtime_bytes);
+        if rt_sha != manifest.runtime_sha256 {
+            return Err(CacheError::PackDigestMismatch);
+        }
+        self.upload_blob(base, repository, &rt_sha, runtime_bytes)?;
+
+        let tests_size = if let Some(tb) = tests_bytes {
+            let t_sha = sha256_hex(tb);
+            if manifest.tests_sha256.as_deref() != Some(t_sha.as_str()) {
+                return Err(CacheError::PackDigestMismatch);
+            }
+            self.upload_blob(base, repository, &t_sha, tb)?;
+            Some(tb.len() as u64)
+        } else {
+            None
+        };
+
+        let oci_manifest = manifest.to_oci_manifest(runtime_bytes.len() as u64, tests_size);
+        let manifest_bytes = serde_json::to_vec(&oci_manifest)?;
+        let manifest_sha = sha256_hex(&manifest_bytes);
+        let manifest_url = format!("{base}/v2/{repository}/manifests/{version}");
+        let _ = self.oci_put(&manifest_url, OCI_MANIFEST_MEDIA_TYPE, &manifest_bytes)?;
+
+        // Best-effort update of `<repo>:index`.
+        let index_url = format!("{base}/v2/{repository}/manifests/index");
+        let mut index = self
+            .oci_get(&index_url, Some(OCI_INDEX_MEDIA_TYPE))
+            .ok()
+            .and_then(|mut r| r.body_mut().read_json::<OciImageIndex>().ok())
+            .unwrap_or_else(|| OciImageIndex {
+                schema_version: 2,
+                media_type: OCI_INDEX_MEDIA_TYPE.into(),
+                manifests: Vec::new(),
+            });
+        index
+            .manifests
+            .retain(|m| m.annotations.get(ANN_VERSION).map(String::as_str) != Some(version));
+        index.manifests.push(OciDescriptor {
+            media_type: OCI_MANIFEST_MEDIA_TYPE.into(),
+            digest: format!("sha256:{manifest_sha}"),
+            size: manifest_bytes.len() as u64,
+            annotations: oci_manifest.annotations,
         });
         let index_bytes = serde_json::to_vec(&index)?;
         let _ = self.oci_put(&index_url, OCI_INDEX_MEDIA_TYPE, &index_bytes);
@@ -1086,7 +1274,8 @@ pub struct TrustedSigningKey {
     pub revoked: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublisherTrustPolicy {
     pub allowed_registries: fouine_core::DetSet<String>,
     pub publisher_keys: DetMap<String, Vec<TrustedSigningKey>>,
@@ -1211,6 +1400,163 @@ pub fn import_offline_rpack_bundle(
     );
     cache.record_ref_alias(&alias, &sha)?;
     Ok(blob_path)
+}
+
+/// Metadata-only entry in a signed, compressed rulepack catalog snapshot (`ADR-071 §1`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPackEntry {
+    pub namespace: String,
+    pub name: String,
+    pub version: String,
+    pub oci_ref: String,
+    pub manifest_sha256: String,
+    pub min_engine_version: String,
+    pub license: String,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub concerns: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub rule_count: usize,
+}
+
+const MAX_CATALOG_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+/// Signed, zstd-compressed metadata-only catalog snapshot enabling offline `fouine rules search`
+/// with zero recurring backend cost (`ADR-071 §1`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulepackCatalogSnapshot {
+    pub snapshot_epoch: u64,
+    pub published_at: String,
+    pub expires_at: String,
+    pub key_id: String,
+    pub entries: Vec<CatalogPackEntry>,
+    pub signature: String,
+}
+
+impl RulepackCatalogSnapshot {
+    pub fn canonical_signing_payload(&self) -> Vec<u8> {
+        let mut copy = self.clone();
+        copy.signature.clear();
+        let mut buf = Vec::from(&b"fouine.catalog-snapshot.v1\0"[..]);
+        if let Ok(json) = serde_json::to_vec(&copy) {
+            buf.extend_from_slice(&json);
+        }
+        buf
+    }
+
+    pub fn sign(&mut self, signing_key: &SigningKey) {
+        let payload = self.canonical_signing_payload();
+        self.signature = sign_rpack_bytes(&payload, signing_key);
+    }
+
+    pub fn verify(
+        &self,
+        verifying_key: &VerifyingKey,
+        reference_date: &str,
+        min_epoch: Option<u64>,
+    ) -> Result<(), CacheError> {
+        if let Some(min_ep) = min_epoch
+            && self.snapshot_epoch < min_ep
+        {
+            return Err(CacheError::Http(format!(
+                "catalog snapshot replay rejected: epoch {} < minimum {min_ep}",
+                self.snapshot_epoch
+            )));
+        }
+        if !self.expires_at.is_empty() && self.expires_at.as_str() < reference_date {
+            return Err(CacheError::Http(format!(
+                "catalog snapshot expired on {} (reference date {reference_date})",
+                self.expires_at
+            )));
+        }
+        let payload = self.canonical_signing_payload();
+        verify_rpack_signature(&payload, &self.signature, verifying_key)
+    }
+
+    pub fn to_zst_bytes(&self) -> Result<Vec<u8>, CacheError> {
+        let json = serde_json::to_vec(self)?;
+        zstd::encode_all(json.as_slice(), 3).map_err(|e| CacheError::Http(e.to_string()))
+    }
+
+    pub fn from_zst_bytes(bytes: &[u8]) -> Result<Self, CacheError> {
+        let mut decoder = zstd::Decoder::new(bytes).map_err(|e| CacheError::Http(e.to_string()))?;
+        let mut out = Vec::new();
+        decoder
+            .by_ref()
+            .take((MAX_CATALOG_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut out)?;
+        if out.len() > MAX_CATALOG_JSON_BYTES {
+            return Err(CacheError::Http(
+                "catalog snapshot exceeded size cap".into(),
+            ));
+        }
+        Ok(serde_json::from_slice(&out)?)
+    }
+
+    /// Case-insensitive offline search over catalog entries.
+    pub fn search(
+        &self,
+        query: &str,
+        language: Option<&str>,
+        concern: Option<&str>,
+    ) -> Vec<&CatalogPackEntry> {
+        let q = query.trim().to_ascii_lowercase();
+        let lang = language.map(str::to_ascii_lowercase);
+        let con = concern.map(str::to_ascii_lowercase);
+        self.entries
+            .iter()
+            .filter(|e| {
+                if !q.is_empty() {
+                    let hay = format!("{}/{} {} {}", e.namespace, e.name, e.description, e.oci_ref)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&q) {
+                        return false;
+                    }
+                }
+                if let Some(ref l) = lang
+                    && !e.languages.iter().any(|x| x.eq_ignore_ascii_case(l))
+                {
+                    return false;
+                }
+                if let Some(ref c) = con
+                    && !e.concerns.iter().any(|x| x.eq_ignore_ascii_case(c))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Quota-exhaustion / offline fallback selector: verifies `candidate` when present and valid,
+    /// otherwise falls back to `last_trusted` while still enforcing policy/signature/expiry.
+    pub fn select_trusted_snapshot(
+        candidate: Option<&[u8]>,
+        last_trusted: Option<&[u8]>,
+        verifying_key: &VerifyingKey,
+        reference_date: &str,
+        min_epoch: Option<u64>,
+    ) -> Result<Self, CacheError> {
+        if let Some(raw) = candidate
+            && let Ok(snap) = Self::from_zst_bytes(raw)
+            && snap
+                .verify(verifying_key, reference_date, min_epoch)
+                .is_ok()
+        {
+            return Ok(snap);
+        }
+        let fallback = last_trusted.ok_or_else(|| {
+            CacheError::Http("no valid trusted catalog snapshot available".into())
+        })?;
+        let snap = Self::from_zst_bytes(fallback)?;
+        snap.verify(verifying_key, reference_date, min_epoch)?;
+        Ok(snap)
+    }
 }
 
 #[cfg(test)]

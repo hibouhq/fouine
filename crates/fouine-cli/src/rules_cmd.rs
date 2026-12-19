@@ -472,6 +472,139 @@ pub fn cmd_rules_push(
     Ok(())
 }
 
+/// Signed dual-artifact push binding runtime `.rpack` + optional isolated test archive
+/// into a [`fouine_cache::oci::SignedPackManifest`] (`ADR-019`, Hibou `ADR-071`).
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_rules_push_signed(
+    oci_ref_raw: &str,
+    rpack_path: &Path,
+    tests_path: Option<&Path>,
+    publisher: &str,
+    namespace: Option<&str>,
+    key_id: &str,
+    snapshot_epoch: u64,
+    expires_at: Option<&str>,
+    signing_key_hex: &str,
+    token: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = fouine_cache::oci::read_rpack(rpack_path)?;
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
+    let parsed = OciPackRef::parse(oci_ref_raw)?;
+    let version = parsed
+        .tag
+        .clone()
+        .unwrap_or_else(|| pack.bundle_version.clone());
+    let sk = parse_signing_key_hex(signing_key_hex)?;
+    let tests_bytes = match tests_path {
+        Some(p) => Some(fs::read(p)?),
+        None => None,
+    };
+    let ns = namespace
+        .map(String::from)
+        .or_else(|| parsed.expected_namespace(None))
+        .unwrap_or_else(|| publisher.to_string());
+    let manifest = fouine_cache::oci::build_signed_pack_manifest(
+        &version,
+        pack.format_version,
+        &pack.min_engine_version,
+        &bytes,
+        tests_bytes.as_deref(),
+        publisher,
+        &ns,
+        &parsed.host,
+        key_id,
+        expires_at,
+        snapshot_epoch,
+        &sk,
+    );
+    let client = OciRulepackClient::new(token);
+    let manifest_sha = client.push_signed_rpack(
+        &parsed.base_url(),
+        &parsed.repository,
+        &version,
+        &manifest,
+        &bytes,
+        tests_bytes.as_deref(),
+    )?;
+    println!(
+        "pushed signed {}:{version}@sha256:{manifest_sha} ({} rules, {} bytes)",
+        parsed
+            .display_ref()
+            .split(':')
+            .next()
+            .unwrap_or(oci_ref_raw),
+        pack.rules.len(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+/// Policy-verified rulepack pull enforcing `PublisherTrustPolicy` and anti-replay epoch.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_rules_pull_with_policy(
+    workspace_root: &Path,
+    config_path: Option<&Path>,
+    rpack_cache_dir: Option<&Path>,
+    explicit_ref: Option<&str>,
+    trust_policy_path: &Path,
+    min_snapshot_epoch: Option<u64>,
+    default_reference_date: &str,
+    token: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw_policy = fs::read_to_string(trust_policy_path)?;
+    let mut policy: fouine_cache::oci::PublisherTrustPolicy = serde_json::from_str(&raw_policy)?;
+    if policy.reference_date.trim().is_empty() {
+        policy.reference_date = default_reference_date.to_string();
+    }
+    let cache = rulepack_cache(rpack_cache_dir);
+    let client = OciRulepackClient::new(token);
+
+    let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(r) = explicit_ref {
+        targets.push((r.to_string(), None));
+    } else if let Some(loaded) = load_repo_config(workspace_root, config_path)? {
+        if let DefaultRulesSpec::Pinned(pin) = loaded.config.rules.default {
+            targets.push((pin, None));
+        }
+        for p in loaded.config.rules.packs {
+            targets.push((p.pack_ref, p.as_alias));
+        }
+    }
+    if targets.is_empty() {
+        println!(
+            "fouine rules pull: no external OCI rulepacks pinned in .fouine.yaml (using embedded default.rpack)"
+        );
+        return Ok(());
+    }
+    for (raw_ref, as_alias) in targets {
+        let parsed = OciPackRef::parse(&raw_ref)?;
+        let tag_or_dig = parsed.tag.as_deref().unwrap_or("");
+        let pulled = client.pull_rpack_with_policy(
+            &parsed.base_url(),
+            &parsed.repository,
+            tag_or_dig,
+            parsed.sha256.as_deref(),
+            &policy,
+            min_snapshot_epoch,
+            &cache,
+        )?;
+        let pack = CompiledRulePack::from_bytes_for_engine(
+            &pulled.rpack_bytes,
+            fouine_core::ENGINE_VERSION,
+        )?;
+        let expected_ns = parsed.expected_namespace(as_alias.as_deref());
+        validate_pack_namespaces(&pack, expected_ns.as_deref())?;
+        println!(
+            "pulled verified {} -> {} ({} rules, sha256:{})",
+            parsed.display_ref(),
+            pulled.blob_path.display(),
+            pack.rules.len(),
+            pulled.manifest_sha256
+        );
+    }
+    Ok(())
+}
+
 /// `fouine rules pull` — fetches & verifies all rulepacks pinned in `.fouine.yaml` (`ADR-014 §4.4`).
 pub fn cmd_rules_pull(
     workspace_root: &Path,
@@ -1055,5 +1188,95 @@ pub fn cmd_rules_import_kingfisher(
             "output": output.display().to_string(),
         })
     );
+    Ok(())
+}
+
+/// Scaffolds a minimal external author rulepack directory (`ADR-019 §2`, `ADR-071 §2`).
+pub fn cmd_rules_init(
+    dir: &Path,
+    name: &str,
+    license: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ns = name
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom");
+    fs::create_dir_all(dir)?;
+    let manifest = format!("name: {name}\nversion: 0.1.0\nlicense: {license}\n");
+    let sample_rule = format!(
+        r#"apiVersion: fouine.hibou.dev/v1
+kind: GraphRule
+id: {ns}/EXAMPLE-001
+name: example-privileged-container
+concern: security
+cwe: [CWE-250]
+languages: [kubernetes]
+severity: WARNING
+message: "Container `{{name}}` runs privileged"
+match:
+  kinds: [K8sContainer]
+  where:
+    - attr: privileged
+      op: eq
+      value: "true"
+"#
+    );
+    let sample_fixture = format!(
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo\nspec:\n  containers:\n  - name: bad\n    image: app:1\n    securityContext:\n      # ruleid: {ns}/EXAMPLE-001\n      privileged: true\n  - name: good\n    image: app:1\n    securityContext:\n      # ok: {ns}/EXAMPLE-001\n      privileged: false\n"
+    );
+    let readme = format!(
+        "# {name}\n\nExternal Fouine rulepack licensed under `{license}`.\n\n- `fouine rules verify .`\n- `fouine rules compile . -o pack.rpack`\n"
+    );
+    fs::write(dir.join("pack.yaml"), manifest)?;
+    fs::write(dir.join("example.yaml"), sample_rule)?;
+    fs::write(dir.join("example.k8s.yaml"), sample_fixture)?;
+    fs::write(dir.join("README.md"), readme)?;
+    println!(
+        "initialized external rulepack `{name}` in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Searches a local compressed or JSON metadata-only catalog snapshot offline (`ADR-071 §1`).
+pub fn cmd_rules_search(
+    query: &str,
+    catalog_path: &Path,
+    language: Option<&str>,
+    concern: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_CATALOG_FILE_BYTES: usize = 8 * 1024 * 1024;
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    fs::File::open(catalog_path)?
+        .take((MAX_CATALOG_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_CATALOG_FILE_BYTES {
+        return Err(format!(
+            "catalog snapshot {} exceeds {MAX_CATALOG_FILE_BYTES}-byte cap",
+            catalog_path.display()
+        )
+        .into());
+    }
+    let snap = if catalog_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+    {
+        fouine_cache::oci::RulepackCatalogSnapshot::from_zst_bytes(&raw)?
+    } else {
+        serde_json::from_slice(&raw)?
+    };
+    let matches = snap.search(query, language, concern);
+    if matches.is_empty() {
+        println!("no matching rulepacks in {}", catalog_path.display());
+        return Ok(());
+    }
+    for e in matches {
+        println!(
+            "{}/{}@{} ({}) | {} rules | {}",
+            e.namespace, e.name, e.version, e.license, e.rule_count, e.oci_ref
+        );
+    }
     Ok(())
 }

@@ -133,6 +133,9 @@ fn extract_k8s_resource(
         .map(String::from);
 
     let mut attributes = DetMap::new();
+    if let Some(api_v) = val.get("apiVersion").and_then(|v| v.as_str()) {
+        attributes.insert("api_version".to_string(), api_v.to_string());
+    }
     let mut labels = DetMap::new();
     let mut edges = Vec::new();
 
@@ -240,7 +243,29 @@ fn extract_k8s_resource(
                 .get("securityContext")
                 .and_then(|sc| sc.get("runAsUser"))
                 .and_then(Value::as_u64);
+            let pod_gid = ps
+                .get("securityContext")
+                .and_then(|sc| sc.get("runAsGroup"))
+                .and_then(Value::as_u64);
+            let pod_seccomp = ps
+                .get("securityContext")
+                .and_then(|sc| sc.get("seccompProfile"))
+                .and_then(|sp| sp.get("type"))
+                .and_then(Value::as_str);
+            let pod_os = ps
+                .get("os")
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str);
+            if let Some(os_name) = pod_os {
+                attributes.insert("pod_os".into(), os_name.to_string());
+            }
+            let has_host_path = volume_types.iter().any(|vt| vt == "hostPath");
             for container_list_key in ["containers", "initContainers", "ephemeralContainers"] {
+                let role = match container_list_key {
+                    "initContainers" => "init",
+                    "ephemeralContainers" => "ephemeral",
+                    _ => "app",
+                };
                 if let Some(containers) = ps.get(container_list_key).and_then(|c| c.as_array()) {
                     for container in containers {
                         let cname = container
@@ -252,6 +277,10 @@ fn extract_k8s_resource(
                         let mut c_origins = DetMap::new();
                         c_attrs.insert("workload_kind".into(), kind.to_string());
                         c_attrs.insert("workload_name".into(), name.clone());
+                        c_attrs.insert("container_role".into(), role.to_string());
+                        if let Some(os_name) = pod_os {
+                            c_attrs.insert("pod_os".into(), os_name.to_string());
+                        }
 
                         let is_priv = sc
                             .and_then(|s| s.get("privileged"))
@@ -358,6 +387,73 @@ fn extract_k8s_resource(
                             c_attrs.insert("capabilities_drop".into(), caps_drop.join(","));
                         }
 
+                        if let Some(gid) = sc
+                            .and_then(|s| s.get("runAsGroup"))
+                            .and_then(Value::as_u64)
+                            .or(pod_gid)
+                        {
+                            c_attrs.insert("runAsGroup".into(), gid.to_string());
+                        }
+                        let seccomp_type = sc
+                            .and_then(|s| s.get("seccompProfile"))
+                            .and_then(|sp| sp.get("type"))
+                            .and_then(Value::as_str)
+                            .or(pod_seccomp);
+                        if let Some(st) = seccomp_type {
+                            c_attrs.insert("seccompProfile".into(), st.to_string());
+                        }
+                        // Pod Security Standards baseline & restricted evaluation (`ADR-021`).
+                        let is_windows = pod_os.is_some_and(|o| o.eq_ignore_ascii_case("windows"));
+                        let baseline_cap_bad = caps_add.iter().any(|c| {
+                            !matches!(
+                                c.as_str(),
+                                "AUDIT_WRITE"
+                                    | "CHOWN"
+                                    | "DAC_OVERRIDE"
+                                    | "FOWNER"
+                                    | "FSETID"
+                                    | "KILL"
+                                    | "MKNOD"
+                                    | "NET_BIND_SERVICE"
+                                    | "SETFCAP"
+                                    | "SETGID"
+                                    | "SETPCAP"
+                                    | "SETUID"
+                                    | "SYS_CHROOT"
+                            )
+                        });
+                        let pss_baseline_viol = is_priv
+                            || host_network
+                            || host_pid
+                            || host_ipc
+                            || has_host_path
+                            || baseline_cap_bad;
+                        let ape_val = sc
+                            .and_then(|s| s.get("allowPrivilegeEscalation"))
+                            .and_then(Value::as_bool);
+                        let uid_val = sc
+                            .and_then(|s| s.get("runAsUser"))
+                            .and_then(Value::as_u64)
+                            .or(pod_uid);
+                        let seccomp_ok = is_windows
+                            || matches!(seccomp_type, Some("RuntimeDefault" | "Localhost"));
+                        let cap_drop_all = caps_drop.iter().any(|c| c == "ALL");
+                        let cap_add_ok = caps_add.iter().all(|c| c == "NET_BIND_SERVICE");
+                        let pss_restricted_viol = pss_baseline_viol
+                            || (!is_windows && ape_val != Some(false))
+                            || c_non_root != Some(true)
+                            || uid_val == Some(0)
+                            || (!is_windows && (!cap_drop_all || !cap_add_ok))
+                            || !seccomp_ok;
+                        c_attrs.insert(
+                            "pss_baseline_violation".into(),
+                            pss_baseline_viol.to_string(),
+                        );
+                        c_attrs.insert(
+                            "pss_restricted_violation".into(),
+                            pss_restricted_viol.to_string(),
+                        );
+
                         let (_, c_origin) =
                             find_key_span(path, doc_src, doc_offset, cname, provenance);
                         facts.resources.push(ResourceNode {
@@ -462,6 +558,58 @@ fn extract_k8s_resource(
                 }
             }
         }
+        // Additive policyTypes semantics: K8s defaults to Ingress unless policyTypes omits it;
+        // Egress applies when policyTypes contains "Egress" or spec.egress is present.
+        let ptypes: Vec<&str> = val
+            .pointer("/spec/policyTypes")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let covers_ingress = ptypes.is_empty() || ptypes.contains(&"Ingress");
+        let covers_egress = ptypes.contains(&"Egress")
+            || (ptypes.is_empty() && val.pointer("/spec/egress").is_some());
+        attributes.insert("covers_ingress".into(), covers_ingress.to_string());
+        attributes.insert("covers_egress".into(), covers_egress.to_string());
+    } else if kind == "Service" {
+        labels.clear();
+        if let Some(sel) = val.pointer("/spec/selector").and_then(Value::as_object) {
+            for (k, v) in sel {
+                if let Some(vs) = v.as_str() {
+                    labels.insert(k.clone(), vs.to_string());
+                }
+            }
+        }
+    } else if kind == "Ingress" {
+        if let Some(rules) = val.pointer("/spec/rules").and_then(Value::as_array) {
+            for rule in rules {
+                if let Some(paths) = rule.pointer("/http/paths").and_then(Value::as_array) {
+                    for p in paths {
+                        if let Some(svc_name) = p
+                            .pointer("/backend/service/name")
+                            .or_else(|| p.pointer("/backend/serviceName"))
+                            .and_then(Value::as_str)
+                        {
+                            edges.push(ResourceEdge {
+                                target_kind: "Service".into(),
+                                target_name: svc_name.to_string(),
+                                target_namespace: namespace.clone(),
+                                relation: "routes_to_service".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    } else if kind == "Route"
+        && val.pointer("/spec/to/kind").and_then(Value::as_str) == Some("Service")
+        && let Some(svc_name) = val.pointer("/spec/to/name").and_then(Value::as_str)
+    {
+        edges.push(ResourceEdge {
+            target_kind: "Service".into(),
+            target_name: svc_name.to_string(),
+            target_namespace: namespace.clone(),
+            relation: "routes_to_service".into(),
+        });
     }
 
     let (_, origin) = find_key_span(path, doc_src, doc_offset, "kind:", provenance);
@@ -495,6 +643,20 @@ pub fn invalidate_policy_absence(units: &mut [UnitFacts]) {
         {
             res.attributes.remove("has_network_policy");
             res.attributes.remove("missing_network_policy");
+        }
+        if res
+            .attributes
+            .get("has_ingress_network_policy")
+            .is_some_and(|v| v == "false")
+        {
+            res.attributes.remove("has_ingress_network_policy");
+        }
+        if res
+            .attributes
+            .get("has_egress_network_policy")
+            .is_some_and(|v| v == "false")
+        {
+            res.attributes.remove("has_egress_network_policy");
         }
     }
 }
@@ -660,20 +822,71 @@ pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
             }
         }
     }
-    let mut selectors = DetMap::new();
-    for res in units
-        .iter()
-        .flat_map(|u| &u.resources)
-        .filter(|r| r.kind == "NetworkPolicy")
-    {
-        selectors
-            .entry((res.deployment_unit.clone(), res.namespace.clone()))
-            .or_insert_with(Vec::new)
-            .push((!res.attributes.contains_key("selector_unknown")).then(|| res.labels.clone()));
+    type ScopeKey = (Option<String>, Option<String>);
+    type WorkloadEntry = (String, String, DetMap<String, String>);
+    struct NetPolEntry {
+        labels: Option<DetMap<String, String>>,
+        ingress: bool,
+        egress: bool,
+    }
+    let mut selectors: DetMap<ScopeKey, Vec<NetPolEntry>> = DetMap::new();
+    for res in units.iter().flat_map(|u| &u.resources) {
+        if res.kind == "NetworkPolicy" {
+            let ingress = res
+                .attributes
+                .get("covers_ingress")
+                .is_none_or(|v| v == "true");
+            let egress = res
+                .attributes
+                .get("covers_egress")
+                .is_some_and(|v| v == "true");
+            selectors
+                .entry((res.deployment_unit.clone(), res.namespace.clone()))
+                .or_default()
+                .push(NetPolEntry {
+                    labels: (!res.attributes.contains_key("selector_unknown"))
+                        .then(|| res.labels.clone()),
+                    ingress,
+                    egress,
+                });
+        }
+    }
+
+    // Collect workload names + labels per (deployment_unit, namespace) for Service selector edges.
+    let mut workloads_by_scope: DetMap<ScopeKey, Vec<WorkloadEntry>> = DetMap::new();
+    for res in units.iter().flat_map(|u| &u.resources) {
+        if matches!(
+            res.kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob" | "Pod"
+        ) {
+            workloads_by_scope
+                .entry((res.deployment_unit.clone(), res.namespace.clone()))
+                .or_default()
+                .push((res.kind.clone(), res.name.clone(), res.labels.clone()));
+        }
     }
 
     for unit in units.iter_mut() {
         for res in &mut unit.resources {
+            if res.kind == "Service" && !res.labels.is_empty() {
+                let scope = (res.deployment_unit.clone(), res.namespace.clone());
+                if let Some(wls) = workloads_by_scope.get(&scope) {
+                    for (wk, wn, wlabels) in wls {
+                        if res.labels.iter().all(|(k, v)| wlabels.get(k) == Some(v)) {
+                            let edge = ResourceEdge {
+                                target_kind: wk.clone(),
+                                target_name: wn.clone(),
+                                target_namespace: res.namespace.clone(),
+                                relation: "selects_workload".into(),
+                            };
+                            if !res.edges.contains(&edge) {
+                                res.edges.push(edge);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let is_workload = matches!(
                 res.kind.as_str(),
                 "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob" | "Pod"
@@ -687,17 +900,22 @@ pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
                     .as_deref()
                     .is_some_and(|d| incomplete_units.contains(d));
             let policies = selectors.get(&(res.deployment_unit.clone(), res.namespace.clone()));
-            let covered = policies.is_some_and(|list| {
-                list.iter()
-                    .flatten()
-                    .any(|sel| sel.iter().all(|(k, v)| res.labels.get(k) == Some(v)))
-            });
-            if !covered
-                && (unit_incomplete
-                    || policies.is_some_and(|list| list.iter().any(Option::is_none)))
-            {
+            let has_unknown_sel =
+                policies.is_some_and(|list| list.iter().any(|p| p.labels.is_none()));
+            let matches_sel = |sel: &Option<DetMap<String, String>>| {
+                sel.as_ref()
+                    .is_some_and(|s| s.iter().all(|(k, v)| res.labels.get(k) == Some(v)))
+            };
+            let covered = policies.is_some_and(|list| list.iter().any(|p| matches_sel(&p.labels)));
+            let covered_ingress = policies
+                .is_some_and(|list| list.iter().any(|p| p.ingress && matches_sel(&p.labels)));
+            let covered_egress = policies
+                .is_some_and(|list| list.iter().any(|p| p.egress && matches_sel(&p.labels)));
+            if !covered && (unit_incomplete || has_unknown_sel) {
                 res.attributes.remove("has_network_policy");
                 res.attributes.remove("missing_network_policy");
+                res.attributes.remove("has_ingress_network_policy");
+                res.attributes.remove("has_egress_network_policy");
                 continue;
             }
             res.attributes
@@ -706,6 +924,22 @@ pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
                 "missing_network_policy".into(),
                 (policies.is_some() && !covered).to_string(),
             );
+            if covered_ingress || !(unit_incomplete || has_unknown_sel) {
+                res.attributes.insert(
+                    "has_ingress_network_policy".into(),
+                    covered_ingress.to_string(),
+                );
+            } else {
+                res.attributes.remove("has_ingress_network_policy");
+            }
+            if covered_egress || !(unit_incomplete || has_unknown_sel) {
+                res.attributes.insert(
+                    "has_egress_network_policy".into(),
+                    covered_egress.to_string(),
+                );
+            } else {
+                res.attributes.remove("has_egress_network_policy");
+            }
         }
     }
 }

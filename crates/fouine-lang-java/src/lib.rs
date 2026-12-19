@@ -98,12 +98,17 @@ impl LanguageFrontend for JavaFrontend {
                     }
                 }
                 "import_declaration" => {
-                    let imp = text_of(child, src)
-                        .trim_start_matches("import")
-                        .trim_start_matches("static")
-                        .trim_end_matches(';')
+                    let raw_imp = text_of(child, src)
                         .trim()
-                        .to_string();
+                        .trim_start_matches("import")
+                        .trim();
+                    let imp = match raw_imp.strip_prefix("static") {
+                        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim(),
+                        _ => raw_imp,
+                    }
+                    .trim_end_matches(';')
+                    .trim()
+                    .to_string();
                     if let Some(prefix) = imp.strip_suffix(".*") {
                         facts.imports.wildcard_imports.push(prefix.to_string());
                     } else if let Some(simple) = imp.rsplit('.').next() {
@@ -474,7 +479,7 @@ impl<'a> JavaLowerer<'a> {
 
     fn lower_stmt(&mut self, node: Node<'_>, cur_bb: BlockId) -> BlockId {
         match node.kind() {
-            "block" => self.lower_block(node, cur_bb),
+            "block" | "constructor_body" => self.lower_block(node, cur_bb),
             "local_variable_declaration" => {
                 let declared_ty = node
                     .child_by_field_name("type")
@@ -784,12 +789,40 @@ impl<'a> JavaLowerer<'a> {
                     .child_by_field_name("type")
                     .map(|t| text_of(t, self.src))
                     .unwrap_or("");
+                let raw_ty = ty.split('<').next().unwrap_or("").trim();
+                let resolved_ty = if raw_ty.contains('.') {
+                    raw_ty.to_string()
+                } else if let Some(imp) = self.imports.explicit_imports.get(raw_ty) {
+                    imp.clone()
+                } else if self.imports.wildcard_imports.is_empty()
+                    && let Some(pkg) = self.imports.package_or_module.as_deref()
+                {
+                    format!("{pkg}.{raw_ty}")
+                } else {
+                    raw_ty.to_string()
+                };
+                let simple_ty = resolved_ty.rsplit('.').next().unwrap_or(&resolved_ty);
                 let args = self.lower_args(node.child_by_field_name("arguments"), cur_bb);
                 let tmp = self.alloc_local(None);
+                if !resolved_ty.is_empty() {
+                    self.local_types.insert(tmp, resolved_ty.clone());
+                }
 
-                for sink in self.models.match_constructor_sinks(ty) {
+                let mut matched_sinks = Vec::new();
+                let mut seen_sinks = DetSet::new();
+                for query_ty in [raw_ty, simple_ty] {
+                    if query_ty.is_empty() {
+                        continue;
+                    }
+                    for sink in self.models.match_constructor_sinks(query_ty) {
+                        if seen_sinks.insert((sink.model_id, sink.arg_slot)) {
+                            matched_sinks.push(sink);
+                        }
+                    }
+                }
+                for sink in matched_sinks {
                     if let Some(Operand::Place(p)) = args.get(sink.arg_slot as usize) {
-                        let anc = self.alloc_anchor(node, format!("new {ty}"));
+                        let anc = self.alloc_anchor(node, format!("new {raw_ty}"));
                         self.push_stmt(
                             cur_bb,
                             FlowStmt::SinkAnchor {
@@ -803,6 +836,26 @@ impl<'a> JavaLowerer<'a> {
                             },
                         );
                     }
+                }
+
+                // Emit a constructor call edge so package-qualified and imported
+                // constructors (`new com.acme.Dao(arg)`) participate in cross-file
+                // summary propagation and witness traces (`ADR-003`, `ADR-004`).
+                if !resolved_ty.is_empty() && !simple_ty.is_empty() {
+                    let ctor_target = format!("{resolved_ty}.{simple_ty}");
+                    let anc = self.alloc_anchor(
+                        node,
+                        format!("new {ctor_target}/{arity}", arity = args.len()),
+                    );
+                    self.push_stmt(
+                        cur_bb,
+                        FlowStmt::CallStatic {
+                            dst: None,
+                            target: ctor_target,
+                            args: args.clone(),
+                            anchor: anc,
+                        },
+                    );
                 }
 
                 if !args.is_empty() {
@@ -1060,15 +1113,22 @@ impl<'a> JavaLowerer<'a> {
 
         // 6. Static / same-class call
         let target = if obj_text.is_empty() {
-            method.to_string()
-        } else {
-            let resolved_obj = self
-                .imports
+            self.imports
                 .explicit_imports
-                .get(obj_text)
-                .map(String::as_str)
-                .unwrap_or(obj_text);
+                .get(method)
+                .cloned()
+                .unwrap_or_else(|| method.to_string())
+        } else if obj_text.contains('.') {
+            format!("{obj_text}.{method}")
+        } else if let Some(resolved_obj) = self.imports.explicit_imports.get(obj_text) {
             format!("{resolved_obj}.{method}")
+        } else if obj_text.starts_with(|c: char| c.is_ascii_uppercase())
+            && self.imports.wildcard_imports.is_empty()
+            && let Some(pkg) = self.imports.package_or_module.as_deref()
+        {
+            format!("{pkg}.{obj_text}.{method}")
+        } else {
+            format!("{obj_text}.{method}")
         };
         let anc = self.alloc_anchor(node, format!("{target}/{arity}", arity = args.len()));
         self.push_stmt(

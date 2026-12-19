@@ -90,6 +90,7 @@ pub struct ScanOutput {
     pub recomputed_units: usize,
     pub cached_units: usize,
     pub iac_units: usize,
+    pub iac_invocation_digest: Option<ContentDigest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,6 +101,8 @@ struct CachedWorkspaceScan {
     code_units: usize,
     iac_units: usize,
     total_sccs: usize,
+    #[serde(default)]
+    iac_invocation_digest: Option<ContentDigest>,
 }
 
 /// Deterministic shard assignment (`ADR-006 §3.1`): balances byte volume across `shard_total`
@@ -811,6 +814,9 @@ fn walk_dir_paths(
 }
 
 pub fn is_supported_file(path: &RepoPath) -> bool {
+    if fouine_iac::is_iac_input_path(path) {
+        return true;
+    }
     let fname = path.file_name();
     if fname == "Dockerfile"
         || fname.starts_with("Dockerfile.")
@@ -1011,7 +1017,7 @@ pub fn scan_workspace_in_memory(
         extract_code_units(active_files, pack, effective_cfg, true, local_cas.as_ref());
 
     let known_ids = pack.known_rule_ids();
-    let mut iac_units = extract_or_load_iac_units(
+    let (mut iac_units, iac_invocation_digest) = extract_or_load_iac_units(
         active_files,
         pack,
         effective_cfg,
@@ -1211,7 +1217,7 @@ pub fn scan_workspace_in_memory(
         target_paths: effective_cfg.target_paths.clone(),
     };
 
-    let sarif = SarifLog::from_scan(&SarifBuildInput {
+    let mut sarif = SarifLog::from_scan(&SarifBuildInput {
         engine_version: &config.engine_version,
         engine_digest: engine_digest(),
         rulepack_digest: pack.rpack_digest,
@@ -1221,6 +1227,7 @@ pub fn scan_workspace_in_memory(
         coverage,
         execution_successful: true,
     });
+    sarif.attach_rule_tags(&pack.rule_tags_map());
 
     let total_units = units.len();
     ScanOutput {
@@ -1233,6 +1240,7 @@ pub fn scan_workspace_in_memory(
         recomputed_units,
         cached_units,
         iac_units: iac_units_count,
+        iac_invocation_digest,
     }
 }
 
@@ -1489,7 +1497,7 @@ fn scan_disk_with_fast_path(
             excluded_paths: settings.exclude_paths.clone(),
             target_paths: settings.target_paths.clone(),
         };
-        let sarif = SarifLog::from_scan(&SarifBuildInput {
+        let mut sarif = SarifLog::from_scan(&SarifBuildInput {
             engine_version: &config.engine_version,
             engine_digest: engine_digest(),
             rulepack_digest: pack.rpack_digest,
@@ -1499,6 +1507,7 @@ fn scan_disk_with_fast_path(
             coverage,
             execution_successful: true,
         });
+        sarif.attach_rule_tags(&pack.rule_tags_map());
         return Ok(ScanOutput {
             sarif,
             findings: snap.findings,
@@ -1514,6 +1523,7 @@ fn scan_disk_with_fast_path(
             recomputed_units: 0,
             cached_units: snap.code_units,
             iac_units: snap.iac_units,
+            iac_invocation_digest: snap.iac_invocation_digest,
         });
     }
 
@@ -1556,6 +1566,7 @@ fn scan_disk_with_fast_path(
         code_units: out.recomputed_units + out.cached_units,
         iac_units: out.iac_units,
         total_sccs: out.stats.total_sccs,
+        iac_invocation_digest: out.iac_invocation_digest,
     };
     if let Ok(bytes) = serde_json::to_vec(&snap) {
         let _ = cas.put_workspace_snapshot(snapshot_key, &bytes);
@@ -1601,7 +1612,7 @@ fn compute_workspace_snapshot_key(
         buf.push(0);
         buf.extend_from_slice(hash);
     }
-    ContentDigest::hash("fouine.workspace.snapshot.v3", &[&buf])
+    ContentDigest::hash("fouine.workspace.snapshot.v4", &[&buf])
 }
 
 fn empty_unit_facts(
@@ -1689,9 +1700,9 @@ fn extract_or_load_iac_units(
     config: &ScanConfig,
     known_ids: &fouine_core::DetSet<String>,
     cas: Option<&LocalCas>,
-) -> Vec<UnitFacts> {
+) -> (Vec<UnitFacts>, Option<ContentDigest>) {
     if !pack_has_iac_rules(pack) && !known_ids.contains("H-META-001") {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let global_incomplete = config.partial_scope
         || config.extra_notifications.iter().any(|n| match n {
@@ -1716,6 +1727,9 @@ fn extract_or_load_iac_units(
         .collect();
     skipped_paths.sort();
     skipped_paths.dedup();
+    let inv_key =
+        fouine_iac::IacInvocationKey::from_workspace_files("workspace", files, Vec::new());
+    let inv_digest = (!inv_key.input_digests.is_empty()).then(|| inv_key.digest());
     let iac_key = cas.map(|_| {
         let mut buf = Vec::new();
         buf.extend_from_slice(engine_digest().as_bytes());
@@ -1731,22 +1745,16 @@ fn extract_or_load_iac_units(
             buf.push(0);
         }
         buf.push(0xff);
-        for (path, src) in files {
-            if fouine_iac::is_iac_input_path(path) {
-                buf.extend_from_slice(path.as_str().as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(
-                    ContentDigest::hash("fouine.file.v1", &[src.as_bytes()]).as_bytes(),
-                );
-            }
+        if let Some(d) = inv_digest {
+            buf.extend_from_slice(d.as_bytes());
         }
-        ContentDigest::hash("fouine.iac.workspace.v6", &[&buf])
+        ContentDigest::hash("fouine.iac.workspace.v7", &[&buf])
     });
 
     if let (Some(cas), Some(key)) = (cas, iac_key)
         && let Some(hit) = cas.get_iac_units(key)
     {
-        return hit;
+        return (hit, inv_digest);
     }
 
     let mut iac_units = analyze_iac_workspace(files, config.limits, Some(known_ids));
@@ -1770,7 +1778,7 @@ fn extract_or_load_iac_units(
         }
         let _ = cas.put_iac_units(key, &persisted);
     }
-    iac_units
+    (iac_units, inv_digest)
 }
 
 fn extract_code_units(
@@ -2318,7 +2326,7 @@ func load(path string) ([]byte, error) {
         let mut cfg = ScanConfig::default();
         cfg.limits.max_helm_rendered_bytes = tpl.len();
         let key = compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero());
-        let full = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        let (full, _) = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
         assert_eq!(full.len(), 1);
         assert!(!full[0].resources.is_empty());
         cfg.limits.max_helm_rendered_bytes -= 1;
@@ -2326,7 +2334,7 @@ func load(path string) ([]byte, error) {
             key,
             compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero())
         );
-        let limited = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        let (limited, _) = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
         assert_eq!(limited.len(), 1);
         assert_eq!(
             limited[0].skipped,

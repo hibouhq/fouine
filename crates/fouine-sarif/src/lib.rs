@@ -149,6 +149,8 @@ pub struct ToolComponentReference {
 pub struct RuleProperties {
     pub tags: Vec<String>,
     pub fouine_concern: Concern,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fouine_tags: Vec<String>,
     #[serde(rename = "security-severity", skip_serializing_if = "Option::is_none")]
     pub security_severity: Option<&'static str>,
     pub precision: &'static str,
@@ -330,6 +332,21 @@ impl SarifLog {
     }
 
     /// Builds a canonical, byte-deterministic `ADR-010` SARIF 2.1.0 document.
+    /// Attaches optional author secondary tags (`properties.fouineTags`, `ADR-020 §1.1`)
+    /// onto matching SARIF rule descriptors without mixing them into SARIF `tags`.
+    pub fn attach_rule_tags(&mut self, tags_by_rule: &DetMap<String, Vec<String>>) {
+        if tags_by_rule.is_empty() {
+            return;
+        }
+        for run in &mut self.runs {
+            for rule in &mut run.tool.driver.rules {
+                if let Some(tags) = tags_by_rule.get(&rule.id) {
+                    rule.properties.fouine_tags = tags.clone();
+                }
+            }
+        }
+    }
+
     pub fn from_scan(input: &SarifBuildInput<'_>) -> Self {
         let mut sorted_findings = input.findings.to_vec();
         sorted_findings.sort();
@@ -385,6 +402,7 @@ impl SarifLog {
                 properties: RuleProperties {
                     tags,
                     fouine_concern: f.concern,
+                    fouine_tags: Vec::new(),
                     security_severity: security.then(|| sev.security_severity()),
                     precision: "high",
                 },

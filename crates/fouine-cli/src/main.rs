@@ -24,8 +24,9 @@ use fouine_worker::{
     scan_workspace_in_memory,
 };
 use rules_cmd::{
-    ResolveOptions, cmd_rules_diff, cmd_rules_pull, cmd_rules_push, cmd_rules_show,
-    cmd_rules_upgrade, collect_yaml_rules, load_retired_ids_from_dir, resolve_scan_setup,
+    ResolveOptions, cmd_rules_diff, cmd_rules_pull, cmd_rules_pull_with_policy, cmd_rules_push,
+    cmd_rules_push_signed, cmd_rules_show, cmd_rules_upgrade, collect_yaml_rules,
+    load_retired_ids_from_dir, resolve_scan_setup,
 };
 
 #[derive(Parser)]
@@ -229,6 +230,18 @@ enum RulesAction {
     Push {
         oci_ref: String,
         rpack: PathBuf,
+        #[arg(long)]
+        tests: Option<PathBuf>,
+        #[arg(long)]
+        publisher: Option<String>,
+        #[arg(long)]
+        namespace: Option<String>,
+        #[arg(long, default_value = "default")]
+        key_id: String,
+        #[arg(long, default_value_t = 1)]
+        snapshot_epoch: u64,
+        #[arg(long)]
+        expires_at: Option<String>,
         #[arg(long, env = "FOUINE_RPACK_SIGNING_KEY")]
         signing_key: Option<String>,
         #[arg(long, env = "FOUINE_OCI_TOKEN")]
@@ -244,6 +257,11 @@ enum RulesAction {
         config: Option<PathBuf>,
         #[arg(long)]
         rpack_cache_dir: Option<PathBuf>,
+        /// Optional JSON `PublisherTrustPolicy` enabling full signed-manifest verification.
+        #[arg(long)]
+        trust_policy: Option<PathBuf>,
+        #[arg(long)]
+        min_snapshot_epoch: Option<u64>,
         #[arg(long, env = "FOUINE_OCI_TOKEN")]
         token: Option<String>,
     },
@@ -302,6 +320,24 @@ enum RulesAction {
     },
     /// Generate a fresh Ed25519 signing/verifying keypair for signed OCI `.rpack` releases.
     Keygen,
+    /// Scaffold a minimal external author rulepack directory (`ADR-019 §2`).
+    Init {
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "Apache-2.0")]
+        license: String,
+    },
+    /// Search a signed, metadata-only rulepack catalog snapshot offline (`ADR-071 §1`).
+    Search {
+        query: String,
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        concern: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -916,10 +952,33 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             RulesAction::Push {
                 oci_ref,
                 rpack,
+                tests,
+                publisher,
+                namespace,
+                key_id,
+                snapshot_epoch,
+                expires_at,
                 signing_key,
                 token,
             } => {
-                cmd_rules_push(&oci_ref, &rpack, signing_key.as_deref(), token)?;
+                if let (Some(pub_name), Some(sk_hex)) =
+                    (publisher.as_deref(), signing_key.as_deref())
+                {
+                    cmd_rules_push_signed(
+                        &oci_ref,
+                        &rpack,
+                        tests.as_deref(),
+                        pub_name,
+                        namespace.as_deref(),
+                        &key_id,
+                        snapshot_epoch,
+                        expires_at.as_deref(),
+                        sk_hex,
+                        token,
+                    )?;
+                } else {
+                    cmd_rules_push(&oci_ref, &rpack, signing_key.as_deref(), token)?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
             RulesAction::Pull {
@@ -927,15 +986,30 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 workspace,
                 config,
                 rpack_cache_dir,
+                trust_policy,
+                min_snapshot_epoch,
                 token,
             } => {
-                cmd_rules_pull(
-                    &workspace,
-                    config.as_deref(),
-                    rpack_cache_dir.as_deref(),
-                    oci_ref.as_deref(),
-                    token,
-                )?;
+                if let Some(policy_path) = trust_policy.as_deref() {
+                    cmd_rules_pull_with_policy(
+                        &workspace,
+                        config.as_deref(),
+                        rpack_cache_dir.as_deref(),
+                        oci_ref.as_deref(),
+                        policy_path,
+                        min_snapshot_epoch,
+                        &current_utc_iso_date(),
+                        token,
+                    )?;
+                } else {
+                    cmd_rules_pull(
+                        &workspace,
+                        config.as_deref(),
+                        rpack_cache_dir.as_deref(),
+                        oci_ref.as_deref(),
+                        token,
+                    )?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
             RulesAction::Upgrade {
@@ -1044,6 +1118,24 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             RulesAction::Keygen => {
                 rules_cmd::cmd_rules_keygen()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Init { dir, name, license } => {
+                rules_cmd::cmd_rules_init(&dir, &name, &license)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::Search {
+                query,
+                catalog,
+                language,
+                concern,
+            } => {
+                rules_cmd::cmd_rules_search(
+                    &query,
+                    &catalog,
+                    language.as_deref(),
+                    concern.as_deref(),
+                )?;
                 Ok(ExitCode::SUCCESS)
             }
         },

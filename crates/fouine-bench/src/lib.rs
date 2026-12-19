@@ -615,3 +615,176 @@ pub fn render_scorecard_markdown(reports: &[ComparisonReport]) -> String {
     }
     md
 }
+
+/// Label assigned during frozen holdout validation (`ADR-021 §4.3`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldoutLabel {
+    Positive,
+    Safe,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutCase {
+    pub family: String,
+    pub target: String,
+    pub rule_id: String,
+    pub label: HoldoutLabel,
+    pub critical: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutOutcome {
+    pub detected: bool,
+    pub skipped_or_timed_out: bool,
+    pub duplicate_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfidenceInterval {
+    pub low: f64,
+    pub high: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FamilyHoldoutMetrics {
+    pub family: String,
+    pub true_positives: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub true_negatives: usize,
+    pub critical_misses: usize,
+    pub skipped_or_timed_out: usize,
+    pub unknowns: usize,
+    pub duplicates: usize,
+    pub precision: f64,
+    pub recall: f64,
+    pub fp_per_1000_safe: f64,
+    pub recall_ci_95: ConfidenceInterval,
+    pub precision_ci_95: ConfidenceInterval,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutScorecard {
+    pub families: Vec<FamilyHoldoutMetrics>,
+    pub overall: FamilyHoldoutMetrics,
+}
+
+fn wilson_ci_95(successes: usize, total: usize) -> ConfidenceInterval {
+    if total == 0 {
+        return ConfidenceInterval {
+            low: 0.0,
+            high: 0.0,
+        };
+    }
+    let z = 1.959_963_984_540_054_f64;
+    let n = total as f64;
+    let p = (successes as f64) / n;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt()) / denom;
+    ConfidenceInterval {
+        low: (center - half).clamp(0.0, 1.0),
+        high: (center + half).clamp(0.0, 1.0),
+    }
+}
+
+#[derive(Default)]
+struct HoldoutAcc {
+    tp: usize,
+    fp: usize,
+    fn_count: usize,
+    tn: usize,
+    crit_miss: usize,
+    skipped: usize,
+    unknowns: usize,
+    dups: usize,
+}
+
+fn finalize_metrics(family: String, a: HoldoutAcc) -> FamilyHoldoutMetrics {
+    let prec_denom = a.tp + a.fp;
+    let rec_denom = a.tp + a.fn_count;
+    let safe_denom = a.fp + a.tn;
+    FamilyHoldoutMetrics {
+        family,
+        true_positives: a.tp,
+        false_positives: a.fp,
+        false_negatives: a.fn_count,
+        true_negatives: a.tn,
+        critical_misses: a.crit_miss,
+        skipped_or_timed_out: a.skipped,
+        unknowns: a.unknowns,
+        duplicates: a.dups,
+        precision: if prec_denom == 0 {
+            0.0
+        } else {
+            a.tp as f64 / prec_denom as f64
+        },
+        recall: if rec_denom == 0 {
+            0.0
+        } else {
+            a.tp as f64 / rec_denom as f64
+        },
+        fp_per_1000_safe: if safe_denom == 0 {
+            0.0
+        } else {
+            (a.fp as f64 * 1000.0) / safe_denom as f64
+        },
+        recall_ci_95: wilson_ci_95(a.tp, rec_denom),
+        precision_ci_95: wilson_ci_95(a.tp, prec_denom),
+    }
+}
+
+/// Evaluates frozen holdout labels per repository family (`ADR-021 §4.3`).
+/// Counts missed labeled positives in end-to-end recall even when the input was skipped
+/// or timed out, and tracks unknowns, skipped inputs, duplicates, and critical misses separately.
+pub fn evaluate_holdout_suite(cases: &[(HoldoutCase, HoldoutOutcome)]) -> HoldoutScorecard {
+    let mut by_fam: DetMap<String, HoldoutAcc> = DetMap::new();
+    let mut tot = HoldoutAcc::default();
+    for (c, o) in cases {
+        let fam = by_fam.entry(c.family.clone()).or_default();
+        fam.dups += o.duplicate_count;
+        tot.dups += o.duplicate_count;
+        if o.skipped_or_timed_out {
+            fam.skipped += 1;
+            tot.skipped += 1;
+        }
+        match c.label {
+            HoldoutLabel::Positive => {
+                if !o.skipped_or_timed_out && o.detected {
+                    fam.tp += 1;
+                    tot.tp += 1;
+                } else {
+                    // Missed positives count against end-to-end recall even on skipped inputs.
+                    fam.fn_count += 1;
+                    tot.fn_count += 1;
+                    if c.critical {
+                        fam.crit_miss += 1;
+                        tot.crit_miss += 1;
+                    }
+                }
+            }
+            HoldoutLabel::Safe => {
+                if !o.skipped_or_timed_out && o.detected {
+                    fam.fp += 1;
+                    tot.fp += 1;
+                } else if !o.skipped_or_timed_out {
+                    fam.tn += 1;
+                    tot.tn += 1;
+                }
+            }
+            HoldoutLabel::Unknown => {
+                fam.unknowns += 1;
+                tot.unknowns += 1;
+            }
+        }
+    }
+    let families = by_fam
+        .into_iter()
+        .map(|(name, a)| finalize_metrics(name, a))
+        .collect();
+    let overall = finalize_metrics("overall".into(), tot);
+    HoldoutScorecard { families, overall }
+}

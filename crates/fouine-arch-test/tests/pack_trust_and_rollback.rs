@@ -495,3 +495,267 @@ fn trust_policy_enforces_publisher_namespace_registry_revocation_expiry_rotation
     let p2 = CompiledRulePack::compile_yaml_documents(&[("b.yaml", rule_src)]).unwrap();
     assert!(p1.merge_packs_strict(&p2).is_err());
 }
+
+#[test]
+fn pull_rpack_with_policy_enforces_trust_replay_and_skips_test_layer() {
+    let dir = TempDir::new("pull-policy");
+    let cache = RulepackBlobCache::new(dir.path().join("rpacks"));
+    let (sk1, pk1) = generate_ed25519_keypair([9u8; 32]);
+
+    let pack = CompiledRulePack::empty().with_bundle_version("1.2.0");
+    let runtime_bytes = pack.to_bytes().unwrap();
+    let tests_bytes = b"never-fetched-test-archive".to_vec();
+    let tests_sha = sha256_hex(&tests_bytes);
+    let runtime_sha = sha256_hex(&runtime_bytes);
+
+    let manifest = build_signed_pack_manifest(
+        "1.2.0",
+        RPACK_FORMAT,
+        &pack.min_engine_version,
+        &runtime_bytes,
+        Some(&tests_bytes),
+        "acme-sec",
+        "acme",
+        "ghcr.io",
+        "k1",
+        Some("2027-12-31"),
+        7,
+        &sk1,
+    );
+    let oci_manifest =
+        manifest.to_oci_manifest(runtime_bytes.len() as u64, Some(tests_bytes.len() as u64));
+    let manifest_json = serde_json::to_vec(&oci_manifest).unwrap();
+
+    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+    let req_log = Arc::clone(&requested);
+    let rt_blob = runtime_bytes.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        // 3 calls: 1 valid + 1 revoked key + 1 snapshot replay = 6 requests max.
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            req_log.lock().unwrap().push(path.clone());
+            let (ctype, body) = if path.contains("/manifests/") {
+                ("application/vnd.oci.image.manifest.v1+json", &manifest_json)
+            } else if path.contains(&runtime_sha) {
+                (FOUINE_RPACK_MEDIA_TYPE, &rt_blob)
+            } else {
+                panic!("unexpected fetch of non-runtime artifact: {path}");
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let mut policy = PublisherTrustPolicy {
+        allowed_registries: DetSet::from(["ghcr.io".into()]),
+        namespace_owners: DetMap::from([("acme".into(), "acme-sec".into())]),
+        reference_date: "2026-12-19".into(),
+        ..Default::default()
+    };
+    policy.publisher_keys.insert(
+        "acme-sec".into(),
+        vec![TrustedSigningKey {
+            key_id: "k1".into(),
+            public_key: pk1,
+            not_after: Some("2028-01-01".into()),
+            revoked: false,
+        }],
+    );
+
+    let client = OciRulepackClient::new(None);
+    let base = format!("http://{addr}");
+    let pulled = client
+        .pull_rpack_with_policy(&base, "acme/rules", "1.2.0", None, &policy, Some(7), &cache)
+        .unwrap();
+    assert_eq!(pulled.rpack_bytes, runtime_bytes);
+
+    let mut revoked_policy = policy.clone();
+    revoked_policy.revoked_key_ids.insert("k1".into());
+    assert!(
+        client
+            .pull_rpack_with_policy(
+                &base,
+                "acme/rules",
+                "1.2.0",
+                None,
+                &revoked_policy,
+                Some(7),
+                &cache,
+            )
+            .is_err()
+    );
+
+    assert!(
+        client
+            .pull_rpack_with_policy(&base, "acme/rules", "1.2.0", None, &policy, Some(8), &cache)
+            .is_err()
+    );
+    server.join().unwrap();
+    let seen = requested.lock().unwrap();
+    assert!(!seen.iter().any(|p| p.contains(&tests_sha)));
+}
+
+#[test]
+fn push_signed_rpack_and_pull_with_policy_roundtrip_over_mock_oci() {
+    let dir = TempDir::new("push-pull-signed");
+    let cache = RulepackBlobCache::new(dir.path().join("rpacks"));
+    let (sk, pk) = generate_ed25519_keypair([42u8; 32]);
+    let pack = CompiledRulePack::empty().with_bundle_version("2.1.0");
+    let rt = pack.to_bytes().unwrap();
+    let tests = b"isolated-fixtures-payload".to_vec();
+    let tests_sha = sha256_hex(&tests);
+
+    let manifest = build_signed_pack_manifest(
+        "2.1.0",
+        RPACK_FORMAT,
+        &pack.min_engine_version,
+        &rt,
+        Some(&tests),
+        "acme-pub",
+        "acme",
+        "127.0.0.1",
+        "k2026",
+        Some("2028-01-01"),
+        3,
+        &sk,
+    );
+
+    let store: Arc<Mutex<DetMap<String, Vec<u8>>>> = Arc::new(Mutex::new(DetMap::new()));
+    let store_srv = Arc::clone(&store);
+    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+    let req_srv = Arc::clone(&requested);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        // Enough accepts for upload (3 blobs + manifest + index get/put) + pull (manifest + rt blob).
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = vec![0u8; 65536];
+            let mut total = 0;
+            loop {
+                let n = stream.read(&mut buf[total..]).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let clen = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if total >= hdr_end + 4 + clen {
+                        break;
+                    }
+                }
+            }
+            if total == 0 {
+                continue;
+            }
+            let hdr_end = buf[..total]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(total);
+            let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+            let body = if hdr_end + 4 <= total {
+                buf[hdr_end + 4..total].to_vec()
+            } else {
+                Vec::new()
+            };
+            let first = hdr.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("").to_string();
+            req_srv.lock().unwrap().push(format!("{method} {path}"));
+            if method == "POST" && path.contains("/blobs/uploads/") {
+                let resp = "HTTP/1.1 202 Accepted\r\nLocation: /v2/acme/rules/blobs/uploads/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "PUT" {
+                let key = path
+                    .split_once("digest=sha256:")
+                    .map(|(_, d)| format!("blob:{d}"))
+                    .unwrap_or_else(|| format!("manifest:{path}"));
+                store_srv.lock().unwrap().insert(key, body);
+                let resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "GET" {
+                let key = path
+                    .split_once("/blobs/sha256:")
+                    .map(|(_, d)| format!("blob:{d}"))
+                    .unwrap_or_else(|| format!("manifest:{path}"));
+                if let Some(data) = store_srv.lock().unwrap().get(&key).cloned() {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&data);
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        }
+    });
+
+    let client = OciRulepackClient::new(None);
+    let base = format!("http://{addr}");
+    let pushed_sha = client
+        .push_signed_rpack(&base, "acme/rules", "2.1.0", &manifest, &rt, Some(&tests))
+        .unwrap();
+    assert_eq!(pushed_sha.len(), 64);
+
+    let mut policy = PublisherTrustPolicy {
+        allowed_registries: DetSet::from(["127.0.0.1".into()]),
+        namespace_owners: DetMap::from([("acme".into(), "acme-pub".into())]),
+        reference_date: "2026-12-19".into(),
+        ..Default::default()
+    };
+    policy.publisher_keys.insert(
+        "acme-pub".into(),
+        vec![TrustedSigningKey {
+            key_id: "k2026".into(),
+            public_key: pk,
+            not_after: Some("2028-01-01".into()),
+            revoked: false,
+        }],
+    );
+    let pulled = client
+        .pull_rpack_with_policy(&base, "acme/rules", "2.1.0", None, &policy, Some(3), &cache)
+        .unwrap();
+    assert_eq!(pulled.rpack_bytes, rt);
+    // Drop client/stream and close server loop cleanly via one dummy connect.
+    drop(std::net::TcpStream::connect(addr));
+    let _ = srv;
+    let seen = requested.lock().unwrap();
+    assert!(
+        !seen
+            .iter()
+            .any(|r| r.starts_with("GET ") && r.contains(&tests_sha))
+    );
+}
