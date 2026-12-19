@@ -25,10 +25,10 @@ What this project will not accept as a contribution:
 - benchmark figures for a commercial product;
 - rules copied from a rule set whose licence forbids redistribution (see section 4).
 
-What is allowed without asking anyone:
+For configuration comparisons apply [ADR-021 §2](adr/021-misconfiguration-coverage-and-validation.md). Check each pinned component, corpus and publication channel before proceeding.
 
-- comparing with open-source scanners and publishing the result (section 3);
-- measuring this scanner on public test suites (section 6);
+- comparing with reviewed open-source scanners and publishing cleared results (section 3);
+- measuring this scanner on licensed public test suites within their terms (section 6);
 - measuring it on defects planted at known places (section 7).
 
 ## 2. Commercial products: what the agreements say
@@ -172,9 +172,9 @@ The governing agreement of these products could not be read: Aikido, CAST, Contr
 
 ## 3. Open-source scanners
 
-Running, comparing and publishing results is allowed for all of them, except where the table of restricted tools says otherwise. The licence matters when their code or rules are copied.
+Use these lists as starting points for review. Verify permission separately for running the pinned tool, using its outputs, publishing results and redistributing material. Check the rules, plugins, data, hosted services and applicable contracts independently of the engine licence.
 
-**Permissive licences (Apache-2.0, MIT, BSD). Copying is allowed with the notice kept.**
+**Permissive licences (Apache-2.0, MIT, BSD).** Check the exact file and distribution terms. For example, [Apache-2.0 §4](https://www.apache.org/licenses/LICENSE-2.0) addresses licence copies, change notices, attribution and NOTICE files.
 
 | Licence | Tools |
 |---|---|
@@ -182,7 +182,7 @@ Running, comparing and publishing results is allowed for all of them, except whe
 | MIT | Trivy checks, tfsec, Betterleaks, Gitleaks, Infer, ast-grep, Nuclei and its templates, ESLint, Sighthound, staticcheck, CodeQL queries |
 | BSD-style | PMD, govulncheck, PHP_CodeSniffer, DefectDojo |
 
-**Weak copyleft (LGPL). Use and link freely; changes to the tool itself stay LGPL.**
+**Weak copyleft (LGPL).** Review linking, modification and distribution obligations under the applicable version before shipping.
 
 - OpenGrep engine, Semgrep engine, SpotBugs, Checkstyle: LGPL-2.1.
 - Find Security Bugs, njsscan, SonarQube server: LGPL-3.0.

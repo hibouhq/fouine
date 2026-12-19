@@ -5,8 +5,8 @@ use std::ops::Range;
 use serde_json::{Map, Value};
 
 use fouine_core::{
-    ContentDigest, DetMap, DetSet, FileId, FuelCounter, FuelLimits, RepoPath, SkipReason,
-    SuppressionPolicy, extract_suppressions,
+    ContentDigest, DetMap, DetSet, DiagnosticCode, FileId, FuelCounter, FuelLimits, RepoPath,
+    SkipReason, SuppressionPolicy, extract_suppressions,
 };
 use fouine_ir::{FileSpan, ImportScope, LanguageId, OriginSpan, SourceSpan, SpanTable, UnitFacts};
 
@@ -20,6 +20,19 @@ pub struct ProvenancedString {
 }
 
 impl ProvenancedString {
+    fn push_bounded(
+        &mut self,
+        max_bytes: usize,
+        text: &str,
+        origin: OriginSpan,
+    ) -> Result<(), SkipReason> {
+        if text.len() > max_bytes.saturating_sub(self.rendered.len()) {
+            return Err(SkipReason::ResourceLimit);
+        }
+        self.push_str(text, origin);
+        Ok(())
+    }
+
     pub fn push_str(&mut self, text: &str, origin: OriginSpan) {
         if text.is_empty() {
             return;
@@ -152,12 +165,32 @@ pub fn analyze_helm_chart_root(
         .cloned();
 
     let mut overlays: Vec<(RepoPath, String)> = Vec::new();
+    let mut overlay_notices: Vec<(String, String)> = Vec::new();
+    let variant_limit = limits.max_iac_variants.max(1);
     if let Some((bp, bsrc)) = base_values {
         overlays.push((bp.clone(), bsrc.to_string()));
         for (op, osrc) in &values_files {
             if *op != bp {
-                let merged = merge_yaml_text(bsrc, osrc);
-                overlays.push((op.clone(), merged));
+                if overlays.len() >= variant_limit {
+                    overlay_notices.push((
+                        DiagnosticCode::IacVariantLimit.as_str().to_string(),
+                        format!(
+                            "Helm chart `{chart_name}` overlay count exceeded max_iac_variants ({variant_limit})"
+                        ),
+                    ));
+                    break;
+                }
+                match merge_yaml_text(bsrc, osrc, limits.max_expr_depth) {
+                    Ok(merged) => overlays.push((op.clone(), merged)),
+                    Err(_) => overlay_notices.push((
+                        DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                        format!(
+                            "Helm values overlay `{}` exceeded max_expr_depth ({})",
+                            op.as_str(),
+                            limits.max_expr_depth
+                        ),
+                    )),
+                }
             }
         }
     } else if let Some((p, s)) = values_files.first() {
@@ -223,6 +256,9 @@ pub fn analyze_helm_chart_root(
             }
         }
         k8s::annotate_k8s_cross_resource_facts(&mut overlay_units);
+        if !missing_subchart_notices.is_empty() || !overlay_notices.is_empty() {
+            k8s::invalidate_policy_absence(&mut overlay_units);
+        }
         all_units.append(&mut overlay_units);
     }
 
@@ -231,6 +267,9 @@ pub fn analyze_helm_chart_root(
     for unit in all_units {
         match merged.get_mut(&unit.path) {
             Some(existing) => {
+                existing.boundary_notices.extend(unit.boundary_notices);
+                existing.boundary_notices.sort();
+                existing.boundary_notices.dedup();
                 existing.resources.extend(unit.resources);
                 existing.ast_findings.extend(unit.ast_findings);
                 existing.ast_findings.sort();
@@ -245,34 +284,55 @@ pub fn analyze_helm_chart_root(
         }
     }
     let mut out_units: Vec<UnitFacts> = merged.into_values().collect();
+    if out_units.is_empty()
+        && let Some((path, _, _)) = missing_subchart_notices.first()
+    {
+        out_units.push(k8s::analyze_k8s_documents(
+            path,
+            "",
+            None,
+            None,
+            known_rule_ids,
+        ));
+    }
     if let Some(first) = out_units.first_mut() {
         for (_p, desc_id, detail) in missing_subchart_notices {
             first.boundary_notices.push((desc_id, detail));
         }
+        first.boundary_notices.extend(overlay_notices);
+        first.boundary_notices.sort();
+        first.boundary_notices.dedup();
     }
     out_units
 }
 
-fn merge_yaml_text(base: &str, overlay: &str) -> String {
+fn merge_yaml_text(base: &str, overlay: &str, max_depth: usize) -> Result<String, SkipReason> {
     let base_val: Value = serde_saphyr::from_str(base).unwrap_or(Value::Object(Map::new()));
     let ov_val: Value = serde_saphyr::from_str(overlay).unwrap_or(Value::Object(Map::new()));
-    let merged = deep_merge_yaml(base_val, ov_val);
-    serde_saphyr::to_string(&merged).unwrap_or_else(|_| overlay.to_string())
+    let merged = deep_merge_yaml(base_val, ov_val, max_depth)?;
+    Ok(serde_saphyr::to_string(&merged).unwrap_or_else(|_| overlay.to_string()))
 }
 
-fn deep_merge_yaml(base: Value, overlay: Value) -> Value {
+fn deep_merge_yaml(
+    base: Value,
+    overlay: Value,
+    remaining_depth: usize,
+) -> Result<Value, SkipReason> {
+    if remaining_depth == 0 {
+        return Err(SkipReason::ResourceLimit);
+    }
     match (base, overlay) {
         (Value::Object(mut bmap), Value::Object(omap)) => {
             for (k, v) in omap {
                 if let Some(existing) = bmap.remove(&k) {
-                    bmap.insert(k, deep_merge_yaml(existing, v));
+                    bmap.insert(k, deep_merge_yaml(existing, v, remaining_depth - 1)?);
                 } else {
                     bmap.insert(k, v);
                 }
             }
-            Value::Object(bmap)
+            Ok(Value::Object(bmap))
         }
-        (_, ov) => ov,
+        (_, ov) => Ok(ov),
     }
 }
 
@@ -316,6 +376,7 @@ pub fn render_helm_chart(
             defines: &defines,
             limits,
             expansions: FuelCounter::new(limits.max_helm_tpl_expansions as u64),
+            expr_steps: FuelCounter::new(limits.max_expr_steps as u64),
         };
         let mut prov = ProvenancedString::default();
         let mut vars = DetMap::new();
@@ -434,6 +495,7 @@ struct HelmEval<'a> {
     defines: &'a DetMap<String, DefinedTemplate>,
     limits: FuelLimits,
     expansions: FuelCounter,
+    expr_steps: FuelCounter,
 }
 
 #[derive(Clone, Debug)]
@@ -463,16 +525,13 @@ impl<'a> HelmEval<'a> {
         let mut chomp_next_leading = false;
 
         while pos < src.len() {
-            if out.rendered.len() > self.limits.max_helm_rendered_bytes {
-                return Err(SkipReason::ResourceLimit);
-            }
-
             let Some(open_rel) = src[pos..].find("{{") else {
                 let mut literal = &src[pos..];
                 if chomp_next_leading {
                     literal = literal.trim_start();
                 }
-                out.push_str(
+                out.push_bounded(
+                    self.limits.max_helm_rendered_bytes,
                     literal,
                     OriginSpan {
                         template_span: FileSpan {
@@ -485,7 +544,7 @@ impl<'a> HelmEval<'a> {
                         value_origin: None,
                         helper_chain: helper_chain.to_vec(),
                     },
-                );
+                )?;
                 break;
             };
 
@@ -510,7 +569,8 @@ impl<'a> HelmEval<'a> {
                 lit = lit.trim_end();
             }
             if !lit.is_empty() {
-                out.push_str(
+                out.push_bounded(
+                    self.limits.max_helm_rendered_bytes,
                     lit,
                     OriginSpan {
                         template_span: FileSpan {
@@ -523,7 +583,7 @@ impl<'a> HelmEval<'a> {
                         value_origin: None,
                         helper_chain: helper_chain.to_vec(),
                     },
-                );
+                )?;
             }
             chomp_next_leading = chomp_right;
 
@@ -611,6 +671,7 @@ impl<'a> HelmEval<'a> {
                 match ev.val {
                     Value::Array(items) => {
                         for (idx, item) in items.into_iter().take(128).enumerate() {
+                            self.expr_steps.consume(1)?;
                             if let Some(k) = kvar {
                                 vars.insert(
                                     k.to_string(),
@@ -643,6 +704,7 @@ impl<'a> HelmEval<'a> {
                     }
                     Value::Object(map) => {
                         for (k, v) in map.into_iter().take(128) {
+                            self.expr_steps.consume(1)?;
                             if let Some(kn) = kvar {
                                 vars.insert(
                                     kn.to_string(),
@@ -694,7 +756,8 @@ impl<'a> HelmEval<'a> {
             let ev = self.eval_pipeline(inner, dot, vars, helper_chain, depth)?;
             let rendered_str = value_to_rendered_string(&ev.val);
             if !rendered_str.is_empty() {
-                out.push_str(
+                out.push_bounded(
+                    self.limits.max_helm_rendered_bytes,
                     &rendered_str,
                     OriginSpan {
                         template_span: FileSpan {
@@ -707,7 +770,7 @@ impl<'a> HelmEval<'a> {
                         value_origin: ev.value_origin.map(Box::new),
                         helper_chain: helper_chain.to_vec(),
                     },
-                );
+                )?;
             }
             pos = act_end;
         }
@@ -723,10 +786,12 @@ impl<'a> HelmEval<'a> {
         helper_chain: &[FileSpan],
         depth: usize,
     ) -> Result<EvalVal, SkipReason> {
+        self.expr_steps.consume(1)?;
         let stages = split_pipeline_stages(expr);
         let mut piped: Option<EvalVal> = None;
 
         for stage in stages {
+            self.expr_steps.consume(1)?;
             let trimmed = stage.trim();
             if trimmed.is_empty() {
                 continue;
@@ -774,6 +839,7 @@ impl<'a> HelmEval<'a> {
         // Builtin deterministic Sprig / Helm functions (`ADR-008 §1.2`).
         let res_val = match head {
             "include" => {
+                self.expr_steps.consume(1)?;
                 let name = args
                     .first()
                     .map(|a| value_to_rendered_string(&a.val))
@@ -810,6 +876,7 @@ impl<'a> HelmEval<'a> {
                 Value::String(String::new())
             }
             "tpl" => {
+                self.expr_steps.consume(1)?;
                 let body = args
                     .first()
                     .map(|a| value_to_rendered_string(&a.val))
@@ -1040,7 +1107,7 @@ impl<'a> HelmEval<'a> {
             "merge" | "mustMergeOverwrite" => {
                 let mut acc = Value::Object(Map::new());
                 for a in args {
-                    acc = deep_merge_yaml(acc, a.val);
+                    acc = deep_merge_yaml(acc, a.val, self.limits.max_expr_depth)?;
                 }
                 acc
             }

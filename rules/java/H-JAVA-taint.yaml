@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: TaintRule
     id: H-JAVA-002
+    concern: security
     name: command-injection
     languages: [java]
     cwe: [CWE-78]
@@ -13,6 +14,7 @@ rules:
     sanitizers: [cmd-allowlist, int-parse]
   - kind: TaintRule
     id: H-JAVA-003
+    concern: security
     name: path-traversal
     languages: [java]
     cwe: [CWE-22]
@@ -23,6 +25,7 @@ rules:
     sanitizers: [path-clean]
   - kind: TaintRule
     id: H-JAVA-004
+    concern: security
     name: unsafe-deserialization
     languages: [java]
     cwe: [CWE-502]
@@ -33,6 +36,7 @@ rules:
     sanitizers: []
   - kind: TaintRule
     id: H-JAVA-005
+    concern: security
     name: ssrf
     languages: [java]
     cwe: [CWE-918]
@@ -43,6 +47,7 @@ rules:
     sanitizers: [int-parse]
   - kind: TaintRule
     id: H-JAVA-006
+    concern: security
     name: reflected-xss
     languages: [java]
     cwe: [CWE-79]
@@ -53,6 +58,7 @@ rules:
     sanitizers: [html-escape, int-parse]
   - kind: TaintRule
     id: H-JAVA-007
+    concern: security
     name: jndi-ldap-injection
     languages: [java]
     cwe: [CWE-90, CWE-502]
@@ -63,6 +69,7 @@ rules:
     sanitizers: []
   - kind: TaintRule
     id: H-JAVA-008
+    concern: security
     name: xxe
     languages: [java]
     cwe: [CWE-611]
@@ -73,6 +80,7 @@ rules:
     sanitizers: [xxe-hardened]
   - kind: TaintRule
     id: H-JAVA-009
+    concern: security
     name: open-redirect
     languages: [java]
     cwe: [CWE-601]
@@ -83,6 +91,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-JAVA-010
+    concern: security
     name: template-injection
     languages: [java]
     cwe: [CWE-94]

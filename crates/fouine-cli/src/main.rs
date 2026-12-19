@@ -11,8 +11,8 @@ use std::{
 use clap::{Args, Parser, Subcommand};
 
 use fouine_bench::{
-    RunnerSpec, compare_observations, execute_bench_run, is_reviewed_open_source_scanner,
-    parse_sarif_observations, render_bench_run_markdown, render_scorecard_markdown,
+    RunnerSpec, compare_observations, execute_bench_run, parse_sarif_observations,
+    render_bench_run_markdown, render_scorecard_markdown, validate_comparison_scanner,
 };
 use fouine_cache::{Fpack, LocalCas, RemoteAccess, RemoteCasClient, RemoteEndpoint};
 use fouine_core::{ContentDigest, DetSet, FuelLimits, RepoPath};
@@ -273,7 +273,7 @@ enum RulesAction {
         #[arg(long, env = "FOUINE_OCI_TOKEN")]
         token: Option<String>,
     },
-    /// Diff two `.rpack` bundles offline (YAML patch + optional warm-CAS `--impact <dir>` finding delta).
+    /// Diff two `.rpack` bundles offline (compiled definition patch + optional warm-CAS `--impact <dir>` finding delta).
     Diff {
         /// Base pack (omit both args to diff `embedded` vs `.fouine.yaml` stack).
         from: Option<String>,
@@ -288,7 +288,7 @@ enum RulesAction {
         #[arg(long)]
         cache_dir: Option<PathBuf>,
     },
-    /// Print the exact Apache-2.0 YAML source, CWEs, and metadata of a rule.
+    /// Print the compiled definition and metadata of a rule.
     Show {
         rule_id: String,
         #[arg(long)]
@@ -390,6 +390,59 @@ fn cli_wall_clock_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+/// CLI-only UTC ISO date (`YYYY-MM-DD`) so `.fouine.yaml` `ignore[].expires` is enforced
+/// when `--reference-date` is omitted. Library `ScanConfig::default()` stays wall-clock-free.
+#[allow(clippy::disallowed_methods)]
+fn current_utc_iso_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    // Howard Hinnant's civil-from-days algorithm (UTC, Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn is_subtarget_of_enclosing_workspace(target: &Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let (Ok(canon_cwd), Ok(canon_target)) = (fs::canonicalize(&cwd), fs::canonicalize(target))
+    else {
+        return false;
+    };
+    if canon_target == canon_cwd || !canon_target.starts_with(&canon_cwd) {
+        return false;
+    }
+    if canon_target.is_dir() && canon_target.join(".git").exists() {
+        return false;
+    }
+    let mut cur = canon_target.parent();
+    while let Some(dir) = cur {
+        if dir.join(".git").exists()
+            || dir.join(".fouine.yaml").exists()
+            || dir.join(".fouineignore").exists()
+        {
+            return true;
+        }
+        if dir == canon_cwd {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Scan(args) => {
@@ -425,7 +478,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 fail_on_findings,
             } = *args;
             let (workspace_root, sub_targets): (PathBuf, Vec<PathBuf>) =
-                if targets.len() == 1 && targets[0].is_dir() {
+                if targets.len() == 1 && is_subtarget_of_enclosing_workspace(&targets[0]) {
+                    (PathBuf::from("."), targets)
+                } else if targets.len() == 1 && targets[0].is_dir() {
                     (targets[0].clone(), Vec::new())
                 } else if targets.len() == 1 && targets[0].is_file() {
                     let parent = targets[0]
@@ -506,8 +561,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 base_commit_sha: None,
                 exclude_paths: resolved.exclude_paths,
                 ignores: resolved.ignores,
-                reference_date,
+                reference_date: reference_date.or_else(|| Some(current_utc_iso_date())),
                 rulepacks: resolved.provenance,
+                partial_scope: false,
+                target_paths: Vec::new(),
                 extra_notifications: resolved.extra_notifications,
             };
 
@@ -543,12 +600,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .count();
             let suppressed_count = out.findings.len() - active_count;
 
+            let rich = std::io::IsTerminal::is_terminal(&std::io::stdout());
             for f in &out.findings {
+                let label = f.concern.label(rich);
                 let cwe = f
                     .cwe_ids
                     .first()
-                    .map(|c| format!("CWE-{c}"))
-                    .unwrap_or_else(|| "CWE-none".into());
+                    .map(|c| format!("{label} · CWE-{c}"))
+                    .unwrap_or_else(|| label.into());
                 let sup_tag = if f.suppression.is_some() {
                     " [suppressed]"
                 } else {
@@ -576,6 +635,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         f.message
                     );
                 }
+            }
+            let gaps = out
+                .notifications
+                .iter()
+                .filter(|n| !matches!(n, fouine_sarif::ScanNotification::Info { .. }))
+                .count();
+            let cov = out
+                .sarif
+                .runs
+                .first()
+                .and_then(|r| r.properties.as_ref())
+                .map(|p| &p.hibou_coverage);
+            let eff_excluded = cov
+                .map(|c| c.excluded_paths.len())
+                .unwrap_or(scan_cfg.exclude_paths.len());
+            let eff_partial = cov.is_some_and(|c| c.effective_scope != "full");
+            if gaps > 0 || !sub_targets.is_empty() || eff_excluded > 0 || eff_partial {
+                eprintln!(
+                    "fouine: incomplete workspace coverage ({gaps} diagnostics, {} selected targets, {eff_excluded} exclusions). Review scope and SARIF notifications before interpreting absent findings.",
+                    sub_targets.len(),
+                );
             }
             let elapsed = scan_started.elapsed();
             let elapsed_str = if elapsed.as_secs() >= 1 {
@@ -1058,10 +1138,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     let (kind, path_str) = spec
                         .split_once('=')
                         .ok_or("baseline must be formatted as <scanner>=<path.sarif>")?;
-                    if !is_reviewed_open_source_scanner(kind) {
-                        eprintln!(
-                            "fouine: notice: `{kind}` is not on the list of open-source scanners reviewed for comparison. Its terms may restrict comparing, benchmarking or publishing its output; this command grants no such right. See docs/LICENSING-NOTES.md."
-                        );
+                    if let Some(caveat) = validate_comparison_scanner(kind)? {
+                        eprintln!("fouine: note: `{kind}` comparison conditions: {caveat}");
                     }
                     let body = fs::read_to_string(path_str)?;
                     let base_obs = parse_sarif_observations(kind, &body)?;
@@ -1126,10 +1204,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     let (name, cmd) = r
                         .split_once('=')
                         .ok_or("runner must be formatted as <name>=<command>")?;
-                    if !is_reviewed_open_source_scanner(name) {
-                        eprintln!(
-                            "fouine: notice: `{name}` is not on the list of open-source scanners reviewed for comparison. Its terms may restrict benchmarking it or publishing the result; this command grants no such right. See docs/LICENSING-NOTES.md."
-                        );
+                    if let Some(caveat) = validate_comparison_scanner(name)? {
+                        eprintln!("fouine: note: `{name}` comparison conditions: {caveat}");
                     }
                     specs.push(RunnerSpec {
                         name: name.to_string(),

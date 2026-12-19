@@ -9,8 +9,14 @@ permissions:
   contents: read
 
 jobs:
+  iac-validation:
+    uses: ./.github/workflows/iac-validation.yml
+    permissions:
+      contents: read
+
   publish-rules:
-    name: Verify, compile & publish signed Apache-2.0 rulepack (OCI + Release)
+    needs: iac-validation
+    name: Verify, compile & publish signed first-party rulepack (OCI + Release)
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -7,11 +7,50 @@ use fouine_core::{
     SinkModelId, SourceModelId, SpanRegion, SuppressionRecord,
 };
 use fouine_ir::{
-    CallableSummary, LabelBitSet, LanguageId, OriginSpan, SanitizerBitSet, SummaryOrigin,
-    SummaryTarget, UnitFacts,
+    CallableSummary, FindingDependencies, FindingDependencyKind, LabelBitSet, LanguageId,
+    OriginSpan, SanitizerBitSet, SummaryOrigin, SummaryTarget, UnitFacts,
 };
 
 use crate::{SymbolGraph, TaintSolveOutput};
+
+/// The primary effect of a finding, independent of its severity and source.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Concern {
+    Security,
+    Reliability,
+    Performance,
+    Maintainability,
+    Unclassified,
+}
+
+impl Concern {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Security => "security",
+            Self::Reliability => "reliability",
+            Self::Performance => "performance",
+            Self::Maintainability => "maintainability",
+            Self::Unclassified => "unclassified",
+        }
+    }
+
+    pub fn label(self, rich: bool) -> &'static str {
+        match (self, rich) {
+            (Self::Security, true) => "🛡️ Security",
+            (Self::Reliability, true) => "🔧 Reliability",
+            (Self::Performance, true) => "⚡ Performance",
+            (Self::Maintainability, true) => "🧹 Maintainability",
+            (Self::Security, false) => "Security",
+            (Self::Reliability, false) => "Reliability",
+            (Self::Performance, false) => "Performance",
+            (Self::Maintainability, false) => "Maintainability",
+            (Self::Unclassified, _) => "Unclassified",
+        }
+    }
+}
+
+pub type RuleMetadata = DetMap<String, (String, Vec<u32>, FindingSeverity, Concern)>;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +137,7 @@ pub struct TaintRuleSpec {
     pub rule_id: RuleId,
     pub rule_name: String,
     pub languages: Vec<fouine_ir::LanguageId>,
+    pub concern: Concern,
     pub cwe_ids: Vec<u32>,
     pub severity: FindingSeverity,
     pub message: String,
@@ -111,6 +151,7 @@ pub struct TaintRuleSpec {
 pub struct Finding {
     pub rule_id: RuleId,
     pub rule_name: String,
+    pub concern: Concern,
     pub cwe_ids: Vec<u32>,
     pub severity: FindingSeverity,
     pub message: String,
@@ -120,6 +161,8 @@ pub struct Finding {
     pub flow_hash: Option<String>,
     pub code_flow: Vec<CodeFlowStep>,
     pub suppression: Option<InSourceSuppression>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<FindingDependencies>,
 }
 
 /// Move-resilient `matchBasedId/v1` fingerprint (`ADR-010 §3.1`):
@@ -177,7 +220,7 @@ pub fn stitch_findings(
     graph: &SymbolGraph,
     solved: &TaintSolveOutput,
     rules: &[TaintRuleSpec],
-    ast_rule_meta: &DetMap<String, (String, Vec<u32>, FindingSeverity)>,
+    ast_rule_meta: &RuleMetadata,
 ) -> Vec<Finding> {
     let units_by_path: DetMap<RepoPath, &UnitFacts> =
         units.iter().map(|u| (u.path.clone(), u)).collect();
@@ -298,9 +341,18 @@ pub fn stitch_findings(
                     }
                 });
 
+                let mut dep_files = vec![sink_path.clone()];
+                for step in &flow_steps {
+                    if !dep_files.contains(&step.path) {
+                        dep_files.push(step.path.clone());
+                    }
+                }
+                dep_files.sort();
+                dep_files.dedup();
                 findings.push(Finding {
                     rule_id: rule.rule_id.clone(),
                     rule_name: rule.rule_name.clone(),
+                    concern: rule.concern,
                     cwe_ids: rule.cwe_ids.clone(),
                     severity: rule.severity,
                     message: rule.message.clone(),
@@ -310,6 +362,11 @@ pub fn stitch_findings(
                     flow_hash,
                     code_flow: flow_steps,
                     suppression,
+                    dependencies: Some(FindingDependencies {
+                        scope: FindingDependencyKind::Workspace,
+                        scope_path: None,
+                        files: dep_files,
+                    }),
                 });
             }
         }
@@ -347,10 +404,17 @@ pub fn stitch_findings(
 
         for cand in &unit.ast_findings {
             let line_idx = line_idx.expect("checked Some above");
-            let (rule_name, cwe_ids, severity) = ast_rule_meta
+            let (rule_name, cwe_ids, severity, concern) = ast_rule_meta
                 .get(&cand.rule_id)
                 .cloned()
-                .unwrap_or_else(|| (cand.rule_id.clone(), vec![710], FindingSeverity::Warning));
+                .unwrap_or_else(|| {
+                    (
+                        cand.rule_id.clone(),
+                        Vec::new(),
+                        FindingSeverity::Warning,
+                        Concern::Unclassified,
+                    )
+                });
 
             let region = line_idx
                 .region(cand.span.start_byte as usize, cand.span.end_byte as usize)
@@ -388,9 +452,36 @@ pub fn stitch_findings(
             let suppression =
                 match_suppression(&unit.suppressions, &cand.rule_id, region.start_line);
 
+            let dependencies = cand.dependencies.clone().unwrap_or_else(|| {
+                let mut files = vec![unit.path.clone()];
+                if let Some(ref origin) = cand.origin {
+                    if !files.contains(&origin.template_span.path) {
+                        files.push(origin.template_span.path.clone());
+                    }
+                    if let Some(ref vo) = origin.value_origin
+                        && !files.contains(&vo.path)
+                    {
+                        files.push(vo.path.clone());
+                    }
+                    for hc in &origin.helper_chain {
+                        if !files.contains(&hc.path) {
+                            files.push(hc.path.clone());
+                        }
+                    }
+                }
+                files.sort();
+                files.dedup();
+                FindingDependencies {
+                    scope: FindingDependencyKind::File,
+                    scope_path: None,
+                    files,
+                }
+            });
+
             findings.push(Finding {
                 rule_id: RuleId::new(cand.rule_id.clone()),
                 rule_name,
+                concern,
                 cwe_ids,
                 severity,
                 message: cand.message.clone(),
@@ -400,6 +491,7 @@ pub fn stitch_findings(
                 flow_hash: None,
                 code_flow,
                 suppression,
+                dependencies: Some(dependencies),
             });
         }
 
@@ -414,7 +506,8 @@ pub fn stitch_findings(
             findings.push(Finding {
                 rule_id: RuleId::new("H-META-001"),
                 rule_name: "invalid-suppression".into(),
-                cwe_ids: vec![710],
+                concern: Concern::Unclassified,
+                cwe_ids: vec![],
                 severity: FindingSeverity::Warning,
                 message: msg.clone(),
                 path: unit.path.clone(),
@@ -423,6 +516,11 @@ pub fn stitch_findings(
                 flow_hash: None,
                 code_flow: Vec::new(),
                 suppression: None,
+                dependencies: Some(FindingDependencies {
+                    scope: FindingDependencyKind::File,
+                    scope_path: None,
+                    files: vec![unit.path.clone()],
+                }),
             });
         }
     }

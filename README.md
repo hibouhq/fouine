@@ -88,9 +88,14 @@ ignore:
     expires: "2027-06-01"
 ```
 
+**Pre-GA format change.** Only FRPK v2 loads. Rebuild older packs from the
+original YAML using `fouine rules compile`, verify fixtures and repin to a new
+release. Keep YAML under version control. The runtime pack contains compiled
+definitions and omits source files and tests.
+
 ```sh
 # Inspect any built-in rule definition or secret detector
-fouine rules show H-GO-002
+fouine rules show H-GO-008
 
 # Upgrade pinned rulepacks in .fouine.yaml (defaults to --major compatible with running engine)
 fouine rules upgrade --dry-run --impact .
@@ -99,7 +104,7 @@ fouine rules upgrade              # or: --minor (new rules only) / --patch (FP f
 # Fetch & verify exact rulepacks pinned in .fouine.yaml into local cache (for CI / offline)
 fouine rules pull
 
-# Diff rule YAML changes AND exact finding delta on your codebase (reusing warm CAS)
+# Diff compiled definitions AND exact finding delta on your codebase (reusing warm CAS)
 fouine rules diff 1.2.3 1.3.0 -p --impact .
 
 # One-off ephemeral scan against another version without editing .fouine.yaml
@@ -126,13 +131,17 @@ fouine bench compare \
   --out-dir ./bench-report
 ```
 
-`fouine bench` knows a list of open-source scanners whose licence allows comparing and publishing results. For any other name it prints a licensing notice; see [`docs/LICENSING-NOTES.md`](docs/LICENSING-NOTES.md).
+The scanner list in `fouine bench` controls when it prints a licensing notice. Before running or publishing any comparison, review the exact tool, checks and corpus under [`docs/LICENSING-NOTES.md`](docs/LICENSING-NOTES.md).
 
 ---
 
 ## Suppressions & CWEs
 
-Every first-party finding pairs a canonical **domain-scoped rule ID** (`H-<DOMAIN>-<NNN>`) with a descriptive kebab-case slug and validated **CWE ID(s)** — for example `[CWE-89] H-JAVA-001 (sql-injection)`, `[CWE-78] H-GO-002 (command-injection)`, or `[CWE-250] H-K8S-001 (privileged-container)` (`JAVA`, `GO`, `RUST`, `TS`, `PY`, `CS`, `KT`, `PHP`, `CPP`, `RB`, `K8S`, `TF`, `DOCKER`, `SEC`, `META`).
+[Browse the full rule inventory](docs/rule-inventory.md) by Fouine ID, source file,
+category or reviewed upstream ID. A rule has one primary concern, independent
+of its severity. Security rules include a CWE. Reliability, performance and
+maintainability findings omit security metadata. In the IDE, combine a source
+filter with a category, for example `type:iac concern:maintainability`.
 
 To suppress a false positive or accepted risk across **SAST**, **IaC**, or **Secrets** in `//`, `#`, `/* ... */`, `--`, or `<!-- ... -->` comments, use `#nosec` (matching `gosec` ergonomics) with a selector (rule ID or slug) and a mandatory justification after `--`:
 

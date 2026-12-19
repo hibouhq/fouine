@@ -22,17 +22,40 @@ use fouine_core::DetMap;
 
 use crate::CacheError;
 
-pub const MAX_RPACK_BYTES: usize = 16 * 1024 * 1024;
+pub use fouine_core::MAX_RPACK_BYTES;
+
+pub fn read_rpack(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_RPACK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RPACK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "encoded rulepack exceeds 16 MiB",
+        ));
+    }
+    Ok(bytes)
+}
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
-pub const FOUINE_RPACK_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.v1+zstd";
-pub const FOUINE_CONFIG_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.config.v1+json";
+pub const FOUINE_RPACK_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.v2+zstd";
+pub const FOUINE_TESTS_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.tests.v2+zstd";
+pub const FOUINE_CONFIG_MEDIA_TYPE: &str = "application/vnd.hibou.fouine.rpack.config.v2+json";
 
 pub const ANN_VERSION: &str = "org.opencontainers.image.version";
 pub const ANN_SOURCE: &str = "org.opencontainers.image.source";
 pub const ANN_FORMAT_VERSION: &str = "dev.hibou.fouine.rpack.format_version";
 pub const ANN_MIN_ENGINE_VERSION: &str = "dev.hibou.fouine.min_engine_version";
 pub const ANN_SIGNATURE: &str = "dev.hibou.fouine.signature";
+pub const ANN_MANIFEST_SIGNATURE: &str = "dev.hibou.fouine.manifest_signature";
+pub const ANN_TESTS_SHA256: &str = "dev.hibou.fouine.tests_sha256";
+pub const ANN_PUBLISHER: &str = "dev.hibou.fouine.publisher";
+pub const ANN_NAMESPACE: &str = "dev.hibou.fouine.namespace";
+pub const ANN_REGISTRY: &str = "dev.hibou.fouine.registry";
+pub const ANN_KEY_ID: &str = "dev.hibou.fouine.key_id";
+pub const ANN_EXPIRES_AT: &str = "dev.hibou.fouine.expires_at";
+pub const ANN_SNAPSHOT_EPOCH: &str = "dev.hibou.fouine.snapshot_epoch";
 
 /// Audited FIPS 180-4 SHA-256 (`sha2` crate, already in workspace lockfile via `ed25519-dalek`)
 /// for standard OCI `@sha256:<64-hex>` transport digest verification (`ADR-014 §4.1`).
@@ -107,8 +130,11 @@ impl RulepackBlobCache {
     }
 
     pub fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, CacheError> {
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CacheError::PackDigestMismatch);
+        }
         let path = self.blob_path(sha256);
-        let bytes = fs::read(&path)?;
+        let bytes = read_rpack(&path)?;
         if sha256_hex(&bytes) != sha256.to_ascii_lowercase() {
             return Err(CacheError::PackDigestMismatch);
         }
@@ -471,7 +497,7 @@ impl OciRulepackClient {
                     .annotations
                     .get(ANN_FORMAT_VERSION)
                     .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(1);
+                    .unwrap_or(0);
                 let manifest_sha256 = desc
                     .digest
                     .strip_prefix("sha256:")
@@ -525,12 +551,16 @@ impl OciRulepackClient {
                     .annotations
                     .get(ANN_FORMAT_VERSION)
                     .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(1);
-                let layer_sha = manifest.layers.first().and_then(|l| {
-                    l.digest
-                        .strip_prefix("sha256:")
-                        .map(str::to_ascii_lowercase)
-                });
+                    .unwrap_or(0);
+                let layer_sha = manifest
+                    .layers
+                    .iter()
+                    .find(|l| l.media_type == FOUINE_RPACK_MEDIA_TYPE)
+                    .and_then(|l| {
+                        l.digest
+                            .strip_prefix("sha256:")
+                            .map(str::to_ascii_lowercase)
+                    });
                 out.push(DiscoveredOciVersion {
                     version,
                     min_engine_version: min_engine,
@@ -581,14 +611,32 @@ impl OciRulepackClient {
         let (manifest, manifest_sha) = self.fetch_manifest(base, repository, &manifest_ref)?;
         let layer = manifest
             .layers
-            .first()
-            .ok_or_else(|| CacheError::Http("OCI rulepack manifest has no layers".into()))?;
+            .iter()
+            .find(|layer| layer.media_type == FOUINE_RPACK_MEDIA_TYPE)
+            .ok_or_else(|| {
+                CacheError::Http("missing FRPK v2 layer, rebuild and repin the pack".into())
+            })?;
+        if layer.size > MAX_RPACK_BYTES as u64
+            || manifest
+                .layers
+                .iter()
+                .filter(|layer| layer.media_type == FOUINE_RPACK_MEDIA_TYPE)
+                .count()
+                != 1
+        {
+            return Err(CacheError::Http(
+                "oversized or ambiguous runtime layer".into(),
+            ));
+        }
         let layer_sha = layer
             .digest
             .strip_prefix("sha256:")
             .ok_or_else(|| CacheError::Http("OCI layer digest missing sha256: prefix".into()))?
             .to_ascii_lowercase();
 
+        if layer_sha.len() != 64 || !layer_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CacheError::PackDigestMismatch);
+        }
         if let Some(exp) = expected_sha256 {
             let exp_lower = exp.to_ascii_lowercase();
             if manifest_sha != exp_lower && layer_sha != exp_lower {
@@ -608,7 +656,7 @@ impl OciRulepackClient {
                 "rulepack blob exceeded {MAX_RPACK_BYTES} byte cap"
             )));
         }
-        if sha256_hex(&rpack_bytes) != layer_sha {
+        if rpack_bytes.len() as u64 != layer.size || sha256_hex(&rpack_bytes) != layer_sha {
             return Err(CacheError::PackDigestMismatch);
         }
 
@@ -891,6 +939,280 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+pub fn generate_ed25519_keypair(seed: [u8; 32]) -> (SigningKey, String) {
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+    let mut hex = String::with_capacity(64);
+    for b in pub_bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    (signing_key, format!("ed25519:{hex}"))
+}
+
+/// Signed manifest binding a runtime FRPK v2 artifact and an optional isolated
+/// verification-fixture bundle to the same publisher identity and signature (`ADR-019`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedPackManifest {
+    pub version: String,
+    pub format_version: u32,
+    pub min_engine_version: String,
+    pub runtime_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_sha256: Option<String>,
+    pub publisher: String,
+    pub namespace: String,
+    pub registry: String,
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub snapshot_epoch: u64,
+    pub signature: String,
+}
+
+impl SignedPackManifest {
+    pub fn canonical_signing_payload(&self) -> Vec<u8> {
+        let mut buf = Vec::from(&b"fouine.signed-pack-manifest.v2\0"[..]);
+        let push_field = |buf: &mut Vec<u8>, val: &str| {
+            let bytes = val.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        push_field(&mut buf, &self.version);
+        buf.extend_from_slice(&self.format_version.to_be_bytes());
+        push_field(&mut buf, &self.min_engine_version);
+        push_field(&mut buf, &self.runtime_sha256);
+        push_field(&mut buf, self.tests_sha256.as_deref().unwrap_or(""));
+        push_field(&mut buf, &self.publisher);
+        push_field(&mut buf, &self.namespace);
+        push_field(&mut buf, &self.registry);
+        push_field(&mut buf, &self.key_id);
+        push_field(&mut buf, self.expires_at.as_deref().unwrap_or(""));
+        buf.extend_from_slice(&self.snapshot_epoch.to_be_bytes());
+        buf
+    }
+
+    pub fn to_oci_manifest(&self, runtime_size: u64, tests_size: Option<u64>) -> OciManifest {
+        let mut layers = vec![OciDescriptor {
+            media_type: FOUINE_RPACK_MEDIA_TYPE.into(),
+            digest: format!("sha256:{}", self.runtime_sha256),
+            size: runtime_size,
+            annotations: DetMap::new(),
+        }];
+        if let (Some(tsha), Some(tsize)) = (&self.tests_sha256, tests_size) {
+            layers.push(OciDescriptor {
+                media_type: FOUINE_TESTS_MEDIA_TYPE.into(),
+                digest: format!("sha256:{tsha}"),
+                size: tsize,
+                annotations: DetMap::new(),
+            });
+        }
+        let mut annotations = DetMap::new();
+        annotations.insert(ANN_VERSION.into(), self.version.clone());
+        annotations.insert(ANN_FORMAT_VERSION.into(), self.format_version.to_string());
+        annotations.insert(
+            ANN_MIN_ENGINE_VERSION.into(),
+            self.min_engine_version.clone(),
+        );
+        annotations.insert(ANN_PUBLISHER.into(), self.publisher.clone());
+        annotations.insert(ANN_NAMESPACE.into(), self.namespace.clone());
+        annotations.insert(ANN_REGISTRY.into(), self.registry.clone());
+        annotations.insert(ANN_KEY_ID.into(), self.key_id.clone());
+        annotations.insert(ANN_SNAPSHOT_EPOCH.into(), self.snapshot_epoch.to_string());
+        annotations.insert(ANN_MANIFEST_SIGNATURE.into(), self.signature.clone());
+        if let Some(ref exp) = self.expires_at {
+            annotations.insert(ANN_EXPIRES_AT.into(), exp.clone());
+        }
+        if let Some(ref tsha) = self.tests_sha256 {
+            annotations.insert(ANN_TESTS_SHA256.into(), tsha.clone());
+        }
+        let cfg_bytes = serde_json::to_vec(self).unwrap_or_default();
+        OciManifest {
+            schema_version: 2,
+            media_type: OCI_MANIFEST_MEDIA_TYPE.into(),
+            config: OciDescriptor {
+                media_type: FOUINE_CONFIG_MEDIA_TYPE.into(),
+                digest: format!("sha256:{}", sha256_hex(&cfg_bytes)),
+                size: cfg_bytes.len() as u64,
+                annotations: DetMap::new(),
+            },
+            layers,
+            annotations,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_pack_manifest(
+    version: &str,
+    format_version: u32,
+    min_engine_version: &str,
+    runtime_bytes: &[u8],
+    tests_bytes: Option<&[u8]>,
+    publisher: &str,
+    namespace: &str,
+    registry: &str,
+    key_id: &str,
+    expires_at: Option<&str>,
+    snapshot_epoch: u64,
+    signing_key: &SigningKey,
+) -> SignedPackManifest {
+    let mut manifest = SignedPackManifest {
+        version: version.into(),
+        format_version,
+        min_engine_version: min_engine_version.into(),
+        runtime_sha256: sha256_hex(runtime_bytes),
+        tests_sha256: tests_bytes.map(sha256_hex),
+        publisher: publisher.into(),
+        namespace: namespace.into(),
+        registry: registry.into(),
+        key_id: key_id.into(),
+        expires_at: expires_at.map(String::from),
+        snapshot_epoch,
+        signature: String::new(),
+    };
+    let payload = manifest.canonical_signing_payload();
+    manifest.signature = sign_rpack_bytes(&payload, signing_key);
+    manifest
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrustedSigningKey {
+    pub key_id: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublisherTrustPolicy {
+    pub allowed_registries: fouine_core::DetSet<String>,
+    pub publisher_keys: DetMap<String, Vec<TrustedSigningKey>>,
+    pub namespace_owners: DetMap<String, String>,
+    pub revoked_key_ids: fouine_core::DetSet<String>,
+    pub reference_date: String,
+}
+
+/// Verifies registry allowlist, namespace ownership, anti-replay snapshot epoch,
+/// expiry, key revocation/rotation, Ed25519 signature, runtime digest, and optional
+/// isolated test artifact binding (`ADR-014`, `ADR-019`, Hibou `ADR-071`).
+pub fn verify_signed_pack_manifest(
+    manifest: &SignedPackManifest,
+    runtime_bytes: &[u8],
+    tests_bytes: Option<&[u8]>,
+    require_tests: bool,
+    policy: &PublisherTrustPolicy,
+    min_snapshot_epoch: Option<u64>,
+) -> Result<(), CacheError> {
+    if !policy.allowed_registries.contains(&manifest.registry) {
+        return Err(CacheError::Http(format!(
+            "untrusted registry `{}`",
+            manifest.registry
+        )));
+    }
+    if policy.namespace_owners.get(&manifest.namespace) != Some(&manifest.publisher) {
+        return Err(CacheError::Http(format!(
+            "publisher `{}` is not authorized for namespace `{}`",
+            manifest.publisher, manifest.namespace
+        )));
+    }
+    if let Some(min_ep) = min_snapshot_epoch
+        && manifest.snapshot_epoch < min_ep
+    {
+        return Err(CacheError::Http(format!(
+            "snapshot replay rejected: epoch {} < minimum {min_ep}",
+            manifest.snapshot_epoch
+        )));
+    }
+    if let Some(ref exp) = manifest.expires_at
+        && exp.as_str() < policy.reference_date.as_str()
+    {
+        return Err(CacheError::Http(format!(
+            "manifest expired on {exp} (reference date {})",
+            policy.reference_date
+        )));
+    }
+    if policy.revoked_key_ids.contains(&manifest.key_id) {
+        return Err(CacheError::Http(format!(
+            "signing key `{}` is revoked",
+            manifest.key_id
+        )));
+    }
+    let key = policy
+        .publisher_keys
+        .get(&manifest.publisher)
+        .and_then(|keys| keys.iter().find(|k| k.key_id == manifest.key_id))
+        .ok_or_else(|| {
+            CacheError::Http(format!(
+                "unknown signing key `{}` for publisher `{}`",
+                manifest.key_id, manifest.publisher
+            ))
+        })?;
+    if key.revoked {
+        return Err(CacheError::Http(format!(
+            "signing key `{}` is revoked",
+            key.key_id
+        )));
+    }
+    if let Some(ref not_after) = key.not_after
+        && not_after.as_str() < policy.reference_date.as_str()
+    {
+        return Err(CacheError::Http(format!(
+            "signing key `{}` expired on {not_after} (reference date {})",
+            key.key_id, policy.reference_date
+        )));
+    }
+    let verifying_key = parse_ed25519_public_key(&key.public_key)?;
+    let payload = manifest.canonical_signing_payload();
+    verify_rpack_signature(&payload, &manifest.signature, &verifying_key)?;
+    if sha256_hex(runtime_bytes) != manifest.runtime_sha256 {
+        return Err(CacheError::PackDigestMismatch);
+    }
+    if require_tests && (manifest.tests_sha256.is_none() || tests_bytes.is_none()) {
+        return Err(CacheError::Http(
+            "verification requires bound test artifact".into(),
+        ));
+    }
+    if let Some(tb) = tests_bytes {
+        let actual = sha256_hex(tb);
+        if manifest.tests_sha256.as_deref() != Some(actual.as_str()) {
+            return Err(CacheError::PackDigestMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Strictly offline import of a signed rulepack bundle into `RulepackBlobCache`.
+/// Stores ONLY the runtime `.rpack` bytes; isolated test fixtures are never placed
+/// into the runtime blob cache.
+pub fn import_offline_rpack_bundle(
+    cache: &RulepackBlobCache,
+    manifest: &SignedPackManifest,
+    runtime_bytes: &[u8],
+    tests_bytes: Option<&[u8]>,
+    require_tests: bool,
+    policy: &PublisherTrustPolicy,
+    min_snapshot_epoch: Option<u64>,
+) -> Result<PathBuf, CacheError> {
+    verify_signed_pack_manifest(
+        manifest,
+        runtime_bytes,
+        tests_bytes,
+        require_tests,
+        policy,
+        min_snapshot_epoch,
+    )?;
+    let (blob_path, sha) = cache.put_blob(runtime_bytes)?;
+    let alias = format!(
+        "{}/{}:{}",
+        manifest.registry, manifest.namespace, manifest.version
+    );
+    cache.record_ref_alias(&alias, &sha)?;
+    Ok(blob_path)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1016,10 +1338,10 @@ mod tests {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let vk = sk.verifying_key();
         let base = format!("http://{addr}");
-        let payload = b"FRPK\x00\x00\x00\x01mock-rpack-bytes";
+        let payload = b"FRPK\x00\x00\x00\x02mock-rpack-bytes";
 
         let m_sha = client
-            .push_rpack(&base, "acme/rules", "1.2.3", "0.1.0", 1, payload, Some(&sk))
+            .push_rpack(&base, "acme/rules", "1.2.3", "0.1.0", 2, payload, Some(&sk))
             .unwrap();
         let versions = client.list_versions(&base, "acme/rules").unwrap();
         assert_eq!(versions.len(), 1);
@@ -1081,7 +1403,7 @@ mod tests {
                         );
                         let _ = stream.write_all(resp.as_bytes());
                     } else {
-                        let body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":42,"annotations":{"org.opencontainers.image.version":"1.2.3","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"1"}}]}"#;
+                        let body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":42,"annotations":{"org.opencontainers.image.version":"1.2.3","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"2"}}]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
@@ -1209,7 +1531,7 @@ mod tests {
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(&data);
                     } else {
-                        let resp_body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":10,"annotations":{"org.opencontainers.image.version":"0.0.1","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"1"}}]}"#;
+                        let resp_body = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":10,"annotations":{"org.opencontainers.image.version":"0.0.1","dev.hibou.fouine.min_engine_version":"0.1.0","dev.hibou.fouine.rpack.format_version":"2"}}]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -1256,14 +1578,14 @@ mod tests {
         let initial = client.list_versions(&base, "hibouhq/fouine-rules").unwrap();
         assert_eq!(initial.len(), 1);
 
-        let payload = b"FRPK\x00\x00\x00\x01ghcr-push-test";
+        let payload = b"FRPK\x00\x00\x00\x02ghcr-push-test";
         let m_sha = client
             .push_rpack(
                 &base,
                 "hibouhq/fouine-rules",
                 "0.1.0",
                 "0.1.0",
-                1,
+                2,
                 payload,
                 None,
             )

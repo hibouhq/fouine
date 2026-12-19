@@ -6,8 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use fouine_core::{DetMap, DiagnosticCode, RuleId};
-use fouine_ir::{AstFindingCandidate, LanguageId, OriginSpan, ResourceNode, SourceSpan, UnitFacts};
+use fouine_core::{DetMap, DetSet, DiagnosticCode, FuelCounter, FuelLimits, RepoPath, RuleId};
+use fouine_ir::{
+    AstFindingCandidate, FindingDependencies, FindingDependencyKind, LanguageId, OriginSpan,
+    ResourceEdge, ResourceNode, SourceSpan, UnitFacts,
+};
 
 use crate::RuleCompileError;
 
@@ -37,8 +40,19 @@ pub struct AttrPredicate {
     pub values: Vec<String>,
 }
 
+// Scoped to one evaluation. Only predicates reached for this workspace compile.
+type RegexCache<'a> = DetMap<&'a str, Option<regex::Regex>>;
+
 impl AttrPredicate {
     pub fn matches(&self, attrs: &DetMap<String, String>) -> bool {
+        self.matches_cached(attrs, &mut RegexCache::new())
+    }
+
+    fn matches_cached<'a>(
+        &'a self,
+        attrs: &DetMap<String, String>,
+        cache: &mut RegexCache<'a>,
+    ) -> bool {
         let actual = attrs.get(&self.attr).map(String::as_str);
         match self.op {
             AttrOp::Eq => actual == Some(self.value.as_str()),
@@ -55,10 +69,17 @@ impl AttrPredicate {
                 let want_present = self.value != "false";
                 actual.is_some() == want_present
             }
-            AttrOp::Regex => actual
-                .is_some_and(|v| regex::Regex::new(&self.value).is_ok_and(|re| re.is_match(v))),
-            AttrOp::NotRegex => actual
-                .is_none_or(|v| regex::Regex::new(&self.value).is_ok_and(|re| !re.is_match(v))),
+            AttrOp::Regex | AttrOp::NotRegex => {
+                let negative = self.op == AttrOp::NotRegex;
+                let Some(value) = actual else {
+                    return negative;
+                };
+                cache
+                    .entry(&self.value)
+                    .or_insert_with(|| regex::Regex::new(&self.value).ok())
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(value) != negative)
+            }
         }
     }
 }
@@ -224,61 +245,153 @@ fn extract_string_list(val: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
+// A subject can be referenced by bindings in several namespaces. Resolve
+// the subject and the target independently within the same deployment.
+type ResourceKey<'a> = (Option<&'a str>, &'a str, Option<&'a str>, &'a str);
+
+fn target_key<'a>(node: &'a ResourceNode, edge: &'a ResourceEdge) -> ResourceKey<'a> {
+    (
+        node.deployment_unit.as_deref(),
+        &edge.target_kind,
+        edge.target_namespace.as_deref(),
+        &edge.target_name,
+    )
+}
+
+#[derive(Default)]
+struct JoinIndex<'a> {
+    bindings: DetMap<(&'a str, ResourceKey<'a>), Vec<&'a ResourceNode>>,
+    targets: DetMap<ResourceKey<'a>, Vec<&'a ResourceNode>>,
+}
+
+pub type GraphRuleView<'a> = (&'a RuleId, &'a [LanguageId], &'a str, &'a GraphRuleSpec);
+
 /// Evaluates all compiled declarative `GraphRule`s across `units`, appending `AstFindingCandidate`s
 /// with full `OriginSpan` provenance (`values.yaml` / `tfvars` / `locals` dual-location `codeFlows`).
-pub fn evaluate_graph_rules(
+pub fn evaluate_graph_rules(units: &mut [UnitFacts], graph_rules: &[GraphRuleView<'_>]) {
+    evaluate_graph_rules_with_limits(units, graph_rules, FuelLimits::default());
+}
+
+/// Evaluates all compiled declarative `GraphRule`s across `units` under deterministic
+/// `FuelLimits`, populating per-finding `FindingDependencies` and emitting
+/// `fouine.boundary.graph_join_limit` if the join step budget is exhausted while preserving
+/// already-proven positive findings.
+pub fn evaluate_graph_rules_with_limits(
     units: &mut [UnitFacts],
-    graph_rules: &[(RuleId, Vec<LanguageId>, String, &GraphRuleSpec)],
+    graph_rules: &[GraphRuleView<'_>],
+    limits: FuelLimits,
 ) {
     if graph_rules.is_empty() {
         return;
     }
 
-    // Group resource references by `deployment_unit` for cross-resource joins (e.g. RBAC).
-    let mut by_du: DetMap<String, Vec<ResourceNode>> = DetMap::new();
-    let needs_join = graph_rules
+    let mut cache = RegexCache::new();
+    let mut index = JoinIndex::default();
+    let mut subject_edges = DetSet::new();
+    let mut target_edges = DetSet::new();
+    for join in graph_rules
         .iter()
-        .any(|(_, _, _, spec)| spec.join.is_some());
-    if needs_join {
-        for unit in units.iter() {
-            for res in &unit.resources {
-                let du = res.deployment_unit.clone().unwrap_or_default();
-                by_du.entry(du).or_default().push(res.clone());
+        .filter_map(|(_, _, _, s)| s.join.as_ref())
+    {
+        subject_edges.insert(join.subject_edge.as_str());
+        target_edges.insert(join.target_edge.as_str());
+    }
+
+    // Borrow graph facts and mutable output separately. No node clones or
+    // extra copy of every finding, even when the workspace contains joins.
+    let views: Vec<_> = units
+        .iter_mut()
+        .filter(|u| u.skipped.is_none() && !u.resources.is_empty())
+        .map(|u| {
+            (
+                u.language,
+                u.path.clone(),
+                u.resources.as_slice(),
+                &mut u.ast_findings,
+                &mut u.boundary_notices,
+            )
+        })
+        .collect();
+    if !subject_edges.is_empty() {
+        let mut wanted = DetSet::new();
+        for res in views.iter().flat_map(|(_, _, nodes, _, _)| nodes.iter()) {
+            for edge in &res.edges {
+                if subject_edges.contains(edge.relation.as_str()) {
+                    index
+                        .bindings
+                        .entry((&edge.relation, target_key(res, edge)))
+                        .or_default()
+                        .push(res);
+                }
+                if target_edges.contains(edge.relation.as_str()) {
+                    wanted.insert(target_key(res, edge));
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            for res in views.iter().flat_map(|(_, _, nodes, _, _)| nodes.iter()) {
+                let key = (
+                    res.deployment_unit.as_deref(),
+                    res.kind.as_str(),
+                    res.namespace.as_deref(),
+                    res.name.as_str(),
+                );
+                if wanted.contains(&key) {
+                    index.targets.entry(key).or_default().push(res);
+                }
             }
         }
     }
 
-    for unit in units.iter_mut() {
-        if unit.skipped.is_some() || unit.resources.is_empty() {
-            continue;
-        }
-        for (rule_id, langs, msg_tpl, spec) in graph_rules {
-            if !langs.contains(&unit.language) {
-                continue;
+    // Dispatch by resource kind before evaluating predicates. Keep wildcard
+    // rules separate so a large catalog never requires duplicating them.
+    let mut by_kind = DetMap::<&str, Vec<_>>::new();
+    let mut wildcard = Vec::new();
+    for rule in graph_rules {
+        if rule.3.kinds.is_empty() {
+            wildcard.push(rule);
+        } else {
+            for kind in &rule.3.kinds {
+                by_kind.entry(kind).or_default().push(rule);
             }
-            for res in &unit.resources {
-                if !spec.kinds.is_empty() && !spec.kinds.iter().any(|k| k == &res.kind) {
+        }
+    }
+    let mut join_fuel = FuelCounter::new(limits.max_graph_join_steps as u64);
+    let mut join_exhausted = false;
+    for (language, unit_path, resources, findings, boundary_notices) in views {
+        let already_exhausted = join_exhausted;
+        for res in resources {
+            let targeted = by_kind.get(res.kind.as_str()).into_iter().flatten();
+            for &&(rule_id, langs, msg_tpl, spec) in targeted.chain(&wildcard) {
+                if !langs.contains(&language) {
                     continue;
                 }
                 if !spec
                     .where_clauses
                     .iter()
-                    .all(|p| p.matches(&res.attributes))
+                    .all(|p| p.matches_cached(&res.attributes, &mut cache))
                 {
                     continue;
                 }
                 if !spec.where_any.is_empty()
-                    && !spec.where_any.iter().any(|p| p.matches(&res.attributes))
+                    && !spec
+                        .where_any
+                        .iter()
+                        .any(|p| p.matches_cached(&res.attributes, &mut cache))
                 {
                     continue;
                 }
                 if let Some(ref join_spec) = spec.join {
-                    let du = res.deployment_unit.as_deref().unwrap_or("");
-                    let Some(peers) = by_du.get(du) else {
+                    if join_exhausted {
                         continue;
-                    };
-                    if !matches_graph_join(res, join_spec, peers) {
-                        continue;
+                    }
+                    match matches_graph_join(res, join_spec, &index, &mut cache, &mut join_fuel) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(()) => {
+                            join_exhausted = true;
+                            continue;
+                        }
                     }
                 }
 
@@ -304,59 +417,166 @@ pub fn evaluate_graph_rules(
                     .replace("{name}", &res.name)
                     .replace("{id}", &res.id);
 
-                unit.ast_findings.push(AstFindingCandidate {
+                let dependencies =
+                    compute_iac_dependencies(language, &unit_path, res, spec, origin.as_ref());
+
+                findings.push(AstFindingCandidate {
                     rule_id: rule_id.as_str().to_string(),
                     message: rendered_msg,
                     callable_qname: res.id.clone(),
                     span,
                     normalized_match: format!("{}:{}", rule_id.as_str(), res.id),
                     origin,
+                    dependencies: Some(dependencies),
                 });
             }
         }
-        unit.ast_findings.sort();
-        unit.ast_findings.dedup();
+        if join_exhausted && !already_exhausted {
+            boundary_notices.push((
+                DiagnosticCode::GraphJoinLimit.as_str().to_string(),
+                "GraphRule join step budget exceeded".into(),
+            ));
+            boundary_notices.sort();
+            boundary_notices.dedup();
+        }
+        findings.sort();
+        findings.dedup();
     }
 }
 
-fn matches_graph_join(
+fn compute_iac_dependencies(
+    language: LanguageId,
+    unit_path: &RepoPath,
+    res: &ResourceNode,
+    spec: &GraphRuleSpec,
+    origin: Option<&OriginSpan>,
+) -> FindingDependencies {
+    let mut files: Vec<RepoPath> = vec![unit_path.clone()];
+    if let Some(orig) = origin {
+        if !files.contains(&orig.template_span.path) {
+            files.push(orig.template_span.path.clone());
+        }
+        if let Some(ref vo) = orig.value_origin
+            && !files.contains(&vo.path)
+        {
+            files.push(vo.path.clone());
+        }
+        for hc in &orig.helper_chain {
+            if !files.contains(&hc.path) {
+                files.push(hc.path.clone());
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+
+    let dep_unit = res.deployment_unit.as_deref().unwrap_or("");
+    let is_kustomize = dep_unit.starts_with("kustomize:");
+    let is_helm = language == LanguageId::Helm || dep_unit.starts_with("helm:");
+
+    if language == LanguageId::Terraform || is_kustomize {
+        return FindingDependencies {
+            scope: FindingDependencyKind::Workspace,
+            scope_path: None,
+            files,
+        };
+    }
+
+    if is_helm {
+        let s = unit_path.as_str();
+        let chart_dir = if let Some((prefix, _)) = s.split_once("/templates/") {
+            prefix.to_string()
+        } else {
+            String::new()
+        };
+        return FindingDependencies {
+            scope: FindingDependencyKind::Directory,
+            scope_path: Some(chart_dir),
+            files,
+        };
+    }
+
+    if language == LanguageId::Kubernetes {
+        let cross_resource_attr = spec
+            .where_clauses
+            .iter()
+            .chain(spec.where_any.iter())
+            .any(|p| {
+                matches!(
+                    p.attr.as_str(),
+                    "has_network_policy" | "missing_network_policy"
+                )
+            });
+        let cross_file_origin = files.len() > 1;
+        if spec.join.is_some() || cross_resource_attr || cross_file_origin {
+            return FindingDependencies {
+                scope: FindingDependencyKind::Directory,
+                scope_path: Some(unit_path.parent().unwrap_or("").to_string()),
+                files,
+            };
+        }
+        return FindingDependencies {
+            scope: FindingDependencyKind::File,
+            scope_path: None,
+            files: vec![unit_path.clone()],
+        };
+    }
+
+    FindingDependencies {
+        scope: FindingDependencyKind::File,
+        scope_path: None,
+        files: vec![unit_path.clone()],
+    }
+}
+
+fn matches_graph_join<'a>(
     source_res: &ResourceNode,
-    join: &GraphJoinSpec,
-    peers: &[ResourceNode],
-) -> bool {
-    for via in source_res
-        .edges
-        .iter()
-        .filter(|e| e.relation == join.via_edge)
-    {
-        for binding in peers {
+    join: &'a GraphJoinSpec,
+    index: &JoinIndex<'_>,
+    cache: &mut RegexCache<'a>,
+    fuel: &mut FuelCounter,
+) -> Result<bool, ()> {
+    for via in &source_res.edges {
+        fuel.consume(1).map_err(|_| ())?;
+        if via.relation != join.via_edge {
+            continue;
+        }
+        let key = (join.subject_edge.as_str(), target_key(source_res, via));
+        let Some(bindings) = index.bindings.get(&key) else {
+            continue;
+        };
+        for binding in bindings {
+            fuel.consume(1).map_err(|_| ())?;
             if !join.binding_kinds.is_empty()
                 && !join.binding_kinds.iter().any(|k| k == &binding.kind)
             {
                 continue;
             }
-            let binds_subj = binding
-                .edges
-                .iter()
-                .any(|e| e.relation == join.subject_edge && e.target_name == via.target_name);
-            if !binds_subj {
-                continue;
-            }
-            for role_edge in binding
-                .edges
-                .iter()
-                .filter(|e| e.relation == join.target_edge)
-            {
-                let target_ok = peers.iter().any(|t| {
-                    (join.target_kinds.is_empty() || join.target_kinds.iter().any(|k| k == &t.kind))
-                        && t.name == role_edge.target_name
-                        && join.target_where.iter().all(|p| p.matches(&t.attributes))
-                });
-                if target_ok {
-                    return true;
+            for role_edge in &binding.edges {
+                fuel.consume(1).map_err(|_| ())?;
+                if role_edge.relation != join.target_edge {
+                    continue;
+                }
+                if !join.target_kinds.is_empty()
+                    && !join.target_kinds.contains(&role_edge.target_kind)
+                {
+                    continue;
+                }
+                let Some(targets) = index.targets.get(&target_key(binding, role_edge)) else {
+                    continue;
+                };
+                for target in targets {
+                    fuel.consume(1).map_err(|_| ())?;
+                    if join
+                        .target_where
+                        .iter()
+                        .all(|p| p.matches_cached(&target.attributes, cache))
+                    {
+                        return Ok(true);
+                    }
                 }
             }
         }
     }
-    false
+    Ok(false)
 }

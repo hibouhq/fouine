@@ -6,11 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon.workspace = true
+semver.workspace = true
 aho-corasick.workspace = true
 fouine-core.workspace = true
 fouine-ir.workspace = true
 fouine-taint.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

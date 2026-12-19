@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use fouine_core::{ContentDigest, DetMap, DetSet, RepoPath, SkipReason};
-use fouine_taint::{Finding, FindingSeverity};
+use fouine_taint::{Concern, Finding, FindingDependencies};
 
 const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 
@@ -51,6 +51,8 @@ pub struct HibouCoverage {
     pub early_cutoff_hits: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excluded_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -110,6 +112,7 @@ pub struct ReportingDescriptor {
     pub name: String,
     pub short_description: Message,
     pub default_configuration: ReportingConfiguration,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub relationships: Vec<ReportingDescriptorRelationship>,
     pub properties: RuleProperties,
 }
@@ -145,8 +148,9 @@ pub struct ToolComponentReference {
 #[serde(rename_all = "camelCase")]
 pub struct RuleProperties {
     pub tags: Vec<String>,
-    #[serde(rename = "security-severity")]
-    pub security_severity: &'static str,
+    pub fouine_concern: Concern,
+    #[serde(rename = "security-severity", skip_serializing_if = "Option::is_none")]
+    pub security_severity: Option<&'static str>,
     pub precision: &'static str,
 }
 
@@ -170,6 +174,13 @@ pub struct Notification {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ResultProperties {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fouine_dependencies: Option<FindingDependencies>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResultRecord {
     pub rule_id: String,
     pub rule_index: usize,
@@ -183,6 +194,8 @@ pub struct ResultRecord {
     pub code_flows: Vec<CodeFlow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suppressions: Vec<Suppression>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<ResultProperties>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -322,35 +335,32 @@ impl SarifLog {
         sorted_findings.sort();
 
         // Collect unique rules and CWE taxa in deterministic order.
-        let mut rule_map: DetMap<String, (String, Vec<u32>, FindingSeverity, String)> =
-            DetMap::new();
+        let mut rule_map = DetMap::new();
         let mut all_cwes: DetSet<u32> = DetSet::new();
-
         for f in &sorted_findings {
-            for &cwe in &f.cwe_ids {
-                all_cwes.insert(cwe);
-            }
-            rule_map
-                .entry(f.rule_id.as_str().to_string())
-                .or_insert_with(|| {
-                    (
-                        f.rule_name.clone(),
-                        f.cwe_ids.clone(),
-                        f.severity,
-                        f.message.clone(),
-                    )
-                });
+            rule_map.entry(f.rule_id.as_str()).or_insert(f);
         }
 
         let mut rules: Vec<ReportingDescriptor> = Vec::with_capacity(rule_map.len());
         let mut rule_indices: DetMap<String, usize> = DetMap::new();
 
-        for (idx, (id, (name, mut cwes, sev, short_desc))) in rule_map.into_iter().enumerate() {
+        for (idx, (key, f)) in rule_map.into_iter().enumerate() {
+            let id = key.to_owned();
+            let name = f.rule_name.clone();
+            let sev = f.severity;
+            let short_desc = f.message.clone();
+            let security = f.concern == Concern::Security;
+            let mut cwes = if security {
+                f.cwe_ids.clone()
+            } else {
+                Vec::new()
+            };
+            all_cwes.extend(cwes.iter().copied());
             cwes.sort_unstable();
             cwes.dedup();
             rule_indices.insert(id.clone(), idx);
 
-            let mut tags = vec!["security".to_string()];
+            let mut tags = vec![f.concern.as_str().to_string()];
             let mut relationships = Vec::with_capacity(cwes.len());
             for cwe in &cwes {
                 tags.push(format!("external/cwe/cwe-{cwe}"));
@@ -374,7 +384,8 @@ impl SarifLog {
                 relationships,
                 properties: RuleProperties {
                     tags,
-                    security_severity: sev.security_severity(),
+                    fouine_concern: f.concern,
+                    security_severity: security.then(|| sev.security_severity()),
                     precision: "high",
                 },
             });
@@ -473,6 +484,9 @@ impl SarifLog {
                 partial_fingerprints,
                 code_flows,
                 suppressions,
+                properties: f.dependencies.clone().map(|d| ResultProperties {
+                    fouine_dependencies: Some(d),
+                }),
             });
         }
 
@@ -515,15 +529,19 @@ impl SarifLog {
                     },
                     level: "note",
                     message: Message { text: detail },
-                    locations: vec![Location {
-                        physical_location: PhysicalLocation {
-                            artifact_location: ArtifactLocation {
-                                uri: path.as_str().to_string(),
-                                uri_base_id: "%SRCROOT%",
+                    locations: if path.as_str() == "<workspace>" {
+                        Vec::new()
+                    } else {
+                        vec![Location {
+                            physical_location: PhysicalLocation {
+                                artifact_location: ArtifactLocation {
+                                    uri: path.as_str().to_string(),
+                                    uri_base_id: "%SRCROOT%",
+                                },
+                                region: None,
                             },
-                            region: None,
-                        },
-                    }],
+                        }]
+                    },
                 },
                 ScanNotification::ConfigError {
                     descriptor_id,
@@ -594,13 +612,14 @@ impl SarifLog {
 mod tests {
     use super::*;
     use fouine_core::{RuleId, SpanRegion};
-    use fouine_taint::{CodeFlowStep, CodeFlowStepKind, InSourceSuppression};
+    use fouine_taint::{CodeFlowStep, CodeFlowStepKind, FindingSeverity, InSourceSuppression};
 
     #[test]
     fn emits_complete_adr_010_sarif_with_cwes_codeflows_and_suppressions() {
         let finding = Finding {
             rule_id: RuleId::new("H-JAVA-001"),
             rule_name: "jdbc-sqli-concat".into(),
+            concern: Concern::Security,
             cwe_ids: vec![89],
             severity: FindingSeverity::Error,
             message: "Untrusted SQL query".into(),
@@ -642,6 +661,7 @@ mod tests {
             suppression: Some(InSourceSuppression::in_source(
                 "table name from compile-time enum",
             )),
+            dependencies: None,
         };
 
         let log = SarifLog::from_scan(&SarifBuildInput {
@@ -677,6 +697,7 @@ mod tests {
                 recomputed_sccs: 1,
                 early_cutoff_hits: 1,
                 excluded_paths: vec!["vendor/**".into()],
+                target_paths: Vec::new(),
             },
             execution_successful: true,
         });

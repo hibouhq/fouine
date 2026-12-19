@@ -1,5 +1,6 @@
 rules:
   - id: H-GO-009
+    concern: security
     name: weak-cipher
     languages: [go]
     severity: ERROR
@@ -11,6 +12,7 @@ rules:
       - pattern: des.NewTripleDESCipher($KEY)
       - pattern: rc4.NewCipher($KEY)
   - id: H-GO-010
+    concern: security
     name: weak-hash
     languages: [go]
     severity: WARNING
@@ -23,6 +25,7 @@ rules:
       - pattern: sha1.New()
       - pattern: sha1.Sum($X)
   - id: H-GO-011
+    concern: security
     name: tls-deprecated-version
     languages: [go]
     severity: ERROR
@@ -34,6 +37,7 @@ rules:
       - pattern: "MinVersion: tls.VersionTLS10"
       - pattern: "MinVersion: tls.VersionTLS11"
   - id: H-GO-012
+    concern: security
     name: ssh-ignore-host-key
     languages: [go]
     severity: ERROR
@@ -42,6 +46,7 @@ rules:
       cwe: CWE-295
     pattern: ssh.InsecureIgnoreHostKey()
   - id: H-GO-013
+    concern: security
     name: world-writable-permissions
     languages: [go]
     severity: WARNING
@@ -56,6 +61,7 @@ rules:
       - pattern: os.WriteFile($P, $D, 0777)
       - pattern: os.WriteFile($P, $D, 0o777)
   - id: H-GO-014
+    concern: security
     name: jwt-unverified
     languages: [go]
     severity: ERROR
@@ -64,6 +70,7 @@ rules:
       cwe: CWE-347
     pattern: $P.ParseUnverified(...)
   - id: H-GO-015
+    concern: security
     name: cors-wildcard
     languages: [go]
     severity: WARNING
@@ -72,6 +79,7 @@ rules:
       cwe: CWE-942
     pattern: cors.AllowAll()
   - id: H-GO-016
+    concern: security
     name: cookie-insecure
     languages: [go]
     severity: WARNING
@@ -80,6 +88,7 @@ rules:
       cwe: CWE-614
     pattern: "Secure: false"
   - id: H-GO-017
+    concern: security
     name: weak-rsa-key
     languages: [go]
     severity: ERROR
@@ -92,6 +101,7 @@ rules:
           comparison: $BITS < 2048
       - focus-metavariable: $BITS
   - id: H-GO-018
+    concern: security
     name: syscall-exec
     languages: [go]
     severity: WARNING
@@ -100,6 +110,7 @@ rules:
       cwe: CWE-78
     pattern: syscall.Exec(...)
   - id: H-GO-019
+    concern: security
     name: cgi-serve
     languages: [go]
     severity: WARNING
@@ -108,6 +119,7 @@ rules:
       cwe: CWE-78
     pattern: cgi.Serve($H)
   - id: H-GO-020
+    concern: security
     name: http-plaintext-serve
     languages: [go]
     severity: NOTE

@@ -38,7 +38,8 @@ use fouine_taint::{
     solve_taint_summaries_with_jobs, stitch_findings,
 };
 use fouine_worker::{
-    ScanConfig, is_supported_file, is_workspace_file_eligible, load_workspace_files_filtered,
+    ScanConfig, is_supported_file, is_workspace_file_eligible, load_workspace_inputs_with_limits,
+    read_input,
 };
 
 pub mod changes;
@@ -57,6 +58,7 @@ pub struct LspDiagnosticData {
     pub rule_id: String,
     pub match_based_id: String,
     pub category: String,
+    pub concern: fouine_taint::Concern,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwe: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,10 @@ pub struct LspServerState {
     pub uri_overrides: DetMap<RepoPath, String>,
     pub trees: DetMap<RepoPath, Tree>,
     pub cached_units: DetMap<RepoPath, (ContentDigest, UnitFacts)>,
+    skipped_inputs: DetSet<RepoPath>,
+    fouineignore_excluded: Vec<String>,
+    workspace_truncated: bool,
+    ignore_notice_count: usize,
     pub cached_iac: Option<(ContentDigest, Vec<UnitFacts>)>,
     pub cached_secrets: DetMap<RepoPath, (ContentDigest, Vec<Finding>)>,
     pub cached_ir_digests: DetMap<CallableId, ContentDigest>,
@@ -177,6 +183,10 @@ impl LspServerState {
             uri_overrides: DetMap::new(),
             trees: DetMap::new(),
             cached_units: DetMap::new(),
+            skipped_inputs: DetSet::new(),
+            fouineignore_excluded: Vec::new(),
+            workspace_truncated: false,
+            ignore_notice_count: 0,
             cached_iac: None,
             cached_secrets: DetMap::new(),
             cached_ir_digests: DetMap::new(),
@@ -205,6 +215,7 @@ impl LspServerState {
     /// or runs fast IaC evaluation for IaC files, returning UTF-16 diagnostics without blocking on
     /// unrelated code files.
     pub fn did_open_or_change(&mut self, path: RepoPath, text: String) -> Vec<LspDiagnostic> {
+        self.skipped_inputs.remove(&path);
         let text = String::from_utf8(normalize_newlines(text.as_bytes())).unwrap_or(text);
         let old_text = self.buffers.get(&path).map(String::as_str).unwrap_or("");
         let edit =
@@ -253,18 +264,38 @@ impl LspServerState {
                 &graph,
                 &solved,
                 &self.pack.taint_specs,
-                &ast_meta,
+                ast_meta,
             )
-        } else if is_iac_path(&path) {
+        } else if is_iac_path(&path)
+            || (has_kustomization(&self.buffers) && fouine_iac::is_kustomize_input_path(&path))
+        {
+            let include_kustomize_json = has_kustomization(&self.buffers);
             let mut iac_files = DetMap::new();
             for (p, src) in &self.buffers {
-                if is_iac_path(p) {
+                if is_iac_path(p)
+                    || (include_kustomize_json && fouine_iac::is_kustomize_input_path(p))
+                {
                     iac_files.insert(p.clone(), src.clone());
                 }
             }
             let known = self.pack.known_rule_ids();
             let mut iac_units = analyze_iac_workspace(&iac_files, self.config.limits, Some(&known));
-            self.pack.evaluate_iac_graph_rules(&mut iac_units);
+            let skipped_refs: Vec<&RepoPath> = self.skipped_inputs.iter().collect();
+            let excluded = self.effective_excluded_paths();
+            fouine_iac::k8s::invalidate_policy_absence_for_inputs(
+                &mut iac_units,
+                self.global_incomplete_inputs(),
+                &skipped_refs,
+                &excluded,
+            );
+            fouine_iac::terraform::invalidate_terraform_absence_for_inputs(
+                &mut iac_units,
+                self.global_incomplete_inputs(),
+                &skipped_refs,
+                &excluded,
+            );
+            self.pack
+                .evaluate_iac_graph_rules_with_limits(&mut iac_units, self.config.limits);
             for u in &iac_units {
                 if u.path == path {
                     unit_suppressions.extend(u.suppressions.iter().cloned());
@@ -279,7 +310,7 @@ impl LspServerState {
                 &graph,
                 &solved,
                 &self.pack.taint_specs,
-                &ast_meta,
+                ast_meta,
             )
             .into_iter()
             .filter(|f| f.path == path)
@@ -451,17 +482,37 @@ impl LspServerState {
 
         let known = self.pack.known_rule_ids();
         let mut units = code_units;
+        let excluded = self.effective_excluded_paths();
         let iac_digest = {
-            let mut parts: Vec<&[u8]> = vec![self.pack.rpack_digest.as_bytes()];
+            let limits_bytes = serde_json::to_vec(&self.config.limits).unwrap_or_default();
+            let global_inc = [u8::from(self.global_incomplete_inputs())];
+            let mut parts: Vec<&[u8]> = vec![
+                self.pack.rpack_digest.as_bytes(),
+                &global_inc,
+                &limits_bytes,
+            ];
+            for ex in &excluded {
+                parts.push(ex.as_bytes());
+                parts.push(&[0]);
+            }
+            parts.push(&[0xff]);
+            for sp in &self.skipped_inputs {
+                parts.push(sp.as_str().as_bytes());
+                parts.push(&[0]);
+            }
+            let include_kustomize_json = has_kustomization(&self.buffers);
             for (p, src) in &self.buffers {
-                if is_iac_path(p) {
+                if is_iac_path(p)
+                    || (include_kustomize_json && fouine_iac::is_kustomize_input_path(p))
+                {
                     parts.push(p.as_str().as_bytes());
                     parts.push(src.as_bytes());
                 }
             }
-            ContentDigest::hash("fouine.lsp-iac.v1", &parts)
+            ContentDigest::hash("fouine.lsp-iac.v4", &parts)
         };
         let mut iac_units = if !self.buffers.keys().any(is_iac_path) {
+            self.cached_iac = None;
             Vec::new()
         } else if let Some((cached_digest, cached)) = &self.cached_iac
             && *cached_digest == iac_digest
@@ -470,7 +521,21 @@ impl LspServerState {
         } else {
             let mut computed =
                 analyze_iac_workspace(&self.buffers, self.config.limits, Some(&known));
-            self.pack.evaluate_iac_graph_rules(&mut computed);
+            let skipped_refs: Vec<&RepoPath> = self.skipped_inputs.iter().collect();
+            fouine_iac::k8s::invalidate_policy_absence_for_inputs(
+                &mut computed,
+                self.global_incomplete_inputs(),
+                &skipped_refs,
+                &excluded,
+            );
+            fouine_iac::terraform::invalidate_terraform_absence_for_inputs(
+                &mut computed,
+                self.global_incomplete_inputs(),
+                &skipped_refs,
+                &excluded,
+            );
+            self.pack
+                .evaluate_iac_graph_rules_with_limits(&mut computed, self.config.limits);
             self.cached_iac = Some((iac_digest, computed.clone()));
             computed
         };
@@ -601,7 +666,7 @@ impl LspServerState {
             &graph,
             &solved,
             &self.pack.taint_specs,
-            &ast_meta,
+            ast_meta,
         );
         let mut secret_misses: Vec<(&RepoPath, &str, ContentDigest)> = Vec::new();
         for (p, src) in &buf_snapshot {
@@ -634,7 +699,13 @@ impl LspServerState {
             }
         }
         dedup_findings(&mut findings);
-        apply_repo_ignores(&mut findings, &self.config.ignores, None);
+        let known_ids = self.pack.known_rule_ids();
+        let _ = fouine_rules::apply_repo_ignores_audited(
+            &mut findings,
+            &self.config.ignores,
+            self.config.reference_date.as_deref(),
+            Some(&known_ids),
+        );
         self.last_findings = findings.clone();
 
         let prev_files: DetSet<RepoPath> = self
@@ -660,14 +731,54 @@ impl LspServerState {
         by_file
     }
 
+    fn effective_excluded_paths(&self) -> Vec<String> {
+        let mut out = self.config.exclude_paths.clone();
+        out.extend(self.fouineignore_excluded.iter().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn global_incomplete_inputs(&self) -> bool {
+        self.config.partial_scope || self.workspace_truncated || self.ignore_notice_count > 0
+    }
+
+    fn incomplete_inputs(&self) -> bool {
+        !self.skipped_inputs.is_empty()
+            || !self.config.exclude_paths.is_empty()
+            || !self.fouineignore_excluded.is_empty()
+            || self.global_incomplete_inputs()
+            || self.cached_units.values().any(|(_, u)| u.skipped.is_some())
+    }
+
     /// Indexes supported workspace files from `disk_root` without overwriting unsaved open buffers.
     pub fn index_workspace_from_disk(&mut self) -> DetMap<RepoPath, Vec<LspDiagnostic>> {
         let Some(root) = self.disk_root.clone() else {
             return DetMap::new();
         };
         let started = wall_clock_now();
-        let loaded = match load_workspace_files_filtered(&root, &[], &self.config.exclude_paths) {
-            Ok(files) => files,
+        let loaded = match load_workspace_inputs_with_limits(
+            &root,
+            &[],
+            &self.config.exclude_paths,
+            self.config.limits,
+        ) {
+            Ok(inputs) => {
+                self.skipped_inputs = inputs
+                    .skipped
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| !self.open_buffers.contains(p))
+                    .collect();
+                self.fouineignore_excluded = inputs.fouineignore_excluded;
+                self.workspace_truncated = inputs.truncated;
+                self.ignore_notice_count = inputs
+                    .notifications
+                    .iter()
+                    .filter(|n| !matches!(n, fouine_worker::ScanNotification::Info { .. }))
+                    .count();
+                inputs.files
+            }
             Err(err) => {
                 self.state_label = "error".into();
                 self.status_message = Some(format!("Failed to index workspace: {err}"));
@@ -707,10 +818,11 @@ impl LspServerState {
         let eligible = self.is_eligible_path(path);
         if let Some(root) = &self.disk_root {
             let abs = root.join(path.as_str());
-            if eligible
-                && let Ok(raw) = fs::read(&abs)
-                && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
-            {
+            if eligible && abs.exists() {
+                let Ok(text) = read_input(&abs, self.config.limits.max_file_bytes) else {
+                    return self.index_workspace_from_disk();
+                };
+                self.skipped_inputs.remove(path);
                 if self.buffers.get(path).map(String::as_str) == Some(text.as_str()) {
                     return DetMap::new();
                 }
@@ -752,12 +864,19 @@ impl LspServerState {
             let Some(rp) = uri_to_repo_path(&self.root_uri, uri) else {
                 continue;
             };
+            if matches!(
+                rp.file_name(),
+                ".fouineignore" | ".gitignore" | ".fouine.yaml"
+            ) {
+                return self.index_workspace_from_disk();
+            }
             if self.open_buffers.contains(&rp) {
                 continue;
             }
             if *change_type == 3 {
                 // Deleted
-                if self.buffers.remove(&rp).is_some() {
+                let was_skipped = self.skipped_inputs.remove(&rp);
+                if self.buffers.remove(&rp).is_some() || was_skipped {
                     self.cached_units.remove(&rp);
                     self.cached_secrets.remove(&rp);
                     self.trees.remove(&rp);
@@ -767,9 +886,19 @@ impl LspServerState {
                 }
             } else if self.is_eligible_path(&rp) {
                 let abs = root.join(rp.as_str());
-                if let Ok(raw) = fs::read(&abs)
-                    && let Ok(text) = String::from_utf8(normalize_newlines(&raw))
-                    && self.buffers.get(&rp).map(String::as_str) != Some(text.as_str())
+                let Ok(text) = read_input(&abs, self.config.limits.max_file_bytes) else {
+                    self.skipped_inputs.insert(rp.clone());
+                    self.buffers.remove(&rp);
+                    self.cached_units.remove(&rp);
+                    self.cached_secrets.remove(&rp);
+                    self.trees.remove(&rp);
+                    removed.push(rp.clone());
+                    anchor.get_or_insert(rp);
+                    touched_any = true;
+                    continue;
+                };
+                if self.skipped_inputs.remove(&rp)
+                    || self.buffers.get(&rp).map(String::as_str) != Some(text.as_str())
                 {
                     self.buffers.insert(rp.clone(), text);
                     anchor.get_or_insert(rp);
@@ -865,6 +994,7 @@ impl LspServerState {
             rule_id: f.rule_id.as_str().to_string(),
             match_based_id: f.match_based_id.clone(),
             category: self.rule_category(f).to_string(),
+            concern: f.concern,
             cwe: f.cwe_ids.first().copied(),
             suppressed: Some(f.suppression.is_some()),
         });
@@ -1056,6 +1186,19 @@ impl LspServerState {
             "indexedFiles": self.buffers.len(),
             "counts": counts,
         });
+        let gaps = self.cached_iac.as_ref().map_or(0, |(_, units)| {
+            units
+                .iter()
+                .map(|u| u.boundary_notices.len() + usize::from(u.skipped.is_some()))
+                .sum::<usize>()
+        }) + self.ignore_notice_count;
+        out["incompleteCoverage"] =
+            json!(self.incomplete_inputs() || gaps > 0 || self.state_label == "error");
+        out["skippedInputs"] = json!(self.skipped_inputs.len());
+        out["iacDiagnostics"] = json!(gaps);
+        if !self.fouineignore_excluded.is_empty() {
+            out["excludedPaths"] = json!(self.fouineignore_excluded);
+        }
         if let Some(ms) = self.last_scan_ms {
             out["lastScanMs"] = json!(ms);
         }
@@ -1134,6 +1277,7 @@ impl LspServerState {
                 "accepted": false,
                 "type": category,
                 "category": category,
+                "concern": f.concern,
                 "origin": "local",
                 "provenance": "local",
                 "rule": f.rule_id.as_str(),
@@ -1194,21 +1338,16 @@ fn uses_hash_comment(path: &RepoPath) -> bool {
     )
 }
 
+fn has_kustomization(buffers: &DetMap<RepoPath, String>) -> bool {
+    buffers
+        .keys()
+        .any(|p| matches!(p.file_name(), "kustomization.yaml" | "kustomization.yml"))
+}
+
 fn is_iac_path(path: &RepoPath) -> bool {
-    let fname = path.file_name();
-    if fname == "Dockerfile"
-        || fname.starts_with("Dockerfile.")
-        || fname.ends_with(".Dockerfile")
-        || fname == "Containerfile"
-        || fname.starts_with("Containerfile.")
-        || fname == "Chart.yaml"
-    {
-        return true;
-    }
-    matches!(
-        path.extension(),
-        Some("yaml" | "yml" | "tpl" | "tf" | "tfvars" | "dockerfile")
-    )
+    fouine_iac::is_dockerfile_path(path)
+        || fouine_iac::is_terraform_path(path)
+        || fouine_iac::is_helm_input_path(path)
 }
 
 fn line_at_0based(src: &str, line_0: u32) -> Option<&str> {
@@ -1345,6 +1484,7 @@ fn finding_to_lsp_diagnostic_with_buffers(
         FindingSeverity::Warning => 2,
         FindingSeverity::Note => 3,
     };
+    let category_label = f.concern.label(true);
     let cwe_tag = f
         .cwe_ids
         .first()
@@ -1373,9 +1513,12 @@ fn finding_to_lsp_diagnostic_with_buffers(
         code: f.rule_id.as_str().to_string(),
         source: "fouine".into(),
         message: if f.rule_name == f.rule_id.as_str() || f.rule_name.is_empty() {
-            format!("{cwe_tag}{}: {}", f.rule_id, f.message)
+            format!("{category_label} · {cwe_tag}{}: {}", f.rule_id, f.message)
         } else {
-            format!("{cwe_tag}{} ({}): {}", f.rule_id, f.rule_name, f.message)
+            format!(
+                "{category_label} · {cwe_tag}{} ({}): {}",
+                f.rule_id, f.rule_name, f.message
+            )
         },
         related_information,
         data: None,
@@ -1436,7 +1579,8 @@ fn parse_local_query(query: &str) -> Result<Vec<Vec<LocalQueryTerm>>, String> {
         let (field, val) = if let Some((k, v)) = body.split_once(':') {
             let key = k.to_ascii_lowercase();
             match key.as_str() {
-                "severity" | "type" | "category" | "file" | "path" | "rule" | "cwe" | "status" => {
+                "severity" | "concern" | "type" | "category" | "file" | "path" | "rule" | "cwe"
+                | "status" => {
                     if v.is_empty() {
                         return Err(format!("missing value after `{key}:`"));
                     }
@@ -1498,6 +1642,7 @@ fn matches_local_query(
         group.iter().all(|term| {
             let matched = match term.field.as_deref() {
                 Some("severity") => sev_str == term.value,
+                Some("concern") => f.concern.as_str() == term.value,
                 Some("type" | "category") => {
                     category == term.value || (term.value == "code" && category == "sast")
                 }
@@ -2027,7 +2172,7 @@ fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
 
 fn unit_cas_key(path: &RepoPath, text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-cas-unit.v11",
+        "fouine.lsp-cas-unit.v12",
         &[
             path.as_str().as_bytes(),
             text.as_bytes(),
@@ -2057,6 +2202,7 @@ fn extract_unit_with_cst(
             known_rule_ids: Some(&known),
             taint_models: lang_models.as_deref(),
         });
+        facts.redact_literals();
         append_cst_and_dynamic_taint_findings(pack, config, path, text, &mut facts, existing_tree);
         return facts;
     }
@@ -2153,8 +2299,13 @@ fn append_cst_and_dynamic_taint_findings(
             message: msg,
             callable_qname: format!("<cst:{}>", facts.path),
             span: m.span,
-            normalized_match: m.normalized_match,
+            normalized_match: fouine_ir::hash_normalized_match(&m.normalized_match),
             origin: None,
+            dependencies: Some(fouine_ir::FindingDependencies {
+                scope: fouine_ir::FindingDependencyKind::File,
+                scope_path: None,
+                files: vec![facts.path.clone()],
+            }),
         });
     }
     facts.ast_findings.sort();

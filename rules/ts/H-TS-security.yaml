@@ -1,5 +1,6 @@
 rules:
   - id: H-TS-010
+    concern: security
     name: new-function-eval
     languages: [ts]
     severity: ERROR
@@ -8,6 +9,7 @@ rules:
       cwe: CWE-95
     pattern: new Function(...)
   - id: H-TS-011
+    concern: security
     name: tls-skip-verify
     languages: [ts]
     severity: ERROR
@@ -16,6 +18,7 @@ rules:
       cwe: CWE-295
     pattern: "rejectUnauthorized: false"
   - id: H-TS-012
+    concern: security
     name: node-tls-reject-unauthorized-zero
     languages: [ts]
     severity: ERROR
@@ -24,6 +27,7 @@ rules:
       cwe: CWE-295
     pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
   - id: H-TS-013
+    concern: security
     name: react-unsafe-html
     languages: [ts]
     severity: WARNING
@@ -32,6 +36,7 @@ rules:
       cwe: CWE-79
     pattern: "dangerouslySetInnerHTML"
   - id: H-TS-014
+    concern: security
     name: document-write-xss
     languages: [ts]
     severity: WARNING
@@ -40,6 +45,7 @@ rules:
       cwe: CWE-79
     pattern: document.write($X)
   - id: H-TS-015
+    concern: security
     name: weak-hash
     languages: [ts]
     severity: WARNING
@@ -52,6 +58,7 @@ rules:
           metavariable: $ALG
           regex: "(?i)^(md5|sha1|sha-1)$"
   - id: H-TS-016
+    concern: security
     name: weak-cipher
     languages: [ts]
     severity: ERROR
@@ -60,6 +67,7 @@ rules:
       cwe: CWE-327
     pattern: crypto.createCipher($ALG, $KEY)
   - id: H-TS-017
+    concern: security
     name: jwt-unverified
     languages: [ts]
     severity: WARNING
@@ -68,6 +76,7 @@ rules:
       cwe: CWE-347
     pattern: jwt.decode($TOK)
   - id: H-TS-018
+    concern: security
     name: jwt-none-alg
     languages: [ts]
     severity: ERROR
@@ -76,6 +85,7 @@ rules:
       cwe: CWE-347
     pattern: 'algorithms: ["none"]'
   - id: H-TS-019
+    concern: security
     name: child-process-shell-true
     languages: [ts]
     severity: ERROR
@@ -84,6 +94,7 @@ rules:
       cwe: CWE-78
     pattern: "shell: true"
   - id: H-TS-020
+    concern: security
     name: cors-wildcard
     languages: [ts]
     severity: WARNING
@@ -92,6 +103,7 @@ rules:
       cwe: CWE-942
     pattern: 'cors({ origin: "*" })'
   - id: H-TS-021
+    concern: security
     name: cookie-insecure
     languages: [ts]
     severity: WARNING

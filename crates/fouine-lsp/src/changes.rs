@@ -64,6 +64,7 @@ pub struct ChangeFinding {
     #[serde(rename = "type")]
     pub kind: String,
     pub category: String,
+    pub concern: fouine_taint::Concern,
     pub origin: String,
     pub provenance: String,
     pub rule: String,
@@ -1104,6 +1105,7 @@ fn to_change_finding(
         severity: sev,
         status: status_str,
         accepted: false,
+        concern: f.concern,
         kind: category.clone(),
         category,
         origin: "local".into(),
@@ -1270,7 +1272,7 @@ fn evaluate_overlay_findings(
             &graph,
             &solved,
             &state.pack.taint_specs,
-            &ast_meta,
+            ast_meta,
         )
     } else {
         Vec::new()

@@ -9,7 +9,7 @@ use fouine_core::{
     ContentDigest, DetMap, DetSet, DiagnosticCode, RuleId, SinkModelId, SourceModelId,
 };
 use fouine_ir::{LabelBitSet, LanguageId, SanitizerBitSet, SourceSpan, TaintModelSet, UnitFacts};
-use fouine_taint::{FindingSeverity, TaintRuleSpec};
+use fouine_taint::{Concern, FindingSeverity, TaintRuleSpec};
 
 pub mod config;
 pub mod cwe;
@@ -22,18 +22,21 @@ pub mod taint_models;
 pub mod verify;
 
 pub use config::{
-    DEFAULT_OCI_REGISTRY, DEFAULT_OCI_REPO, DefaultRulesSpec, IgnoreEntry, OciPackRef,
-    PackConfigEntry, RepoConfig, RulesConfig, ScanSettings, SemVer, UpgradeLevel, UpgradeSelection,
-    VersionCandidate, apply_repo_ignores, glob_matches, parse_retired_rules_yaml,
-    rewrite_config_pins, select_upgrade_candidate, validate_pack_namespaces,
-    validate_pack_namespaces_with_retired,
+    DEFAULT_OCI_REGISTRY, DEFAULT_OCI_REPO, DefaultRulesSpec, IgnoreAuditKind, IgnoreAuditNotice,
+    IgnoreEntry, OciPackRef, PackConfigEntry, RepoConfig, RulesConfig, ScanSettings, SemVer,
+    UpgradeLevel, UpgradeSelection, VersionCandidate, apply_repo_ignores,
+    apply_repo_ignores_audited, glob_matches, parse_retired_rules_yaml, rewrite_config_pins,
+    select_upgrade_candidate, validate_pack_namespaces, validate_pack_namespaces_with_retired,
 };
 pub use cwe::{CweValidationError, normalize_cwe_string, validate_cwe_id};
 pub use diff::{
     ImpactDiff, PackDiff, RuleChangeKind, RuleDiffEntry, diff_findings, diff_packs,
     find_stale_ignore_ids,
 };
-pub use graph_rule::{AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evaluate_graph_rules};
+pub use graph_rule::{
+    AttrOp, AttrPredicate, GraphJoinSpec, GraphRuleSpec, evaluate_graph_rules,
+    evaluate_graph_rules_with_limits,
+};
 pub use matcher::{
     CmpOp, CstMatch, ParsedCstTokens, PatToken, RuleClause, clause_can_match_file_tokens,
     match_cst_clauses, match_cst_clauses_with_tokens, tokenize_pattern,
@@ -52,16 +55,36 @@ pub use verify::{
 
 include!(concat!(env!("OUT_DIR"), "/embedded_rules_manifest.rs"));
 
+const MAX_RPACK_JSON: usize = 128 * 1024 * 1024;
+pub const RPACK_FORMAT: u32 = 2;
 const RPACK_MAGIC: &[u8; 4] = b"FRPK";
 
-fn default_min_engine_version() -> String {
-    "0.1.0".into()
+// All currently supported v2 features share the initial engine floor.
+// Authors may raise it, including to a prerelease of a later engine.
+pub const FRPK_V2_ENGINE_FLOOR: &str = "0.1.0";
+pub const TF_COMPANION_ENGINE_FLOOR: &str = "0.3.0";
+
+fn validate_engine_floor(raw: &str) -> Result<semver::Version, String> {
+    let version = semver::Version::parse(raw)
+        .map_err(|_| format!("invalid minimum engine version: {raw}"))?;
+    if version
+        .cmp_precedence(&semver::Version::parse(FRPK_V2_ENGINE_FLOOR).expect("v2 floor"))
+        .is_lt()
+    {
+        return Err(format!(
+            "FRPK v2 requires engine >= {FRPK_V2_ENGINE_FLOOR}, declared {raw}"
+        ));
+    }
+    Ok(version)
 }
 
 fn max_engine_version(a: &str, b: &str) -> String {
-    match (config::SemVer::parse(a), config::SemVer::parse(b)) {
+    match (
+        semver::Version::parse(a).ok(),
+        semver::Version::parse(b).ok(),
+    ) {
         (Some(va), Some(vb)) => {
-            if vb > va {
+            if vb.cmp_precedence(&va).is_gt() {
                 b.to_string()
             } else {
                 a.to_string()
@@ -79,32 +102,134 @@ fn default_bundle_version() -> String {
 #[derive(Clone, Debug, Default)]
 struct TopLevelRegexIndex {
     has_cst_or_dynamic_taint: bool,
-    by_lang: DetMap<LanguageId, Vec<(usize, regex::Regex)>>,
-    any_lang: Vec<(usize, regex::Regex)>,
+    by_lang: DetMap<LanguageId, RegexBucket>,
+    any_lang: RegexBucket,
+    compiled: Vec<OnceLock<regex::Regex>>,
+    skip_dfa_cache: Vec<bool>,
 }
 
-/// Compiled binary `.rpack` bundle (`ADR-007 §1`, `ADR-014`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+struct RegexBucket {
+    entries: Vec<usize>,
+    gate: Option<RegexGate>,
+}
+
+#[derive(Clone, Debug)]
+struct RegexGate {
+    literals: AhoCorasick,
+    by_literal: Vec<Vec<usize>>,
+    unconditional: Vec<usize>,
+}
+
+impl RegexBucket {
+    fn build_gate(&mut self, rules: &[CompiledRule]) {
+        if self.entries.len() < 64 {
+            return;
+        }
+        let mut ids = DetMap::new();
+        let mut literals = Vec::new();
+        let mut by_literal = Vec::<Vec<usize>>::new();
+        let mut unconditional = Vec::new();
+        for &idx in &self.entries {
+            let pattern = rules[idx].regex_pattern.as_deref().expect("regex index");
+            if let Some(literal) = required_regex_literal(pattern) {
+                let id = *ids.entry(literal.clone()).or_insert_with(|| {
+                    literals.push(literal);
+                    by_literal.push(Vec::new());
+                    literals.len() - 1
+                });
+                by_literal[id].push(idx);
+            } else {
+                unconditional.push(idx);
+            }
+        }
+        if !literals.is_empty()
+            && let Ok(literals) = AhoCorasick::new(literals)
+        {
+            self.gate = Some(RegexGate {
+                literals,
+                by_literal,
+                unconditional,
+            });
+        }
+    }
+
+    fn candidates(&self, source: &str) -> std::borrow::Cow<'_, [usize]> {
+        use std::borrow::Cow;
+        let Some(gate) = &self.gate else {
+            return Cow::Borrowed(&self.entries);
+        };
+        let mut hits = gate.literals.find_overlapping_iter(source).peekable();
+        if hits.peek().is_none() {
+            return Cow::Borrowed(&gate.unconditional);
+        }
+        let mut selected = gate.unconditional.clone();
+        let mut seen = DetSet::new();
+        for (i, hit) in hits.enumerate() {
+            if i >= self.entries.len() {
+                return Cow::Borrowed(&self.entries);
+            }
+            let id = hit.pattern().as_usize();
+            if seen.insert(id) {
+                selected.extend_from_slice(&gate.by_literal[id]);
+            }
+        }
+        selected.sort_unstable();
+        Cow::Owned(selected)
+    }
+}
+
+// Only unconditional literal nodes are safe. In particular never descend
+// through alternations, optional repetitions or case-folded classes.
+fn required_regex_literal(pattern: &str) -> Option<Vec<u8>> {
+    use regex_syntax::hir::HirKind;
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let parts = match hir.kind() {
+        HirKind::Concat(parts) => parts.as_slice(),
+        _ => std::slice::from_ref(&hir),
+    };
+    parts
+        .iter()
+        .filter_map(|part| match part.kind() {
+            HirKind::Literal(lit) if lit.0.len() >= 4 => Some(lit.0.as_ref()),
+            _ => None,
+        })
+        .max_by_key(|lit| lit.len())
+        .map(<[u8]>::to_vec)
+}
+
+/// Only executable inputs cross the wire. Derived indexes and identities are rebuilt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePack {
+    format_version: u32,
+    min_engine_version: String,
+    bundle_version: String,
+    bundle_epoch: u64,
+    rules: Vec<CompiledRule>,
+    secret_rules: Vec<CompiledSecretRule>,
+    taint_models: TaintModelSet,
+    #[serde(default)]
+    excluded_rule_ids: DetSet<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CompiledRulePack {
     pub format_version: u32,
-    #[serde(default = "default_min_engine_version")]
     pub min_engine_version: String,
-    #[serde(default = "default_bundle_version")]
     pub bundle_version: String,
-    #[serde(default)]
     pub bundle_epoch: u64,
     pub rules: Vec<CompiledRule>,
-    #[serde(default)]
     pub secret_rules: Vec<CompiledSecretRule>,
-    pub taint_specs: Vec<TaintRuleSpec>,
-    #[serde(default)]
     pub taint_models: TaintModelSet,
-    #[serde(default)]
-    pub yaml_sources_zstd: Vec<u8>,
-    pub rpack_digest: ContentDigest,
-    pub taint_model_pack_digest: ContentDigest,
     #[serde(default, skip_serializing_if = "DetSet::is_empty")]
     pub excluded_rule_ids: DetSet<String>,
+    #[serde(skip)]
+    pub taint_specs: Vec<TaintRuleSpec>,
+    #[serde(skip)]
+    pub rpack_digest: ContentDigest,
+    #[serde(skip)]
+    pub taint_model_pack_digest: ContentDigest,
     #[serde(skip)]
     prefilters: OnceLock<DetMap<LanguageId, PrefilterIndex>>,
     #[serde(skip)]
@@ -113,6 +238,8 @@ pub struct CompiledRulePack {
     known_ids_cache: OnceLock<DetSet<String>>,
     #[serde(skip)]
     top_level_regex_cache: OnceLock<TopLevelRegexIndex>,
+    #[serde(skip)]
+    metadata: OnceLock<fouine_taint::RuleMetadata>,
 }
 
 impl PartialEq for CompiledRulePack {
@@ -120,6 +247,8 @@ impl PartialEq for CompiledRulePack {
         self.format_version == other.format_version
             && self.min_engine_version == other.min_engine_version
             && self.bundle_version == other.bundle_version
+            && self.bundle_epoch == other.bundle_epoch
+            && self.excluded_rule_ids == other.excluded_rule_ids
             && self.rules == other.rules
             && self.secret_rules == other.secret_rules
             && self.taint_specs == other.taint_specs
@@ -155,10 +284,8 @@ impl CompiledRulePack {
         let mut rules = Vec::new();
         let mut secret_rules = Vec::new();
         let mut taint_models = TaintModelSet::default();
-        let mut canonical_sources: Vec<(String, String)> = Vec::new();
 
         for (file_label, yaml_src) in docs {
-            canonical_sources.push(((*file_label).to_string(), (*yaml_src).to_string()));
             let value: serde_json::Value =
                 serde_saphyr::from_str(yaml_src).map_err(|e| RuleCompileError {
                     code: DiagnosticCode::RuleUnsupportedOp,
@@ -232,31 +359,17 @@ impl CompiledRulePack {
             }
         }
 
-        canonical_sources.sort_by(|a, b| a.0.cmp(&b.0));
-        let sources_json = serde_json::to_vec(&canonical_sources).unwrap_or_default();
-        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
-
         Ok(Self::from_parts_with_secrets(
             rules,
             secret_rules,
             taint_models,
-            yaml_sources_zstd,
         ))
-    }
-
-    fn from_parts(
-        rules: Vec<CompiledRule>,
-        taint_models: TaintModelSet,
-        yaml_sources_zstd: Vec<u8>,
-    ) -> Self {
-        Self::from_parts_with_secrets(rules, Vec::new(), taint_models, yaml_sources_zstd)
     }
 
     fn from_parts_with_secrets(
         mut rules: Vec<CompiledRule>,
         mut secret_rules: Vec<CompiledSecretRule>,
         taint_models: TaintModelSet,
-        yaml_sources_zstd: Vec<u8>,
     ) -> Self {
         rules.sort_by(|a, b| a.id.cmp(&b.id));
         secret_rules.sort_by(|a, b| a.id.cmp(&b.id));
@@ -269,25 +382,23 @@ impl CompiledRulePack {
         let models_json = serde_json::to_vec(&taint_models).expect("TaintModelSet serializes");
         let rules_json = serde_json::to_vec(&rules).expect("CompiledRule serializes");
         let secret_json = serde_json::to_vec(&secret_rules).expect("CompiledSecretRule serializes");
-        let taint_json = serde_json::to_vec(&taint_specs).expect("TaintRuleSpec serializes");
 
         let taint_model_pack_digest =
             ContentDigest::hash("fouine.taint-models.v1", &[&models_json]);
         let rpack_digest = ContentDigest::hash(
-            "fouine.rpack.v1",
-            &[&rules_json, &secret_json, &taint_json, &models_json],
+            "fouine.rpack.v2",
+            &[&rules_json, &secret_json, &models_json],
         );
 
         let pack = Self {
-            format_version: 1,
-            min_engine_version: default_min_engine_version(),
+            format_version: RPACK_FORMAT,
+            min_engine_version: FRPK_V2_ENGINE_FLOOR.into(),
             bundle_version: default_bundle_version(),
             bundle_epoch: 0,
             rules,
             secret_rules,
             taint_specs,
             taint_models,
-            yaml_sources_zstd,
             rpack_digest,
             taint_model_pack_digest,
             excluded_rule_ids: DetSet::new(),
@@ -295,7 +406,13 @@ impl CompiledRulePack {
             secret_matcher: OnceLock::new(),
             known_ids_cache: OnceLock::new(),
             top_level_regex_cache: OnceLock::new(),
+            metadata: OnceLock::new(),
         };
+        let derived = pack
+            .derive_min_engine_version()
+            .unwrap_or_else(|_| FRPK_V2_ENGINE_FLOOR.into());
+        let mut pack = pack;
+        pack.min_engine_version = derived;
         let _ = pack.ensure_prefilters();
         let _ = pack.ensure_secret_matcher();
         let _ = pack.ensure_top_level_regex_index();
@@ -303,7 +420,7 @@ impl CompiledRulePack {
     }
 
     pub fn empty() -> Self {
-        Self::from_parts(Vec::new(), TaintModelSet::default(), Vec::new())
+        Self::from_parts_with_secrets(Vec::new(), Vec::new(), TaintModelSet::default())
     }
 
     pub fn with_bundle_version(mut self, version: impl Into<String>) -> Self {
@@ -321,26 +438,113 @@ impl CompiledRulePack {
         self
     }
 
+    /// Derives the minimum engine version required by the pack's encoded languages,
+    /// graph fact predicates, operators, and regex patterns (`ADR-019`).
+    pub fn derive_min_engine_version(&self) -> Result<String, RuleCompileError> {
+        let mut floor = FRPK_V2_ENGINE_FLOOR.to_string();
+        let check_predicates = |preds: &[AttrPredicate],
+                                rule_id: &str,
+                                floor: &mut String|
+         -> Result<(), RuleCompileError> {
+            for p in preds {
+                if matches!(p.op, AttrOp::Regex | AttrOp::NotRegex) {
+                    regex::Regex::new(&p.value).map_err(|e| RuleCompileError {
+                        code: DiagnosticCode::RuleUnsupportedOp,
+                        source: rule_id.to_string(),
+                        message: format!("invalid regex in GraphRule `{rule_id}`: {e}"),
+                    })?;
+                }
+                if matches!(
+                    p.attr.as_str(),
+                    "has_public_access_block" | "has_encryption_config" | "has_versioning"
+                ) {
+                    *floor = max_engine_version(floor, TF_COMPANION_ENGINE_FLOOR);
+                }
+            }
+            Ok(())
+        };
+
+        for rule in &self.rules {
+            if rule.languages.contains(&LanguageId::Unknown) {
+                return Err(RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: rule.id.as_str().to_string(),
+                    message: format!("rule `{}` uses unsupported language `unknown`", rule.id),
+                });
+            }
+            if let RuleMode::Graph(Some(ref spec)) = rule.mode {
+                check_predicates(&spec.where_clauses, rule.id.as_str(), &mut floor)?;
+                check_predicates(&spec.where_any, rule.id.as_str(), &mut floor)?;
+                if let Some(ref join) = spec.join {
+                    if join.via_edge == "protects"
+                        || join.subject_edge == "protects"
+                        || join.target_edge == "protects"
+                    {
+                        floor = max_engine_version(&floor, TF_COMPANION_ENGINE_FLOOR);
+                    }
+                    check_predicates(&join.target_where, rule.id.as_str(), &mut floor)?;
+                }
+            }
+        }
+        if self
+            .taint_models
+            .by_language
+            .contains_key(&LanguageId::Unknown)
+        {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message: "taint models use unsupported language `unknown`".into(),
+            });
+        }
+        for sr in &self.secret_rules {
+            regex::Regex::new(&sr.pattern).map_err(|e| RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: sr.id.clone(),
+                message: format!("invalid regex in secret rule `{}`: {e}", sr.id),
+            })?;
+        }
+        Ok(floor)
+    }
+
     /// Validates that this `.rpack`'s `min_engine_version` is supported by `engine_version`
     /// (`ADR-014 §4.1`, `ADR-015 §3.5`), failing closed instead of silently ignoring newer packs.
     pub fn check_engine_compatibility(&self, engine_version: &str) -> Result<(), RuleCompileError> {
-        let Some(min_ver) = config::SemVer::parse(&self.min_engine_version) else {
+        let derived_str = self.derive_min_engine_version()?;
+        let derived_ver =
+            validate_engine_floor(&derived_str).map_err(|message| RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message,
+            })?;
+        let min_ver = validate_engine_floor(&self.min_engine_version).map_err(|message| {
+            RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message,
+            }
+        })?;
+        if min_ver.cmp_precedence(&derived_ver).is_lt() {
             return Err(RuleCompileError {
                 code: DiagnosticCode::RuleUnsupportedOp,
                 source: self.bundle_version.clone(),
                 message: format!(
-                    "invalid `.rpack` min_engine_version `{}`",
-                    self.min_engine_version
+                    "rulepack `{}` declares min_engine_version {} below feature floor {}",
+                    self.bundle_version, self.min_engine_version, derived_str
                 ),
             });
-        };
+        }
         if fouine_core::is_dev_engine_version(engine_version) {
             return Ok(());
         }
-        let Some(cur_ver) = config::SemVer::parse(engine_version) else {
-            return Ok(());
+        let Ok(cur_ver) = semver::Version::parse(engine_version) else {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: self.bundle_version.clone(),
+                message: format!("invalid engine version `{engine_version}`"),
+            });
         };
-        if min_ver > cur_ver {
+        if min_ver.cmp_precedence(&cur_ver).is_gt() {
             return Err(RuleCompileError {
                 code: DiagnosticCode::RuleUnsupportedOp,
                 source: self.bundle_version.clone(),
@@ -398,12 +602,8 @@ impl CompiledRulePack {
             .filter(|r| !excluded.contains(r.id.as_str()))
             .cloned()
             .collect();
-        let mut pack = Self::from_parts_with_secrets(
-            filtered,
-            filtered_secrets,
-            self.taint_models.clone(),
-            self.yaml_sources_zstd.clone(),
-        );
+        let mut pack =
+            Self::from_parts_with_secrets(filtered, filtered_secrets, self.taint_models.clone());
         pack.bundle_version = self.bundle_version.clone();
         pack.min_engine_version =
             max_engine_version(&pack.min_engine_version, &self.min_engine_version);
@@ -418,14 +618,16 @@ impl CompiledRulePack {
         pack
     }
 
-    /// Returns the embedded YAML source file or matching rule stanza for `rule_id` (`fouine rules show <ID>`).
-    pub fn find_rule_yaml(&self, rule_id: &str) -> Option<(String, String)> {
-        for (path, yaml) in self.yaml_sources() {
-            if let Some(extracted) = extract_rule_stanza_from_yaml(&yaml, rule_id) {
-                return Some((path, extracted));
-            }
+    /// Look up the executable definition without loading source files.
+    pub fn rule_definition(&self, id: &str) -> Option<String> {
+        if let Ok(i) = self.rules.binary_search_by(|r| r.id.as_str().cmp(id)) {
+            return serde_json::to_string_pretty(&self.rules[i]).ok();
         }
-        None
+        let i = self
+            .secret_rules
+            .binary_search_by(|r| r.id.as_str().cmp(id))
+            .ok()?;
+        serde_json::to_string_pretty(&self.secret_rules[i]).ok()
     }
 
     /// Returns the baseline first-party rulepack compiled from `rules/**/*.yaml` (`ADR-014 §3`, `ADR-016`).
@@ -449,16 +651,6 @@ impl CompiledRulePack {
 
     pub fn builtin_default() -> Self {
         Self::embedded_default()
-    }
-
-    /// Decompresses the canonical `(file_path, yaml_text)` sources embedded in this `.rpack`.
-    pub fn yaml_sources(&self) -> Vec<(String, String)> {
-        if self.yaml_sources_zstd.is_empty() {
-            return Vec::new();
-        }
-        let raw = zstd::decode_all(&self.yaml_sources_zstd[..])
-            .unwrap_or_else(|_| self.yaml_sources_zstd.clone());
-        serde_json::from_slice(&raw).unwrap_or_default()
     }
 
     pub fn known_rule_ids(&self) -> DetSet<String> {
@@ -519,7 +711,8 @@ impl CompiledRulePack {
                 findings.push(fouine_taint::Finding {
                     rule_id: RuleId::new("H-META-001"),
                     rule_name: "invalid-suppression".into(),
-                    cwe_ids: vec![710],
+                    concern: Concern::Unclassified,
+                    cwe_ids: vec![],
                     severity: FindingSeverity::Warning,
                     message: msg,
                     path: repo_path.clone(),
@@ -533,46 +726,184 @@ impl CompiledRulePack {
                     flow_hash: None,
                     code_flow: Vec::new(),
                     suppression: None,
+                    dependencies: Some(fouine_ir::FindingDependencies {
+                        scope: fouine_ir::FindingDependencyKind::File,
+                        scope_path: None,
+                        files: vec![repo_path.clone()],
+                    }),
                 });
             }
         }
         findings
     }
 
-    pub fn ast_rule_meta(&self) -> DetMap<String, (String, Vec<u32>, FindingSeverity)> {
-        self.rules
-            .iter()
-            .map(|r| {
-                (
-                    r.id.as_str().to_string(),
-                    (r.name.clone(), r.cwe_ids.clone(), r.severity),
-                )
-            })
-            .collect()
+    pub fn ast_rule_meta(&self) -> &fouine_taint::RuleMetadata {
+        self.metadata.get_or_init(|| {
+            self.rules
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.as_str().to_string(),
+                        (r.name.clone(), r.cwe_ids.clone(), r.severity, r.concern),
+                    )
+                })
+                .collect()
+        })
     }
 
-    /// Encodes this pack into a `zstd`-compressed `FRPK` binary `.rpack` artifact (`ADR-014 §4.1`).
+    /// FRPK v2 = magic, big-endian version and exactly one zstd frame.
     pub fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        use serde::ser::Error;
+        if self.format_version != RPACK_FORMAT {
+            return Err(serde_json::Error::custom("only FRPK v2 can be written"));
+        }
+        validate_engine_floor(&self.min_engine_version).map_err(serde_json::Error::custom)?;
+        let derived_str = self
+            .derive_min_engine_version()
+            .map_err(|e| serde_json::Error::custom(e.message))?;
+        let min_ver =
+            semver::Version::parse(&self.min_engine_version).map_err(serde_json::Error::custom)?;
+        let derived_ver =
+            semver::Version::parse(&derived_str).map_err(serde_json::Error::custom)?;
+        if min_ver.cmp_precedence(&derived_ver).is_lt() {
+            return Err(serde_json::Error::custom(format!(
+                "min_engine_version {} is below feature floor {}",
+                self.min_engine_version, derived_str
+            )));
+        }
         let json = serde_json::to_vec(self)?;
-        let compressed = zstd::encode_all(&json[..], 3).unwrap_or(json);
-        let mut out = Vec::with_capacity(8 + compressed.len());
-        out.extend_from_slice(RPACK_MAGIC);
-        out.extend_from_slice(&self.format_version.to_be_bytes());
-        out.extend_from_slice(&compressed);
+        if json.len() > MAX_RPACK_JSON {
+            return Err(serde_json::Error::custom(
+                "compiled rulepack exceeds 128 MiB",
+            ));
+        }
+        let mut out = Vec::from(*RPACK_MAGIC);
+        out.extend_from_slice(&RPACK_FORMAT.to_be_bytes());
+        let mut encoder = zstd::Encoder::new(out, 3).map_err(serde_json::Error::io)?;
+        encoder
+            .include_checksum(true)
+            .map_err(serde_json::Error::io)?;
+        std::io::Write::write_all(&mut encoder, &json).map_err(serde_json::Error::io)?;
+        let out = encoder.finish().map_err(serde_json::Error::io)?;
+        if out.len() > fouine_core::MAX_RPACK_BYTES {
+            return Err(serde_json::Error::custom("encoded rulepack exceeds 16 MiB"));
+        }
         Ok(out)
     }
 
-    /// Decodes a `FRPK` `.rpack` artifact (or uncompressed JSON fallback) and precomputes prefilters.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let payload = if bytes.len() >= 8 && &bytes[..4] == RPACK_MAGIC {
-            zstd::decode_all(&bytes[8..]).unwrap_or_else(|_| bytes[8..].to_vec())
-        } else {
-            bytes.to_vec()
+        use serde::de::Error;
+        use std::io::Read;
+        if bytes.len() > fouine_core::MAX_RPACK_BYTES {
+            return Err(serde_json::Error::custom("encoded rulepack exceeds 16 MiB"));
+        }
+        let Some(data) = bytes
+            .strip_prefix(RPACK_MAGIC)
+            .and_then(|b| b.strip_prefix(&RPACK_FORMAT.to_be_bytes()))
+        else {
+            return Err(serde_json::Error::custom(
+                "expected FRPK v2, rebuild from the original YAML with fouine rules compile",
+            ));
         };
-        let pack: Self = serde_json::from_slice(&payload)?;
-        let _ = pack.ensure_prefilters();
-        let _ = pack.ensure_secret_matcher();
-        let _ = pack.ensure_top_level_regex_index();
+        if !data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            || zstd::zstd_safe::find_frame_compressed_size(data) != Ok(data.len())
+        {
+            return Err(serde_json::Error::custom(
+                "expected one complete zstd frame",
+            ));
+        }
+        let mut reader = zstd::Decoder::new(data).map_err(serde_json::Error::io)?;
+        reader.window_log_max(23).map_err(serde_json::Error::io)?;
+        let mut decoded = Vec::new();
+        reader
+            .take(MAX_RPACK_JSON as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(serde_json::Error::io)?;
+        if decoded.len() > MAX_RPACK_JSON {
+            return Err(serde_json::Error::custom(
+                "compiled rulepack exceeds 128 MiB",
+            ));
+        }
+        let wire: RuntimePack = serde_json::from_slice(&decoded)?;
+        drop(decoded);
+        validate_engine_floor(&wire.min_engine_version).map_err(serde_json::Error::custom)?;
+        if wire.format_version != RPACK_FORMAT {
+            return Err(serde_json::Error::custom(
+                "invalid FRPK version or engine requirement",
+            ));
+        }
+        // Validate untrusted patterns before activation. Limit concurrent regex
+        // compilers and use the same chunk order for deterministic errors.
+        let validate = |rules: &[CompiledRule]| -> Result<(), serde_json::Error> {
+            for rule in rules {
+                if let Some(pattern) = &rule.regex_pattern {
+                    regex::Regex::new(pattern).map_err(serde_json::Error::custom)?;
+                }
+            }
+            Ok(())
+        };
+        if wire
+            .rules
+            .iter()
+            .filter(|r| r.regex_pattern.is_some())
+            .nth(511)
+            .is_some()
+        {
+            use rayon::prelude::*;
+            let results: Vec<_> = wire
+                .rules
+                .par_chunks(wire.rules.len().div_ceil(4))
+                .map(validate)
+                .collect();
+            for result in results {
+                result?;
+            }
+        } else {
+            validate(&wire.rules)?;
+        }
+        for rule in &wire.rules {
+            if rule.concern == Concern::Unclassified
+                || (rule.concern == Concern::Security) == rule.cwe_ids.is_empty()
+                || rule.cwe_ids.iter().any(|&id| validate_cwe_id(id).is_err())
+            {
+                return Err(serde_json::Error::custom(
+                    "inconsistent compiled concern and CWE",
+                ));
+            }
+        }
+        let mut ids = DetSet::new();
+        for id in wire
+            .rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .chain(wire.secret_rules.iter().map(|r| r.id.as_str()))
+        {
+            if !ids.insert(id) || wire.excluded_rule_ids.contains(id) {
+                return Err(serde_json::Error::custom(
+                    "duplicate or excluded runtime rule ID",
+                ));
+            }
+        }
+        drop(ids);
+        let mut pack =
+            Self::from_parts_with_secrets(wire.rules, wire.secret_rules, wire.taint_models);
+        let derived_str = pack
+            .derive_min_engine_version()
+            .map_err(|e| serde_json::Error::custom(e.message))?;
+        let declared_ver =
+            semver::Version::parse(&wire.min_engine_version).map_err(serde_json::Error::custom)?;
+        let derived_ver =
+            semver::Version::parse(&derived_str).map_err(serde_json::Error::custom)?;
+        if declared_ver.cmp_precedence(&derived_ver).is_lt() {
+            return Err(serde_json::Error::custom(format!(
+                "rulepack declares min_engine_version {} below feature floor {}",
+                wire.min_engine_version, derived_str
+            )));
+        }
+        pack.bundle_epoch = wire.bundle_epoch;
+        pack.bundle_version = wire.bundle_version;
+        pack.min_engine_version = wire.min_engine_version;
+        pack.excluded_rule_ids = wire.excluded_rule_ids;
         Ok(pack)
     }
 
@@ -656,26 +987,22 @@ impl CompiledRulePack {
         source: &str,
         disable_prefilter: bool,
     ) -> bool {
-        let has_matching_rule = self.rules.iter().any(|r| {
+        if !self.has_cst_or_dynamic_taint_rules() {
+            return false;
+        }
+        let applicable = |r: &CompiledRule| {
             (r.rule_clause.is_some() || r.dynamic_taint.is_some())
                 && LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
                 && rel_path.is_none_or(|p| r.matches_path(p))
-        });
-        if !has_matching_rule {
-            return false;
-        }
+        };
         if disable_prefilter {
-            return true;
+            return self.rules.iter().any(applicable);
         }
         let cands = self.candidate_rule_set_for_path(lang, rel_path, source, false);
-        if cands.is_empty() {
-            return false;
-        }
-        self.rules.iter().any(|r| {
-            (r.rule_clause.is_some() || r.dynamic_taint.is_some())
-                && LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
-                && cands.contains(&r.id)
-                && rel_path.is_none_or(|p| r.matches_path(p))
+        cands.iter().any(|id| {
+            self.rules
+                .binary_search_by(|r| r.id.cmp(id))
+                .is_ok_and(|idx| applicable(&self.rules[idx]))
         })
     }
 
@@ -780,28 +1107,50 @@ impl CompiledRulePack {
     fn ensure_top_level_regex_index(&self) -> &TopLevelRegexIndex {
         self.top_level_regex_cache.get_or_init(|| {
             let mut has_cst_or_dynamic_taint = false;
-            let mut by_lang: DetMap<LanguageId, Vec<(usize, regex::Regex)>> = DetMap::new();
-            let mut any_lang: Vec<(usize, regex::Regex)> = Vec::new();
+            let mut by_lang: DetMap<LanguageId, RegexBucket> = DetMap::new();
+            let mut any_lang = RegexBucket::default();
             for (idx, r) in self.rules.iter().enumerate() {
                 if r.rule_clause.is_some() || r.dynamic_taint.is_some() {
                     has_cst_or_dynamic_taint = true;
                     continue;
                 }
-                let Some(ref pat) = r.regex_pattern else {
+                if r.regex_pattern.is_none() {
                     continue;
-                };
-                let Ok(re) = regex::Regex::new(pat) else {
-                    continue;
-                };
+                }
                 if r.languages.is_empty() {
-                    any_lang.push((idx, re));
+                    any_lang.entries.push(idx);
                 } else {
                     for &lang in &r.languages {
-                        by_lang.entry(lang).or_default().push((idx, re.clone()));
+                        by_lang.entry(lang).or_default().entries.push(idx);
+                    }
+                }
+            }
+            any_lang.build_gate(&self.rules);
+            for bucket in by_lang.values_mut() {
+                bucket.build_gate(&self.rules);
+            }
+            let compiled = if by_lang.is_empty() && any_lang.entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![OnceLock::new(); self.rules.len()]
+            };
+            // Decide once per rule across languages, independent of scan order.
+            // In large buckets, literal-gated patterns rarely run. Their lazy
+            // DFA caches can cost hundreds of MiB after a broad scan. Keep
+            // the default acceleration for patterns evaluated on every file.
+            let mut skip_dfa_cache = vec![false; compiled.len()];
+            for bucket in by_lang.values().chain([&any_lang]) {
+                if bucket.entries.len() >= 512
+                    && let Some(gate) = &bucket.gate
+                {
+                    for &idx in gate.by_literal.iter().flatten() {
+                        skip_dfa_cache[idx] = true;
                     }
                 }
             }
             TopLevelRegexIndex {
+                skip_dfa_cache,
+                compiled,
                 has_cst_or_dynamic_taint,
                 by_lang,
                 any_lang,
@@ -817,7 +1166,7 @@ impl CompiledRulePack {
     #[inline]
     pub fn has_top_level_regex_rules(&self) -> bool {
         let idx = self.ensure_top_level_regex_index();
-        !idx.by_lang.is_empty() || !idx.any_lang.is_empty()
+        !idx.by_lang.is_empty() || !idx.any_lang.entries.is_empty()
     }
 
     /// Evaluates standalone top-level `pattern-regex` rules (rules with `regex_pattern.is_some()`
@@ -829,20 +1178,30 @@ impl CompiledRulePack {
         source: &str,
     ) -> Vec<CstMatch> {
         let idx = self.ensure_top_level_regex_index();
-        if idx.by_lang.is_empty() && idx.any_lang.is_empty() {
+        if idx.by_lang.is_empty() && idx.any_lang.entries.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut seen_rule_indices = DetSet::new();
-        let mut eval_bucket = |bucket: &[(usize, regex::Regex)]| {
-            for (rule_idx, re) in bucket {
-                if !seen_rule_indices.insert(*rule_idx) {
+        let mut eval_bucket = |bucket: &RegexBucket| {
+            for &rule_idx in bucket.candidates(source).iter() {
+                if !seen_rule_indices.insert(rule_idx) {
                     continue;
                 }
-                let r = &self.rules[*rule_idx];
+                let r = &self.rules[rule_idx];
                 if !rel_path.is_none_or(|p| r.matches_path(p)) {
                     continue;
                 }
+                // Compilation is validated at admission. Cache the matcher only
+                // on first use and share it across all of this rule's languages.
+                let re = idx.compiled[rule_idx].get_or_init(|| {
+                    let mut builder =
+                        regex::RegexBuilder::new(r.regex_pattern.as_deref().expect("regex index"));
+                    if idx.skip_dfa_cache[rule_idx] {
+                        builder.dfa_size_limit(0);
+                    }
+                    builder.build().expect("validated regex")
+                });
                 for m in re.find_iter(source) {
                     out.push(CstMatch {
                         rule_id: r.id.clone(),
@@ -853,7 +1212,7 @@ impl CompiledRulePack {
                 }
             }
         };
-        if !idx.any_lang.is_empty() {
+        if !idx.any_lang.entries.is_empty() {
             eval_bucket(&idx.any_lang);
         }
         if let Some(bucket) = idx.by_lang.get(&lang) {
@@ -870,17 +1229,28 @@ impl CompiledRulePack {
 
     /// Evaluates declarative IaC `GraphRule`s over `units` (`ADR-014 §2.3`).
     pub fn evaluate_iac_graph_rules(&self, units: &mut [UnitFacts]) {
-        let specs: Vec<(RuleId, Vec<LanguageId>, String, &GraphRuleSpec)> = self
+        self.evaluate_iac_graph_rules_with_limits(units, fouine_core::FuelLimits::default());
+    }
+
+    pub fn evaluate_iac_graph_rules_with_limits(
+        &self,
+        units: &mut [UnitFacts],
+        limits: fouine_core::FuelLimits,
+    ) {
+        if units.is_empty() {
+            return;
+        }
+        let specs: Vec<graph_rule::GraphRuleView<'_>> = self
             .rules
             .iter()
             .filter_map(|r| match &r.mode {
                 RuleMode::Graph(Some(spec)) => {
-                    Some((r.id.clone(), r.languages.clone(), r.message.clone(), spec))
+                    Some((&r.id, r.languages.as_slice(), r.message.as_str(), spec))
                 }
                 _ => None,
             })
             .collect();
-        evaluate_graph_rules(units, &specs);
+        evaluate_graph_rules_with_limits(units, &specs, limits);
     }
 
     /// Evaluates user-authored OpenGrep `mode: taint` YAML rules (`pattern-sources`,
@@ -929,14 +1299,6 @@ impl CompiledRulePack {
         let mut merged_models = self.taint_models.clone();
         merged_models.merge_from(&extra.taint_models);
 
-        let mut src_map: DetMap<String, String> = self.yaml_sources().into_iter().collect();
-        for (k, v) in extra.yaml_sources() {
-            src_map.insert(k, v);
-        }
-        let combined_sources: Vec<(String, String)> = src_map.into_iter().collect();
-        let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
-        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
-
         let mut secrets_by_id: DetMap<String, CompiledSecretRule> = self
             .secret_rules
             .iter()
@@ -947,8 +1309,7 @@ impl CompiledRulePack {
         }
         let secret_rules: Vec<CompiledSecretRule> = secrets_by_id.into_values().collect();
 
-        let mut merged =
-            Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd);
+        let mut merged = Self::from_parts_with_secrets(rules, secret_rules, merged_models);
         merged.min_engine_version = max_engine_version(
             &merged.min_engine_version,
             &max_engine_version(&self.min_engine_version, &extra.min_engine_version),
@@ -991,14 +1352,6 @@ impl CompiledRulePack {
         let mut merged_models = self.taint_models.clone();
         merged_models.merge_from(&repo_local.taint_models);
 
-        let mut src_map: DetMap<String, String> = self.yaml_sources().into_iter().collect();
-        for (k, v) in repo_local.yaml_sources() {
-            src_map.insert(format!(".fouine/{k}"), v);
-        }
-        let combined_sources: Vec<(String, String)> = src_map.into_iter().collect();
-        let sources_json = serde_json::to_vec(&combined_sources).unwrap_or_default();
-        let yaml_sources_zstd = zstd::encode_all(&sources_json[..], 3).unwrap_or(sources_json);
-
         let mut secrets_by_id: DetMap<String, CompiledSecretRule> = self
             .secret_rules
             .iter()
@@ -1021,8 +1374,7 @@ impl CompiledRulePack {
         }
         let secret_rules: Vec<CompiledSecretRule> = secrets_by_id.into_values().collect();
 
-        let mut merged =
-            Self::from_parts_with_secrets(rules, secret_rules, merged_models, yaml_sources_zstd);
+        let mut merged = Self::from_parts_with_secrets(rules, secret_rules, merged_models);
         merged.bundle_version = self.bundle_version.clone();
         merged.min_engine_version = max_engine_version(
             &merged.min_engine_version,
@@ -1059,19 +1411,25 @@ pub struct DynamicTaintClauses {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompiledRule {
     pub id: RuleId,
     pub name: String,
     pub languages: Vec<LanguageId>,
+    pub concern: Concern,
     pub cwe_ids: Vec<u32>,
     pub severity: FindingSeverity,
     pub message: String,
     pub mode: RuleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern_expr: Option<PatternExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_clause: Option<RuleClause>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_taint: Option<DynamicTaintClauses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_includes: Vec<String>,
@@ -1126,6 +1484,7 @@ impl CompiledRule {
                 rule_id: self.id.clone(),
                 rule_name: self.name.clone(),
                 languages: self.languages.clone(),
+                concern: self.concern,
                 cwe_ids: self.cwe_ids.clone(),
                 severity: self.severity,
                 message: self.message.clone(),
@@ -1200,7 +1559,7 @@ fn compile_fouine_v1_rule(
         .unwrap_or(&name)
         .to_string();
     let severity = parse_severity(val.get("severity").and_then(|v| v.as_str()));
-    let cwe_ids = extract_and_validate_cwes(file_label, &id, val.get("cwe"))?;
+    let (concern, cwe_ids) = rule_classification(file_label, &id, val, val.get("cwe"))?;
     let languages = extract_languages(
         val.get("languages"),
         val.get("kind").and_then(|v| v.as_str()),
@@ -1249,6 +1608,7 @@ fn compile_fouine_v1_rule(
         id: RuleId::new(id),
         name,
         languages,
+        concern,
         cwe_ids,
         severity,
         message,
@@ -1364,7 +1724,7 @@ fn compile_opengrep_rule(
         .to_string();
     let severity = parse_severity(val.get("severity").and_then(|v| v.as_str()));
     let cwe_val = val.get("metadata").and_then(|m| m.get("cwe"));
-    let cwe_ids = extract_and_validate_cwes(file_label, &id, cwe_val)?;
+    let (concern, cwe_ids) = rule_classification(file_label, &id, val, cwe_val)?;
     let languages = extract_languages(val.get("languages"), None);
 
     let mut pattern_expr = extract_pattern_expr(val)?;
@@ -1456,6 +1816,7 @@ fn compile_opengrep_rule(
         id: RuleId::new(&id),
         name,
         languages,
+        concern,
         cwe_ids,
         severity,
         message,
@@ -2539,6 +2900,49 @@ fn extract_taint_pattern_expr(
     Ok(Some(PatternExpr::And(vec![src_expr, sink_expr])))
 }
 
+fn rule_classification(
+    file: &str,
+    id: &str,
+    rule: &serde_json::Value,
+    cwe: Option<&serde_json::Value>,
+) -> Result<(Concern, Vec<u32>), RuleCompileError> {
+    let invalid = || RuleCompileError {
+        code: DiagnosticCode::RuleUnsupportedOp,
+        source: file.into(),
+        message: format!(
+            "rule `{id}` needs one top-level concern. Only security rules may declare CWE metadata"
+        ),
+    };
+    let meta = rule.get("metadata");
+    if meta.is_some_and(|m| m.get("concern").is_some()) || rule.get("concerns").is_some() {
+        return Err(invalid());
+    }
+    let concern = match rule.get("concern") {
+        None => Concern::Security,
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
+    };
+    if concern == Concern::Security {
+        return Ok((concern, extract_and_validate_cwes(file, id, cwe)?));
+    }
+    if concern == Concern::Unclassified
+        || rule.get("cwe").is_some()
+        || meta.is_some_and(|m| m.get("cwe").is_some())
+        || [rule.get("tags"), meta.and_then(|m| m.get("tags"))]
+            .into_iter()
+            .flatten()
+            .any(|v| {
+                let security = |tag: &serde_json::Value| {
+                    tag.as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("security"))
+                };
+                security(v) || v.as_array().is_some_and(|tags| tags.iter().any(security))
+            })
+    {
+        return Err(invalid());
+    }
+    Ok((concern, Vec::new()))
+}
+
 fn extract_and_validate_cwes(
     file_label: &str,
     rule_id: &str,
@@ -2737,82 +3141,4 @@ pub fn run_search_rules(
     }
     let _ = AhoCorasick::new::<_, &str>([]);
     matches
-}
-
-fn line_matches_rule_id(line: &str, rule_id: &str) -> bool {
-    let trimmed = line.trim();
-    let rest = trimmed
-        .strip_prefix("- ")
-        .map(str::trim_start)
-        .unwrap_or(trimmed);
-    let Some(val) = rest.strip_prefix("id:") else {
-        return false;
-    };
-    let val = val.trim();
-    let unquoted = val
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(val);
-    unquoted == rule_id
-}
-
-fn extract_rule_stanza_from_yaml(yaml: &str, rule_id: &str) -> Option<String> {
-    let lines: Vec<&str> = yaml.lines().collect();
-    let match_idx = lines
-        .iter()
-        .position(|l| line_matches_rule_id(l, rule_id))?;
-
-    let rules_hdr_idx = lines[..match_idx]
-        .iter()
-        .rposition(|l| l.trim() == "rules:");
-    let Some(rules_idx) = rules_hdr_idx else {
-        return Some(yaml.to_string());
-    };
-
-    // Determine indentation of items inside `rules:`.
-    let item_prefix = lines[rules_idx + 1..].iter().find_map(|l| {
-        let trimmed = l.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return None;
-        }
-        trimmed.starts_with("- ").then(|| {
-            let indent_len = l.len() - trimmed.len();
-            format!("{}- ", &l[..indent_len])
-        })
-    })?;
-
-    let start_idx = (rules_idx + 1..=match_idx)
-        .rev()
-        .find(|&i| lines[i].starts_with(&item_prefix))
-        .unwrap_or(match_idx);
-
-    let mut end_idx = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
-        if line.starts_with(&item_prefix) {
-            end_idx = i;
-            break;
-        }
-        if !line.trim().is_empty()
-            && !line.starts_with('#')
-            && !line.starts_with(char::is_whitespace)
-        {
-            end_idx = i;
-            break;
-        }
-    }
-    while end_idx > start_idx + 1 && lines[end_idx - 1].trim().is_empty() {
-        end_idx -= 1;
-    }
-
-    let mut out = String::new();
-    for line in &lines[..=rules_idx] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &lines[start_idx..end_idx] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    Some(out)
 }

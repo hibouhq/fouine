@@ -1,6 +1,7 @@
 apiVersion: fouine.hibou.dev/v1
 kind: TaintRule
 id: H-JAVA-001
+concern: security
 name: sql-injection
 languages: [java]
 cwe: [CWE-89]

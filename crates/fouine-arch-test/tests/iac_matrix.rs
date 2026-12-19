@@ -1,0 +1,718 @@
+//! Original, inert workspace fixtures. Never invoke a provider, shell or renderer outside Fouine.
+use fouine_core::{DetMap, DetSet, FuelLimits, RepoPath};
+use fouine_iac::analyze_iac_workspace;
+use fouine_ir::UnitFacts;
+use fouine_rules::{CompiledRulePack, RuleMode};
+use std::sync::OnceLock;
+
+type Files = DetMap<RepoPath, String>;
+
+fn pack() -> &'static CompiledRulePack {
+    static PACK: OnceLock<CompiledRulePack> = OnceLock::new();
+    PACK.get_or_init(CompiledRulePack::embedded_default)
+}
+
+fn scan(files: &Files) -> Vec<UnitFacts> {
+    let mut units = analyze_iac_workspace(files, FuelLimits::default(), None);
+    pack().evaluate_iac_graph_rules(&mut units);
+    units
+}
+
+fn assert_case(files: &Files, expected: &[&str]) {
+    let units = scan(files);
+    let mut ids = Vec::new();
+    for u in &units {
+        assert!(
+            u.skipped.is_none() && u.boundary_notices.is_empty(),
+            "{:?}",
+            u.boundary_notices
+        );
+        assert!(!u.resources.is_empty(), "no facts for {}", u.path.as_str());
+        for f in &u.ast_findings {
+            let origin = &f.origin.as_ref().unwrap().template_span;
+            let source = &files[&origin.path];
+            let span = origin.span.start_byte as usize..origin.span.end_byte as usize;
+            assert!(
+                source.get(span).is_some_and(|s| !s.trim().is_empty()),
+                "bad span for {f:?}"
+            );
+            assert!(
+                !f.message.contains("fixture-value"),
+                "argument leaked into report"
+            );
+            ids.push(f.rule_id.as_str());
+        }
+    }
+    assert_eq!(units.len(), files.len(), "unparsed input {files:?}");
+    ids.sort_unstable();
+    assert_eq!(ids, expected, "{files:?}");
+}
+
+fn one(path: &str, text: String) -> Files {
+    [(RepoPath::new(path).unwrap(), text)].into()
+}
+
+fn pod(spec: &str, container: &str) -> String {
+    format!(
+        "apiVersion: v1\nkind: Pod\nmetadata: {{name: worker, namespace: team}}\nspec:\n  {spec}\n  containers:\n    - name: main\n      {container}\n"
+    )
+}
+
+fn rbac(subject: &str, role_ns: &str, kind: &str) -> Files {
+    let mut files = one(
+        "pod.yaml",
+        pod("serviceAccountName: worker", "image: app:1"),
+    );
+    files.insert(
+        RepoPath::new("binding.yaml").unwrap(),
+        format!(
+            "apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {{name: access, namespace: data}}
+roleRef: {{apiGroup: rbac.authorization.k8s.io, kind: {kind}, name: reader}}
+subjects: [{{kind: ServiceAccount, name: worker, namespace: {subject}}}]
+"
+        ),
+    );
+    files.insert(
+        RepoPath::new("role.yaml").unwrap(),
+        format!(
+            "apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {{name: reader, namespace: {role_ns}}}
+rules: [{{apiGroups: [''], resources: [secrets], verbs: [get]}}]
+"
+        ),
+    );
+    files
+}
+
+fn policy(label: &str, namespace: &str) -> Files {
+    let mut files = one(
+        "pod.yaml",
+        pod("", "image: app:1").replace("name: worker,", "name: worker, labels: {app: worker},"),
+    );
+    files.insert(
+        RepoPath::new("policy.yaml").unwrap(),
+        format!(
+            "apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {{name: isolation, namespace: {namespace}, labels: {{owner: platform}}}}
+spec:
+  podSelector: {{matchLabels: {{app: {label}}}}}
+"
+        ),
+    );
+    files
+}
+
+fn pairs() -> Vec<(String, Files, Files)> {
+    let mut cases = Vec::new();
+    for (n, bad, good) in [
+        (1, "FROM app:1\nUSER 0", "FROM app:1\nUSER 1000"),
+        (2, "FROM app:latest\nUSER 1000", "FROM app:1\nUSER 1000"),
+        (
+            3,
+            "ARG API_TOKEN=fixture-value",
+            "ARG BUILD_DATE=fixture-value",
+        ),
+        (
+            4,
+            "RUN curl https://example.invalid/setup | sh",
+            "RUN curl https://example.invalid/setup > setup",
+        ),
+        (
+            5,
+            "ADD https://example.invalid/archive /opt/",
+            "ADD archive /opt/",
+        ),
+        (6, "RUN chmod 0777 /opt", "RUN chmod 0755 /opt"),
+        (7, "EXPOSE 22/tcp", "EXPOSE 2222/tcp"),
+    ] {
+        let file = |s: &str| {
+            one(
+                "Dockerfile",
+                if s.starts_with("FROM") {
+                    format!("{s}\n")
+                } else {
+                    format!("FROM app:1\nUSER 1000\n{s}\n")
+                },
+            )
+        };
+        cases.push((format!("H-DOCKER-{n:03}"), file(bad), file(good)));
+    }
+    for (n, attr, bad, good) in [
+        (1, "privileged", "true", "false"),
+        (2, "runAsUser", "0", "1000"),
+        (3, "image", "app:latest", "app:1"),
+        (4, "allowPrivilegeEscalation", "true", "false"),
+        (5, "readOnlyRootFilesystem", "false", "true"),
+        (6, "capabilities", "{add: [SYS_ADMIN]}", "{drop: [ALL]}"),
+        (7, "hostNetwork", "true", "false"),
+        (8, "hostPID", "true", "false"),
+        (9, "hostIPC", "true", "false"),
+        (
+            10,
+            "volumes",
+            "[{name: work, hostPath: {path: /work}}]",
+            "[{name: work, emptyDir: {}}]",
+        ),
+    ] {
+        let file = |v: &str| {
+            let field = format!("{attr}: {v}");
+            one(
+                "pod.yaml",
+                match n {
+                    3 => pod("", &field),
+                    7..=10 => pod(&field, "image: app:1"),
+                    _ => pod(
+                        "",
+                        &format!("image: app:1\n      securityContext:\n        {field}"),
+                    ),
+                },
+            )
+        };
+        cases.push((format!("H-K8S-{n:03}"), file(bad), file(good)));
+    }
+    let role = |resource: &str, verb: &str| {
+        one(
+            "role.yaml",
+            format!(
+                "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {{name: reader}}\nrules: [{{apiGroups: [''], resources: ['{resource}'], verbs: ['{verb}']}}]\n"
+            ),
+        )
+    };
+    cases.push(("H-K8S-011".into(), role("*", "*"), role("pods", "get")));
+    cases.push((
+        "H-K8S-012".into(),
+        rbac("team", "data", "Role"),
+        rbac("another", "data", "Role"),
+    ));
+    cases.push((
+        "H-K8S-013".into(),
+        role("pods/exec", "create"),
+        role("pods/log", "get"),
+    ));
+    cases.push((
+        "H-K8S-014".into(),
+        policy("other", "team"),
+        policy("worker", "team"),
+    ));
+    for (n, kind, key, bad, good) in [
+        (
+            1,
+            "aws_vpc_security_group_ingress_rule",
+            "cidr_ipv4",
+            r#""0.0.0.0/0""#,
+            r#""10.0.0.0/8""#,
+        ),
+        (
+            2,
+            "aws_s3_bucket_acl",
+            "acl",
+            r#""public-read""#,
+            r#""private""#,
+        ),
+        (
+            3,
+            "aws_iam_policy",
+            "policy",
+            r#"jsonencode({ Statement = [{ Effect = "Allow", Action = "*", Resource = "arn:example" }] })"#,
+            r#"jsonencode({ Statement = [{ Effect = "Allow", Action = "s3:GetObject", Resource = "arn:example" }] })"#,
+        ),
+        (4, "aws_db_instance", "publicly_accessible", "true", "false"),
+        (5, "aws_rds_cluster", "storage_encrypted", "false", "true"),
+        (6, "aws_ebs_volume", "encrypted", "false", "true"),
+        (7, "aws_kms_key", "enable_key_rotation", "false", "true"),
+        (
+            8,
+            "aws_instance",
+            "http_tokens",
+            r#""optional""#,
+            r#""required""#,
+        ),
+        (
+            9,
+            "aws_s3_bucket_public_access_block",
+            "block_public_acls",
+            "false",
+            "true",
+        ),
+        (
+            10,
+            "google_storage_bucket_iam_member",
+            "member",
+            r#""allUsers""#,
+            r#""user:reader@example.invalid""#,
+        ),
+        (
+            11,
+            "azurerm_storage_account",
+            "min_tls_version",
+            r#""TLS1_0""#,
+            r#""TLS1_2""#,
+        ),
+        (
+            12,
+            "google_compute_firewall",
+            "source_ranges",
+            r#"["0.0.0.0/0"]"#,
+            r#"["10.0.0.0/8"]"#,
+        ),
+    ] {
+        let file = |v: &str| {
+            let assignment = format!("{key} = {v}");
+            let body = if n == 8 {
+                format!("metadata_options {{\n    {assignment}\n  }}")
+            } else {
+                assignment
+            };
+            one(
+                "main.tf",
+                format!("resource \"{kind}\" \"sample\" {{\n  {body}\n}}\n"),
+            )
+        };
+        cases.push((format!("H-TF-{n:03}"), file(bad), file(good)));
+    }
+    let variable = |ty: &str| {
+        one(
+            "main.tf",
+            format!("variable \"region\" {{\n  type = {ty}\n}}\n"),
+        )
+    };
+    cases.push((
+        "H-TF-013".into(),
+        variable("\"string\""),
+        variable("string"),
+    ));
+    let module = |extra: &str| {
+        let mut files = one(
+            "main.tf",
+            format!("module \"worker\" {{\n  source = \"./worker\"\n  count = 1\n  {extra}\n}}\n"),
+        );
+        files.insert(
+            RepoPath::new("worker/main.tf").unwrap(),
+            "variable \"name\" { default = \"worker\" }\n".into(),
+        );
+        files
+    };
+    cases.push((
+        "H-TF-014".into(),
+        module("for_each = {}"),
+        module("# for_each = {}"),
+    ));
+    let output = |v: &str| one("main.tf", format!("output \"site\" {{\n value = {v}\n}}\n"));
+    cases.push((
+        "H-TF-015".into(),
+        output(r#""${var.region}""#),
+        output(r#""site-${var.region}""#),
+    ));
+    cases
+}
+
+#[test]
+fn every_embedded_graph_rule_has_an_isolated_positive_and_safe_neighbor() {
+    let cases = pairs();
+    let covered: DetSet<_> = cases.iter().map(|(id, _, _)| id.as_str()).collect();
+    let shipped: DetSet<_> = pack()
+        .rules
+        .iter()
+        .filter(|r| matches!(r.mode, RuleMode::Graph(_)))
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(
+        covered, shipped,
+        "update paired cases with the rule catalog"
+    );
+    for (id, bad, good) in cases {
+        for (files, expected) in [(bad, vec![id.as_str()]), (good, vec![])] {
+            for (ending, final_newline) in [("\n", true), ("\r\n", true), ("\n", false)] {
+                let variant = files
+                    .iter()
+                    .map(|(path, text)| {
+                        let mut text = text.trim_end_matches('\n').replace('\n', ending);
+                        if final_newline {
+                            text.push_str(ending);
+                        }
+                        (path.clone(), text)
+                    })
+                    .collect();
+                assert_case(&variant, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn graph_scale() {
+    measure_graph(1000, 1);
+}
+
+#[test]
+#[ignore = "optional timing run on an idle machine"]
+fn graph_latency() {
+    for count in [100, 1000, 10_000] {
+        measure_graph(count, 30);
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn measure_graph(count: usize, samples: usize) {
+    let input: Files = (0..count)
+        .map(|i| {
+            (
+                RepoPath::new(format!("svc{i}/Dockerfile")).unwrap(),
+                format!("FROM app:1\nUSER 1000\nRUN echo {i}\nEXPOSE 22\n"),
+            )
+        })
+        .collect();
+    let mut units = analyze_iac_workspace(&input, FuelLimits::default(), None);
+    let pack = pack();
+    assert_eq!(units.len(), count);
+    let mut times = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        for unit in &mut units {
+            unit.ast_findings.clear();
+        }
+        let started = std::time::Instant::now();
+        pack.evaluate_iac_graph_rules(&mut units);
+        times.push(started.elapsed().as_nanos());
+        assert!(
+            units.iter().all(|u| {
+                u.ast_findings.len() == 1 && u.ast_findings[0].rule_id == "H-DOCKER-007"
+            })
+        );
+    }
+    times.sort_unstable();
+    let percentile = |p: usize| times[(p * samples).div_ceil(100) - 1];
+    eprintln!(
+        "graph_only files={count} samples={samples} p50_ns={} p95_ns={}",
+        percentile(50),
+        percentile(95)
+    );
+}
+
+#[test]
+fn rbac_joins_respect_referenced_kind_and_namespaces() {
+    assert_case(&rbac("team", "other", "Role"), &[]);
+    assert_case(&rbac("team", "data", "ClusterRole"), &[]);
+    let mut files = rbac("team", "data", "ClusterRole");
+    let role = files.get_mut(&RepoPath::new("role.yaml").unwrap()).unwrap();
+    *role = role
+        .replace("kind: Role", "kind: ClusterRole")
+        .replace(", namespace: data", "");
+    assert_case(&files, &["H-K8S-012"]);
+}
+
+#[test]
+fn a_policy_in_another_namespace_neither_covers_nor_masks_a_gap() {
+    let foreign = policy("worker", "another");
+    let workload = scan(&foreign)
+        .into_iter()
+        .flat_map(|u| u.resources)
+        .find(|r| r.kind == "Pod")
+        .unwrap();
+    assert_eq!(workload.attributes["has_network_policy"], "false");
+    let mut files = policy("other", "team");
+    files.insert(
+        RepoPath::new("another.yaml").unwrap(),
+        foreign[&RepoPath::new("policy.yaml").unwrap()].clone(),
+    );
+    assert_case(&files, &["H-K8S-014"]);
+}
+
+#[test]
+fn incomplete_yaml_and_selectors_report_boundaries_without_exposing_values() {
+    let mut files = policy("worker", "team");
+    files.insert(
+        RepoPath::new("broken.yaml").unwrap(),
+        "apiVersion: v1\nkind: Pod\nspec: [fixture-value".into(),
+    );
+    let policy = files
+        .get_mut(&RepoPath::new("policy.yaml").unwrap())
+        .unwrap();
+    *policy = policy.replace(
+        "matchLabels: {app: worker}",
+        "matchExpressions: [{key: app, operator: Exists}]",
+    );
+    let units = scan(&files);
+    let notices: Vec<_> = units.iter().flat_map(|u| &u.boundary_notices).collect();
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .all(|(_, msg)| !msg.contains("fixture-value"))
+    );
+    let workload = units
+        .iter()
+        .flat_map(|u| &u.resources)
+        .find(|r| r.kind == "Pod")
+        .unwrap();
+    assert!(!workload.attributes.contains_key("has_network_policy"));
+    assert!(!workload.attributes.contains_key("missing_network_policy"));
+}
+
+#[test]
+fn pod_uid_is_inherited_per_container_unless_explicitly_overridden() {
+    for parent in [0, 1000] {
+        for child in [None, Some(0), Some(1000)] {
+            for list in ["containers", "initContainers", "ephemeralContainers"] {
+                let setting = child
+                    .map(|uid| format!("securityContext: {{runAsUser: {uid}}}"))
+                    .unwrap_or_default();
+                let mut src = pod(
+                    &format!("securityContext: {{runAsUser: {parent}}}"),
+                    &format!("image: app:1\n      {setting}"),
+                );
+                if list != "containers" {
+                    src=src.replace("  containers:",&format!("  containers: [{{name: app, image: 'app:1', securityContext: {{runAsUser: 1000}}}}]\n  {list}:"));
+                }
+                let expected: &[&str] = if child.unwrap_or(parent) == 0 {
+                    &["H-K8S-002"]
+                } else {
+                    &[]
+                };
+                assert_case(&one("pod.yaml", src), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn stage_inheritance_survives_alias_chains_and_final_overrides() {
+    let named = "FROM app:1 AS stage_1\nUSER 1000\nFROM scratch\nUSER 0\nFROM stage_1";
+    assert_case(&one("Dockerfile", named.into()), &[]);
+    for depth in 1..=12 {
+        let mut src = String::from("FROM app:1 AS base0\nUSER 1000\n");
+        for i in 1..=depth {
+            src.push_str(&format!("FROM base{} AS base{i}\n", i - 1));
+        }
+        assert_case(&one("Containerfile", src.clone()), &[]);
+        src.push_str("USER 0");
+        assert_case(&one("Containerfile", src), &["H-DOCKER-001"]);
+    }
+}
+
+#[test]
+fn compiled_pack_and_workspace_order_preserve_cross_file_results() {
+    let runtime = CompiledRulePack::from_bytes(&pack().to_bytes().unwrap()).unwrap();
+    let mut files = Files::new();
+    for i in 0..128 {
+        for (path, text) in rbac("team", if i % 2 == 0 { "data" } else { "other" }, "Role") {
+            files.insert(
+                RepoPath::new(format!("release{i}/{}", path.as_str())).unwrap(),
+                text,
+            );
+        }
+    }
+    let baseline = scan(&files);
+    let mut reversed = analyze_iac_workspace(&files, FuelLimits::default(), None);
+    reversed.reverse();
+    runtime.evaluate_iac_graph_rules(&mut reversed);
+    reversed.reverse();
+    assert_eq!(baseline, reversed);
+    assert_eq!(
+        baseline.iter().map(|u| u.ast_findings.len()).sum::<usize>(),
+        64
+    );
+    for unit in baseline {
+        let path = unit.path.as_str();
+        let (dir, file) = path.split_once('/').unwrap();
+        let release: usize = dir.strip_prefix("release").unwrap().parse().unwrap();
+        let expected = usize::from(file == "pod.yaml" && release.is_multiple_of(2));
+        assert_eq!(unit.ast_findings.len(), expected, "{path}");
+    }
+}
+
+#[test]
+fn terraform_declarations_ignore_nested_keys_and_report_incomplete_blocks() {
+    let src = r#"variable "obj" {
+  default = {
+    type = "string"
+  }
+}
+module "child" {
+  count = 0
+  args = {
+    for_each = {}
+  }
+}"#;
+    assert_case(&one("main.tf", src.into()), &[]);
+    for (header, body) in [
+        ("variable", "type = \"string\""),
+        ("output", "value = var.x"),
+        ("module", "count = 1\nfor_each = {}"),
+    ] {
+        let units = scan(&one("main.tf", format!("{header} \"sample\" {{\n{body}")));
+        assert!(units[0].ast_findings.is_empty());
+        assert_eq!(
+            units[0].boundary_notices[0].0,
+            "fouine.boundary.incomplete_terraform_block"
+        );
+    }
+}
+
+#[test]
+fn concerns_survive_pack_scan_sarif_and_ide_queries() {
+    use fouine_worker::{ScanConfig, scan_workspace_in_memory};
+    let text = "variable \"region\" {\n  type = \"string\"\n}\n";
+    let files = one("main.tf", text.into());
+    let runtime = CompiledRulePack::from_bytes(&pack().to_bytes().unwrap()).unwrap();
+    let out = scan_workspace_in_memory(&files, &runtime, &ScanConfig::default());
+    let finding = out
+        .findings
+        .iter()
+        .find(|f| f.rule_id.as_str() == "H-TF-013")
+        .unwrap();
+    assert_eq!(finding.region.start_line, 2);
+    assert_eq!(
+        serde_json::to_value(finding).unwrap()["concern"],
+        "maintainability"
+    );
+    let run = serde_json::to_value(&out.sarif.runs[0]).unwrap();
+    let desc = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "H-TF-013")
+        .unwrap();
+    assert_eq!(desc["properties"]["fouineConcern"], "maintainability");
+    assert!(desc["properties"].get("security-severity").is_none());
+    assert!(desc.get("relationships").is_none());
+    assert_eq!(
+        desc["properties"]["tags"],
+        serde_json::json!(["maintainability"])
+    );
+    let mut ide = fouine_lsp::LspServerState::new("file:///work", None);
+    let diagnostics = ide.did_open_or_change(RepoPath::new("main.tf").unwrap(), text.into());
+    let data = diagnostics
+        .iter()
+        .find(|d| d.code == "H-TF-013")
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap();
+    assert_eq!(data.concern.as_str(), "maintainability");
+    assert_eq!(data.category, "iac");
+    for (query, expected) in [
+        ("type:iac concern:maintainability", 1),
+        ("concern:security", 0),
+        ("category:iac", 1),
+    ] {
+        let panel = ide.panel_findings_json(None, Some(query));
+        assert_eq!(
+            panel["findings"].as_array().unwrap().len(),
+            expected,
+            "{panel}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_policy_joins_are_scoped_and_rechecked_after_cache_hits() {
+    use fouine_worker::{ScanConfig, scan_directory, scan_targets};
+    use std::{fs, path::PathBuf};
+    let root = std::env::temp_dir().join(format!("fouine-policy-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let cfg = ScanConfig {
+        cache_dir: Some(root.join(".fouine")),
+        limits: FuelLimits {
+            max_file_bytes: 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (path, text) in policy("other", "team") {
+        fs::write(root.join(path.as_str()), text).unwrap();
+    }
+    let scan = || scan_directory(&root, pack(), &cfg).unwrap();
+    let gap = |out: &fouine_worker::ScanOutput| {
+        out.findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-K8S-014")
+    };
+    assert!(gap(&scan()));
+    assert!(gap(&scan()));
+    for _ in 0..2 {
+        let out = scan_targets(
+            &root,
+            &[PathBuf::from("pod.yaml"), PathBuf::from("policy.yaml")],
+            pack(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!gap(&out));
+        assert_eq!(
+            out.sarif.runs[0]
+                .properties
+                .as_ref()
+                .unwrap()
+                .hibou_coverage
+                .effective_scope,
+            "partial"
+        );
+    }
+    assert!(scan_targets(&root, &[PathBuf::from("missing.yaml")], pack(), &cfg).is_err());
+    let companion = root.join("companion.yaml");
+    for broken in [
+        vec![0xff],
+        vec![b'a'; 1025],
+        b"apiVersion: v1\nkind: NetworkPolicy\nspec: [invalid".to_vec(),
+    ] {
+        fs::write(&companion, broken).unwrap();
+        for out in [
+            scan(),
+            scan(),
+            scan_directory(
+                &root,
+                pack(),
+                &ScanConfig {
+                    cache_dir: None,
+                    ..cfg.clone()
+                },
+            )
+            .unwrap(),
+        ] {
+            assert!(!gap(&out));
+            assert!(!out.notifications.is_empty());
+        }
+    }
+    fs::create_dir(root.join("other")).unwrap();
+    fs::rename(&companion, root.join("other/broken.yaml")).unwrap();
+    assert!(gap(&scan()), "unrelated deployment must retain its finding");
+    let matching = policy("worker", "team");
+    fs::write(
+        &companion,
+        &matching[&RepoPath::new("policy.yaml").unwrap()],
+    )
+    .unwrap();
+    assert!(!gap(&scan()));
+    assert!(!gap(&scan()));
+    fs::remove_file(&companion).unwrap();
+    assert!(gap(&scan()));
+    let mut ide = fouine_lsp::LspServerState::new(format!("file://{}", root.display()), None);
+    ide.config.limits = cfg.limits;
+    fs::remove_file(root.join("other/broken.yaml")).unwrap();
+    fs::write(&companion, vec![0xff; 1025]).unwrap();
+    ide.index_workspace_from_disk();
+    assert_eq!(ide.local_status_json()["skippedInputs"], 1);
+    assert_eq!(ide.local_status_json()["incompleteCoverage"], true);
+    assert!(
+        ide.buffers
+            .contains_key(&RepoPath::new("pod.yaml").unwrap())
+    );
+    assert!(
+        !ide.last_findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-K8S-014")
+    );
+    fs::remove_file(&companion).unwrap();
+    ide.handle_watched_files(&[(format!("file://{}", companion.display()), 3)]);
+    assert_eq!(ide.local_status_json()["incompleteCoverage"], false);
+    assert!(
+        ide.last_findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "H-K8S-014")
+    );
+    fs::remove_dir_all(root).unwrap();
+}

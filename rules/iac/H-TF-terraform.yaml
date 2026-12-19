@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: GraphRule
     id: H-TF-001
+    concern: security
     name: open-security-group
     languages: [terraform]
     cwe: [CWE-284]
@@ -20,6 +21,7 @@ rules:
           value: "0.0.0.0/0"
   - kind: GraphRule
     id: H-TF-002
+    concern: security
     name: public-s3-bucket
     languages: [terraform]
     cwe: [CWE-732]
@@ -36,6 +38,7 @@ rules:
           values: [public-read, public-read-write]
   - kind: GraphRule
     id: H-TF-003
+    concern: security
     name: wildcard-iam-policy
     languages: [terraform]
     cwe: [CWE-269]
@@ -55,6 +58,7 @@ rules:
           value: "(Action|actions)"
   - kind: GraphRule
     id: H-TF-004
+    concern: security
     name: aws-rds-publicly-accessible
     languages: [terraform]
     cwe: [CWE-284]
@@ -68,6 +72,7 @@ rules:
           value: "true"
   - kind: GraphRule
     id: H-TF-005
+    concern: security
     name: aws-rds-unencrypted
     languages: [terraform]
     cwe: [CWE-311]
@@ -81,6 +86,7 @@ rules:
           value: "false"
   - kind: GraphRule
     id: H-TF-006
+    concern: security
     name: aws-ebs-unencrypted
     languages: [terraform]
     cwe: [CWE-311]
@@ -94,6 +100,7 @@ rules:
           value: "false"
   - kind: GraphRule
     id: H-TF-007
+    concern: security
     name: aws-kms-no-rotation
     languages: [terraform]
     cwe: [CWE-320]
@@ -107,6 +114,7 @@ rules:
           value: "false"
   - kind: GraphRule
     id: H-TF-008
+    concern: security
     name: aws-ec2-imdsv1-allowed
     languages: [terraform]
     cwe: [CWE-918]
@@ -120,6 +128,7 @@ rules:
           value: "optional"
   - kind: GraphRule
     id: H-TF-009
+    concern: security
     name: aws-s3-public-access-unblocked
     languages: [terraform]
     cwe: [CWE-732]
@@ -133,6 +142,7 @@ rules:
           value: "false"
   - kind: GraphRule
     id: H-TF-010
+    concern: security
     name: gcp-public-storage-bucket
     languages: [terraform]
     cwe: [CWE-732]
@@ -148,6 +158,7 @@ rules:
           values: [allUsers, allAuthenticatedUsers]
   - kind: GraphRule
     id: H-TF-011
+    concern: security
     name: azure-storage-weak-tls
     languages: [terraform]
     cwe: [CWE-327]
@@ -161,6 +172,7 @@ rules:
           values: [TLS1_0, TLS1_1]
   - kind: GraphRule
     id: H-TF-012
+    concern: security
     name: gcp-open-firewall
     languages: [terraform]
     cwe: [CWE-284]
@@ -172,3 +184,48 @@ rules:
         - attr: source_ranges
           op: contains
           value: "0.0.0.0/0"
+  - kind: GraphRule
+    id: H-TF-013
+    concern: maintainability
+    name: quoted-variable-type
+    languages: [terraform]
+    severity: NOTE
+    message: "Variable `{name}` uses a quoted primitive type. Use the bare type keyword."
+    match:
+      kinds: [TerraformVariable]
+      origin_attr: type
+      where:
+        - attr: type
+          op: in
+          values: ['"string"', '"bool"', '"number"']
+  - kind: GraphRule
+    id: H-TF-014
+    concern: reliability
+    name: conflicting-module-iteration
+    languages: [terraform]
+    severity: WARNING
+    message: "Module `{name}` declares both count and for_each. Choose a single way to create instances."
+    match:
+      kinds: [TerraformModule]
+      origin_attr: for_each
+      where:
+        - attr: count
+          op: exists
+          value: true
+        - attr: for_each
+          op: exists
+          value: true
+  - kind: GraphRule
+    id: H-TF-015
+    concern: maintainability
+    name: redundant-output-interpolation
+    languages: [terraform]
+    severity: NOTE
+    message: "Output `{name}` wraps a single reference in interpolation. Use the reference directly."
+    match:
+      kinds: [TerraformOutput]
+      origin_attr: value
+      where:
+        - attr: value
+          op: regex
+          value: '^"\$\{(var|local)\.[a-zA-Z_][a-zA-Z0-9_-]*\}"$'

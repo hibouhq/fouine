@@ -216,6 +216,11 @@ ignore:
     );
     let doc3: serde_json::Value =
         serde_json::from_slice(&fs::read(&sarif_managed).unwrap()).unwrap();
+    assert_eq!(
+        doc3["runs"][0]["properties"]["hibouCoverage"]["effectiveScope"],
+        "partial"
+    );
+    assert!(String::from_utf8_lossy(&out3.stderr).contains("incomplete workspace coverage"));
     let fj089_3 = doc3["runs"][0]["results"]
         .as_array()
         .unwrap()
@@ -239,6 +244,37 @@ ignore:
         doc3["runs"][0]["tool"]["driver"]["properties"]["rulepacks"][0]["ref"],
         "embedded"
     );
+
+    // 4. Single subdirectory target inside an enclosing workspace keeps repo-relative paths
+    //    and reports partial scope with `targetPaths: ["mod_a"]`.
+    let sarif_sub = ws.join("subtarget.sarif");
+    let out4 = Command::new(fouine_bin())
+        .current_dir(&ws)
+        .args([
+            "scan",
+            "--no-cache",
+            "--sarif-output",
+            sarif_sub.to_str().unwrap(),
+            "mod_a",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out4.status.success(),
+        "single subtarget scan failed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    let doc4: serde_json::Value = serde_json::from_slice(&fs::read(&sarif_sub).unwrap()).unwrap();
+    let cov4 = &doc4["runs"][0]["properties"]["hibouCoverage"];
+    assert_eq!(cov4["effectiveScope"], "partial");
+    assert_eq!(cov4["targetPaths"], serde_json::json!(["mod_a"]));
+    let results4 = doc4["runs"][0]["results"].as_array().unwrap();
+    assert!(!results4.is_empty());
+    assert!(results4.iter().all(|r| {
+        r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("mod_a/"))
+    }));
 
     let _ = fs::remove_dir_all(&ws);
 }
@@ -456,8 +492,8 @@ fn oci_push_upgrade_major_minor_pull_diff_impact_and_show_e2e() {
         "impact diff must show +1 introduced finding:\n{diff_stdout}"
     );
     assert!(
-        diff_stdout.contains("+  - id: R002"),
-        "unified YAML patch missing"
+        diff_stdout.contains(r#"+  "id": "acme/R002""#) && !diff_stdout.contains("acme.yaml"),
+        "expected source-free compiled definition patch, got {diff_stdout}"
     );
 
     // 2. Write `.fouine.yaml` pinned to `acme/rules:1.0.0` (with `default: false`) and run `pull`,
@@ -567,13 +603,14 @@ fn oci_push_upgrade_major_minor_pull_diff_impact_and_show_e2e() {
     );
     assert!(!scan_2_out.contains("acme/R001"), "R001 removed in v2.0.0");
 
-    // 4. `fouine rules show H-JAVA-001` prints exact YAML source from embedded default.rpack!
+    // 4. `fouine rules show H-JAVA-001` prints the compiled rule including its concern.
     let show = Command::new(fouine_bin())
         .args(["rules", "show", "H-JAVA-001"])
         .output()
         .unwrap();
     assert!(show.status.success());
     let show_out = String::from_utf8_lossy(&show.stdout);
+    assert!(show_out.contains(r#""concern": "security""#));
     assert!(show_out.contains("sql-injection") && show_out.contains("CWE-89"));
 
     // 5. Namespace anti-spoofing check: pushing acme/R002 under `mallory/evil` must fail pull!

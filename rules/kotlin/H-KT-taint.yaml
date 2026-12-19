@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: TaintRule
     id: H-KT-001
+    concern: security
     name: sql-injection
     languages: [kotlin]
     cwe: [CWE-89]
@@ -13,6 +14,7 @@ rules:
     sanitizers: [sql-param, int-parse]
   - kind: TaintRule
     id: H-KT-002
+    concern: security
     name: command-injection
     languages: [kotlin]
     cwe: [CWE-78]
@@ -23,6 +25,7 @@ rules:
     sanitizers: [cmd-allowlist, int-parse]
   - kind: TaintRule
     id: H-KT-003
+    concern: security
     name: path-traversal
     languages: [kotlin]
     cwe: [CWE-22]
@@ -33,6 +36,7 @@ rules:
     sanitizers: [path-clean]
   - kind: TaintRule
     id: H-KT-004
+    concern: security
     name: ssrf
     languages: [kotlin]
     cwe: [CWE-918]
@@ -43,6 +47,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-KT-005
+    concern: security
     name: open-redirect
     languages: [kotlin]
     cwe: [CWE-601]
@@ -53,6 +58,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-KT-006
+    concern: security
     name: unsafe-deserialization
     languages: [kotlin]
     cwe: [CWE-502]

@@ -8,7 +8,9 @@ use std::{
 };
 
 use fouine_cache::{CacheManifest, LocalCas, StatEntry};
-use fouine_core::{ContentDigest, DetMap, FuelLimits, RepoPath, normalize_newlines};
+use fouine_core::{
+    ContentDigest, DetMap, DiagnosticCode, FuelLimits, RepoPath, normalize_newlines,
+};
 use fouine_iac::analyze_iac_workspace;
 use fouine_ir::{AstFindingCandidate, ExtractionInput, LanguageFrontend, UnitFacts};
 use fouine_lang_cpp::{CFrontend, CppFrontend};
@@ -21,10 +23,9 @@ use fouine_lang_python::PythonFrontend;
 use fouine_lang_ruby::RubyFrontend;
 use fouine_lang_rust::RustFrontend;
 use fouine_lang_ts::TypeScriptFrontend;
-use fouine_rules::{CompiledRulePack, IgnoreEntry, apply_repo_ignores, glob_matches};
-use fouine_sarif::{
-    HibouCoverage, RulepackProvenance, SarifBuildInput, SarifLog, ScanNotification,
-};
+use fouine_rules::{CompiledRulePack, IgnoreEntry, apply_repo_ignores_audited, glob_matches};
+pub use fouine_sarif::ScanNotification;
+use fouine_sarif::{HibouCoverage, RulepackProvenance, SarifBuildInput, SarifLog};
 use fouine_scheduler::{BackpressureController, ResourceBudget, WorkItem, run_lpt_stage1};
 use fouine_taint::{
     Finding, NoopSummaryCache, SummaryCache, SummarySolveStats, SymbolGraph,
@@ -32,7 +33,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v16";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v20";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -48,6 +49,8 @@ pub struct ScanConfig {
     pub ignores: Vec<IgnoreEntry>,
     pub reference_date: Option<String>,
     pub rulepacks: Vec<RulepackProvenance>,
+    pub partial_scope: bool,
+    pub target_paths: Vec<String>,
     pub extra_notifications: Vec<ScanNotification>,
 }
 
@@ -69,6 +72,8 @@ impl Default for ScanConfig {
             ignores: Vec::new(),
             reference_date: None,
             rulepacks: Vec::new(),
+            partial_scope: false,
+            target_paths: Vec::new(),
             extra_notifications: Vec::new(),
         }
     }
@@ -113,34 +118,125 @@ pub fn load_workspace_files(root: &Path) -> io::Result<DetMap<RepoPath, String>>
     load_workspace_files_filtered(root, &[], &[])
 }
 
+#[derive(Default)]
+struct IgnoreDiscovery {
+    rules: Vec<IgnoreRule>,
+    excluded_paths: Vec<String>,
+    digest_parts: Vec<(String, ContentDigest)>,
+    notifications: Vec<ScanNotification>,
+}
+
+impl IgnoreDiscovery {
+    // Record actual omissions, including .gitignore, without exporting unused
+    // patterns or treating negated rules as exclusions. Bound SARIF growth.
+    fn record_exclusion(&mut self, path: String) {
+        const MAX_EXCLUSIONS: usize = 1024;
+        if self.excluded_paths.len() < MAX_EXCLUSIONS {
+            self.excluded_paths.push(path);
+        } else if self.excluded_paths.len() == MAX_EXCLUSIONS {
+            self.excluded_paths.push("**".into());
+            self.notifications
+                .push(ScanNotification::BoundaryUnresolved {
+                    descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                    path: workspace_boundary_path(),
+                    detail: "Too many excluded paths to prove coverage".into(),
+                });
+        }
+    }
+
+    fn combined_digest(&self) -> ContentDigest {
+        let mut sorted = self.digest_parts.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut buf = Vec::new();
+        for (path, digest) in sorted {
+            buf.extend_from_slice(path.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(digest.as_bytes());
+        }
+        ContentDigest::hash("fouine.ignore-files.v1", &[&buf])
+    }
+}
+
 /// Collects eligible `(RepoPath, PathBuf)` entries under `root` respecting `.gitignore` / `.fouineignore`
-/// and `exclude_globs`, without reading file contents (`3.1` `StatCache` fast path).
+/// and `exclude_globs`, without reading source file contents (`3.1` `StatCache` fast path).
 fn collect_workspace_file_paths(
     root: &Path,
     targets: &[PathBuf],
     exclude_globs: &[String],
-) -> io::Result<Vec<(RepoPath, PathBuf)>> {
+    max_ignore_file_bytes: usize,
+) -> io::Result<(Vec<(RepoPath, PathBuf)>, IgnoreDiscovery)> {
     let mut out = Vec::new();
-    let mut ignore_rules = Vec::new();
-    load_ignore_files_in_dir(root, root, &mut ignore_rules);
+    let mut discovery = IgnoreDiscovery::default();
+    load_ignore_files_in_dir(root, root, max_ignore_file_bytes, &mut discovery);
     if targets.is_empty() {
-        walk_dir_paths(root, root, exclude_globs, &ignore_rules, &mut out)?;
-        return Ok(out);
+        let root_rules = discovery.rules.clone();
+        walk_dir_paths(
+            root,
+            root,
+            exclude_globs,
+            &root_rules,
+            max_ignore_file_bytes,
+            &mut discovery,
+            &mut out,
+        )?;
+        discovery.excluded_paths.sort();
+        discovery.excluded_paths.dedup();
+        return Ok((out, discovery));
     }
 
+    let canonical_root = root.canonicalize()?;
+    let root_rules = discovery.rules.clone();
     for target in targets {
         let abs = if target.is_absolute() {
             target.clone()
         } else {
             root.join(target)
         };
+        let abs = abs.canonicalize()?;
+        if !abs.starts_with(&canonical_root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target outside workspace",
+            ));
+        }
+        let before = out.len();
         if abs.is_dir() {
-            walk_dir_paths(root, &abs, exclude_globs, &ignore_rules, &mut out)?;
+            walk_dir_paths(
+                &canonical_root,
+                &abs,
+                exclude_globs,
+                &root_rules,
+                max_ignore_file_bytes,
+                &mut discovery,
+                &mut out,
+            )?;
         } else if abs.is_file() {
-            collect_single_file_path(root, &abs, exclude_globs, &ignore_rules, &mut out);
+            collect_single_file_path(
+                &canonical_root,
+                &abs,
+                exclude_globs,
+                &root_rules,
+                &mut discovery,
+                &mut out,
+            );
+            if before == out.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target excluded or unsupported",
+                ));
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected file or directory",
+            ));
         }
     }
-    Ok(out)
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    discovery.excluded_paths.sort();
+    discovery.excluded_paths.dedup();
+    Ok((out, discovery))
 }
 
 /// Loads eligible files under `root` restricted to optional `targets` and excluding `exclude_globs`
@@ -150,19 +246,260 @@ pub fn load_workspace_files_filtered(
     targets: &[PathBuf],
     exclude_globs: &[String],
 ) -> io::Result<DetMap<RepoPath, String>> {
-    use rayon::prelude::*;
+    let inputs = load_workspace_inputs(
+        root,
+        targets,
+        exclude_globs,
+        FuelLimits::default().max_file_bytes,
+    )?;
+    if let Some((path, why)) = inputs.skipped.first() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {why:?}", path.as_str()),
+        ));
+    }
+    Ok(inputs.files)
+}
 
-    let paths = collect_workspace_file_paths(root, targets, exclude_globs)?;
-    let loaded: Vec<(RepoPath, String)> = paths
+#[derive(Default)]
+pub struct WorkspaceInputs {
+    pub files: DetMap<RepoPath, String>,
+    pub skipped: Vec<(RepoPath, fouine_core::SkipReason)>,
+    pub fouineignore_excluded: Vec<String>,
+    pub notifications: Vec<ScanNotification>,
+    pub truncated: bool,
+}
+
+const MAX_TRUNCATION_FILE_NOTIFICATIONS: usize = 64;
+
+fn effective_workspace_byte_limit(limits: FuelLimits, max_memory_bytes: Option<u64>) -> usize {
+    let mem_cap = max_memory_bytes
+        .map(|m| usize::try_from(m / 2).unwrap_or(usize::MAX))
+        .unwrap_or(limits.max_workspace_bytes);
+    limits.max_workspace_bytes.min(mem_cap)
+}
+
+fn workspace_boundary_path() -> RepoPath {
+    RepoPath::new("<workspace>").expect("valid sentinel path")
+}
+
+pub fn load_workspace_inputs(
+    root: &Path,
+    targets: &[PathBuf],
+    exclude_globs: &[String],
+    max: usize,
+) -> io::Result<WorkspaceInputs> {
+    let limits = FuelLimits {
+        max_file_bytes: max,
+        ..FuelLimits::default()
+    };
+    load_workspace_inputs_with_limits(root, targets, exclude_globs, limits)
+}
+
+pub fn load_workspace_inputs_with_limits(
+    root: &Path,
+    targets: &[PathBuf],
+    exclude_globs: &[String],
+    limits: FuelLimits,
+) -> io::Result<WorkspaceInputs> {
+    let (mut paths, discovery) =
+        collect_workspace_file_paths(root, targets, exclude_globs, limits.max_ignore_file_bytes)?;
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut notifications = discovery.notifications;
+    let mut truncated = false;
+    let mut extra_skipped = Vec::new();
+    if paths.len() > limits.max_workspace_files {
+        truncated = true;
+        let overflow = paths.split_off(limits.max_workspace_files);
+        let overflow_count = overflow.len();
+        for (p, _) in overflow.into_iter().take(MAX_TRUNCATION_FILE_NOTIFICATIONS) {
+            extra_skipped.push((p, fouine_core::SkipReason::ResourceLimit));
+        }
+        notifications.push(ScanNotification::BoundaryUnresolved {
+            descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+            path: workspace_boundary_path(),
+            detail: format!(
+                "Workspace file limit exceeded ({}): {overflow_count} files omitted",
+                limits.max_workspace_files
+            ),
+        });
+    }
+    let mut inputs = read_inputs_bounded(paths, limits.max_file_bytes, limits.max_workspace_bytes);
+    if inputs.truncated {
+        truncated = true;
+    }
+    inputs.skipped.extend(extra_skipped);
+    inputs.fouineignore_excluded = discovery.excluded_paths;
+    notifications.extend(inputs.notifications);
+    inputs.notifications = notifications;
+    inputs.truncated = truncated;
+    Ok(inputs)
+}
+
+fn read_inputs_bounded(
+    paths: Vec<(RepoPath, PathBuf)>,
+    max_file_bytes: usize,
+    max_workspace_bytes: usize,
+) -> WorkspaceInputs {
+    use rayon::prelude::*;
+    let mut inputs = WorkspaceInputs::default();
+    let admitted = admit_inputs(paths, max_file_bytes, max_workspace_bytes, &mut inputs);
+    let had_boundary = !inputs.notifications.is_empty();
+    let results: Vec<_> = admitted
         .into_par_iter()
-        .filter_map(|(repo_path, abs_path)| {
-            let raw = fs::read(&abs_path).ok()?;
-            let normalized = normalize_newlines(&raw);
-            let text = String::from_utf8(normalized).ok()?;
-            Some((repo_path, text))
+        .map(|(path, abs, _meta)| (path, read_input(&abs, max_file_bytes)))
+        .collect();
+    let mut actual_bytes = 0usize;
+    let mut extra_omitted = 0usize;
+    let mut extra_omitted_bytes = 0usize;
+    for (path, result) in results {
+        match result {
+            Ok(text) => {
+                if actual_bytes.saturating_add(text.len()) > max_workspace_bytes {
+                    inputs.truncated = true;
+                    extra_omitted += 1;
+                    extra_omitted_bytes = extra_omitted_bytes.saturating_add(text.len());
+                    if extra_omitted <= MAX_TRUNCATION_FILE_NOTIFICATIONS {
+                        inputs
+                            .skipped
+                            .push((path, fouine_core::SkipReason::ResourceLimit));
+                    }
+                    continue;
+                }
+                actual_bytes = actual_bytes.saturating_add(text.len());
+                inputs.files.insert(path, text);
+            }
+            Err(why) => inputs.skipped.push((path, why)),
+        }
+    }
+    if extra_omitted > 0 && !had_boundary {
+        inputs.notifications.push(ScanNotification::BoundaryUnresolved {
+            descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+            path: workspace_boundary_path(),
+            detail: format!(
+                "Aggregate workspace byte budget exceeded ({max_workspace_bytes} bytes): {extra_omitted} files ({extra_omitted_bytes} bytes) omitted after concurrent growth"
+            ),
+        });
+    }
+    inputs
+}
+
+// Reserve raw bytes in path order before parallel reads. Cache hits, misses and
+// uncached scans must choose the same files, including CRLF and invalid UTF-8.
+fn admit_inputs(
+    paths: Vec<(RepoPath, PathBuf)>,
+    max_file_bytes: usize,
+    max_workspace_bytes: usize,
+    inputs: &mut WorkspaceInputs,
+) -> Vec<(RepoPath, PathBuf, fs::Metadata)> {
+    use rayon::prelude::*;
+    let stats: Vec<_> = paths
+        .into_par_iter()
+        .map(|(p, abs)| {
+            let meta = fs::symlink_metadata(&abs);
+            (p, abs, meta)
         })
         .collect();
-    Ok(loaded.into_iter().collect())
+    let mut within_budget = Vec::new();
+    let mut pre_bytes = 0usize;
+    let mut omitted_files = 0usize;
+    let mut omitted_bytes = 0usize;
+
+    for (path, abs, stat) in stats {
+        let Some(meta) = stat.ok().filter(fs::Metadata::is_file) else {
+            inputs
+                .skipped
+                .push((path, fouine_core::SkipReason::ResourceLimit));
+            continue;
+        };
+        let len = meta.len();
+        if len > max_file_bytes as u64 {
+            inputs
+                .skipped
+                .push((path, fouine_core::SkipReason::TooLarge));
+            continue;
+        }
+        let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+        if pre_bytes.saturating_add(len_usize) > max_workspace_bytes {
+            inputs.truncated = true;
+            omitted_files += 1;
+            omitted_bytes = omitted_bytes.saturating_add(len_usize);
+            if omitted_files <= MAX_TRUNCATION_FILE_NOTIFICATIONS {
+                inputs
+                    .skipped
+                    .push((path, fouine_core::SkipReason::ResourceLimit));
+            }
+            continue;
+        }
+        pre_bytes = pre_bytes.saturating_add(len_usize);
+        within_budget.push((path, abs, meta));
+    }
+
+    if omitted_files > 0 {
+        inputs.notifications.push(ScanNotification::BoundaryUnresolved {
+            descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+            path: workspace_boundary_path(),
+            detail: format!(
+                "Aggregate workspace byte budget exceeded ({max_workspace_bytes} bytes): {omitted_files} files ({omitted_bytes} bytes) omitted"
+            ),
+        });
+    }
+    within_budget
+}
+
+type FdStat = (u64, u32, u64);
+
+// Check the bytes actually read, even when a file grows after discovery.
+fn read_input_with_meta(
+    path: &Path,
+    max: usize,
+) -> Result<(String, Option<FdStat>), fouine_core::SkipReason> {
+    use fouine_core::SkipReason;
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|_| SkipReason::ResourceLimit)?;
+    let pre_stat = file.metadata().ok().map(|meta| {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        (mtime_secs, mtime_nanos, meta.len())
+    });
+    let mut bytes = Vec::new();
+    file.take((max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| SkipReason::ResourceLimit)?;
+    if bytes.len() > max {
+        return Err(SkipReason::TooLarge);
+    }
+    let fd_stat = pre_stat.filter(|(_, _, len)| *len == bytes.len() as u64);
+    let bytes = if bytes.contains(&b'\r') {
+        normalize_newlines(&bytes)
+    } else {
+        bytes
+    };
+    let text = String::from_utf8(bytes).map_err(|_| SkipReason::ParseError)?;
+    Ok((text, fd_stat))
+}
+
+pub fn read_input(path: &Path, max: usize) -> Result<String, fouine_core::SkipReason> {
+    read_input_with_meta(path, max).map(|(text, _)| text)
+}
+
+fn skipped_input(path: RepoPath, reason: fouine_core::SkipReason) -> ScanNotification {
+    use fouine_core::SkipReason;
+    ScanNotification::FileSkipped {
+        path,
+        reason,
+        detail: match reason {
+            SkipReason::TooLarge => "input exceeds file size limit",
+            SkipReason::ParseError => "input is not valid UTF-8",
+            SkipReason::Timeout => "input analysis timed out",
+            SkipReason::ResourceLimit => "could not read input or resource budget exceeded",
+        }
+        .into(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -175,18 +512,56 @@ struct IgnoreRule {
     anchored: bool,
 }
 
-fn load_ignore_files_in_dir(root: &Path, dir: &Path, rules: &mut Vec<IgnoreRule>) {
+fn load_ignore_files_in_dir(
+    root: &Path,
+    dir: &Path,
+    max_ignore_file_bytes: usize,
+    discovery: &mut IgnoreDiscovery,
+) -> usize {
     let base_dir = dir
         .strip_prefix(root)
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
     let base_dir = base_dir.trim_matches('/').to_string();
+    let mut added = 0usize;
 
     for filename in [".gitignore", ".fouineignore"] {
-        let Ok(content) = fs::read_to_string(dir.join(filename)) else {
+        let ignore = dir.join(filename);
+        if ignore.is_symlink() || !ignore.exists() {
             continue;
+        }
+        let rel_ignore = if base_dir.is_empty() {
+            filename.to_string()
+        } else {
+            format!("{base_dir}/{filename}")
         };
+        let content = match read_input(&ignore, max_ignore_file_bytes) {
+            Ok(text) => text,
+            Err(why) => {
+                if let Ok(rp) = RepoPath::new(&rel_ignore) {
+                    discovery
+                        .notifications
+                        .push(ScanNotification::BoundaryUnresolved {
+                            descriptor_id: DiagnosticCode::IgnoreFileLimit.as_str().into(),
+                            path: rp,
+                            detail: format!(
+                                "Ignore file `{rel_ignore}` could not be read within {max_ignore_file_bytes}-byte limit ({why:?})"
+                            ),
+                        });
+                }
+                discovery.digest_parts.push((
+                    rel_ignore.clone(),
+                    ContentDigest::hash("fouine.ignore-err.v1", &[format!("{why:?}").as_bytes()]),
+                ));
+                continue;
+            }
+        };
+        discovery.digest_parts.push((
+            rel_ignore,
+            ContentDigest::hash("fouine.file.v1", &[content.as_bytes()]),
+        ));
+
         for raw_line in content.lines() {
             let line = raw_line.trim_end_matches('\r');
             let trimmed = line.trim();
@@ -212,15 +587,17 @@ fn load_ignore_files_in_dir(root: &Path, dir: &Path, rules: &mut Vec<IgnoreRule>
                 continue;
             }
             let anchored = anchored || rest.contains('/');
-            rules.push(IgnoreRule {
+            discovery.rules.push(IgnoreRule {
                 base_dir: base_dir.clone(),
                 pattern: rest.to_string(),
                 negated,
                 dir_only,
                 anchored,
             });
+            added += 1;
         }
     }
+    added
 }
 
 fn is_ignored_by_rules(rel_path: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
@@ -260,6 +637,7 @@ fn collect_single_file_path(
     path: &Path,
     exclude_globs: &[String],
     ignore_rules: &[IgnoreRule],
+    discovery: &mut IgnoreDiscovery,
     out: &mut Vec<(RepoPath, PathBuf)>,
 ) {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -268,18 +646,18 @@ fn collect_single_file_path(
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if exclude_globs.iter().any(|g| glob_matches(g, &rel_str))
-        || is_ignored_by_rules(&rel_str, false, ignore_rules)
-    {
-        return;
-    }
     let Ok(repo_path) = RepoPath::new(rel_str) else {
         return;
     };
-    if is_supported_file(&repo_path)
-        && let Ok(meta) = fs::metadata(path)
-        && meta.len() <= 2 * 1024 * 1024
-    {
+    if is_supported_file(&repo_path) {
+        if exclude_globs
+            .iter()
+            .any(|g| glob_matches(g, repo_path.as_str()))
+            || is_ignored_by_rules(repo_path.as_str(), false, ignore_rules)
+        {
+            discovery.record_exclusion(repo_path.as_str().to_string());
+            return;
+        }
         out.push((repo_path, path.to_path_buf()));
     }
 }
@@ -320,8 +698,13 @@ pub fn is_workspace_file_eligible(root: &Path, path: &RepoPath, exclude_globs: &
         return false;
     }
 
-    let mut rules = Vec::new();
-    load_ignore_files_in_dir(root, root, &mut rules);
+    let mut discovery = IgnoreDiscovery::default();
+    load_ignore_files_in_dir(
+        root,
+        root,
+        FuelLimits::default().max_ignore_file_bytes,
+        &mut discovery,
+    );
 
     let rel_str = path.as_str();
     let mut parts = rel_str.split('/').peekable();
@@ -338,18 +721,26 @@ pub fn is_workspace_file_eligible(root: &Path, path: &RepoPath, exclude_globs: &
         }
         ancestor_rel.push_str(seg);
         let ancestor_abs = root.join(&ancestor_rel);
-        if ancestor_abs.join(".git").exists() || dir_excluded(&ancestor_rel, exclude_globs, &rules)
+        if ancestor_abs.is_symlink()
+            || ancestor_abs.join(".git").exists()
+            || dir_excluded(&ancestor_rel, exclude_globs, &discovery.rules)
         {
             return false;
         }
         if ancestor_abs.join(".gitignore").is_file() || ancestor_abs.join(".fouineignore").is_file()
         {
-            load_ignore_files_in_dir(root, &ancestor_abs, &mut rules);
+            load_ignore_files_in_dir(
+                root,
+                &ancestor_abs,
+                FuelLimits::default().max_ignore_file_bytes,
+                &mut discovery,
+            );
         }
     }
 
-    !(exclude_globs.iter().any(|g| glob_matches(g, rel_str))
-        || is_ignored_by_rules(rel_str, false, &rules))
+    !root.join(rel_str).is_symlink()
+        && !(exclude_globs.iter().any(|g| glob_matches(g, rel_str))
+            || is_ignored_by_rules(rel_str, false, &discovery.rules))
 }
 
 fn walk_dir_paths(
@@ -357,36 +748,39 @@ fn walk_dir_paths(
     dir: &Path,
     exclude_globs: &[String],
     inherited_ignores: &[IgnoreRule],
+    max_ignore_file_bytes: usize,
+    discovery: &mut IgnoreDiscovery,
     out: &mut Vec<(RepoPath, PathBuf)>,
 ) -> io::Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| {
-            let e = e.ok()?;
-            if e.file_type().ok()?.is_symlink() {
-                return None;
-            }
-            Some(e.path())
-        })
-        .collect();
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() || kind.is_dir() {
+            entries.push((entry.path(), kind.is_dir()));
+        }
+    }
     entries.sort();
 
     let mut local_ignores;
     let active_ignores = if dir != root
         && (dir.join(".gitignore").is_file() || dir.join(".fouineignore").is_file())
     {
+        let start = discovery.rules.len();
+        load_ignore_files_in_dir(root, dir, max_ignore_file_bytes, discovery);
         local_ignores = inherited_ignores.to_vec();
-        load_ignore_files_in_dir(root, dir, &mut local_ignores);
+        local_ignores.extend_from_slice(&discovery.rules[start..]);
         &local_ignores[..]
     } else {
         inherited_ignores
     };
 
-    for path in entries {
+    for (path, is_dir) in entries {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if is_builtin_ignored_dir(name) {
             continue;
         }
-        if path.is_dir() {
+        if is_dir {
             // Do not cross into nested git checkouts or worktrees embedded inside a workspace.
             if path.join(".git").exists() {
                 continue;
@@ -397,11 +791,20 @@ fn walk_dir_paths(
                 .to_string_lossy()
                 .replace('\\', "/");
             if dir_excluded(&rel_str, exclude_globs, active_ignores) {
+                discovery.record_exclusion(format!("{rel_str}/**"));
                 continue;
             }
-            walk_dir_paths(root, &path, exclude_globs, active_ignores, out)?;
-        } else if path.is_file() {
-            collect_single_file_path(root, &path, exclude_globs, active_ignores, out);
+            walk_dir_paths(
+                root,
+                &path,
+                exclude_globs,
+                active_ignores,
+                max_ignore_file_bytes,
+                discovery,
+                out,
+            )?;
+        } else {
+            collect_single_file_path(root, &path, exclude_globs, active_ignores, discovery, out);
         }
     }
     Ok(())
@@ -534,15 +937,84 @@ pub fn scan_workspace_in_memory(
         };
     let normalized_files: &DetMap<RepoPath, String> = owned_normalized.as_ref().unwrap_or(files);
 
-    let local_cas = config.cache_dir.as_ref().map(LocalCas::new);
+    // Enforce aggregate workspace file and byte budgets deterministically before extraction,
+    // preserving files already within budget so proven positive findings survive.
+    let ws_byte_limit =
+        effective_workspace_byte_limit(config.limits, config.budget.max_memory_bytes);
+    let mut budget_notifications: Vec<ScanNotification> = Vec::new();
+    let mut bounded_owned: Option<DetMap<RepoPath, String>> = None;
+    {
+        let mut total_bytes = 0usize;
+        let mut file_count = 0usize;
+        let mut omitted_files = 0usize;
+        let mut omitted_bytes = 0usize;
+        for (p, src) in normalized_files {
+            let over_files = file_count >= config.limits.max_workspace_files;
+            let over_bytes = total_bytes.saturating_add(src.len()) > ws_byte_limit;
+            if over_files || over_bytes {
+                omitted_files += 1;
+                omitted_bytes = omitted_bytes.saturating_add(src.len());
+                if omitted_files <= MAX_TRUNCATION_FILE_NOTIFICATIONS {
+                    budget_notifications.push(ScanNotification::FileSkipped {
+                        path: p.clone(),
+                        reason: fouine_core::SkipReason::ResourceLimit,
+                        detail: if over_files {
+                            "workspace file count limit exceeded".into()
+                        } else {
+                            "aggregate workspace byte budget exceeded".into()
+                        },
+                    });
+                }
+                continue;
+            }
+            file_count += 1;
+            total_bytes = total_bytes.saturating_add(src.len());
+        }
+        if omitted_files > 0 {
+            let mut kept = DetMap::new();
+            let mut bytes = 0usize;
+            let mut count = 0usize;
+            for (p, src) in normalized_files {
+                if count >= config.limits.max_workspace_files
+                    || bytes.saturating_add(src.len()) > ws_byte_limit
+                {
+                    continue;
+                }
+                count += 1;
+                bytes = bytes.saturating_add(src.len());
+                kept.insert(p.clone(), src.clone());
+            }
+            budget_notifications.push(ScanNotification::BoundaryUnresolved {
+                descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                path: workspace_boundary_path(),
+                detail: format!(
+                    "Aggregate workspace budget exceeded (max {ws_byte_limit} bytes, {} files): {omitted_files} files ({omitted_bytes} bytes) omitted",
+                    config.limits.max_workspace_files
+                ),
+            });
+            bounded_owned = Some(kept);
+        }
+    }
+    let active_files: &DetMap<RepoPath, String> =
+        bounded_owned.as_ref().unwrap_or(normalized_files);
+    let effective_cfg_storage: Option<ScanConfig> = if budget_notifications.is_empty() {
+        None
+    } else {
+        let mut c = config.clone();
+        c.extra_notifications.extend(budget_notifications.clone());
+        Some(c)
+    };
+    let effective_cfg: &ScanConfig = effective_cfg_storage.as_ref().unwrap_or(config);
+
+    let local_cas = effective_cfg.cache_dir.as_ref().map(LocalCas::new);
     let (mut units, mut recomputed_units, mut cached_units) =
-        extract_code_units(normalized_files, pack, config, true, local_cas.as_ref());
+        extract_code_units(active_files, pack, effective_cfg, true, local_cas.as_ref());
 
     let known_ids = pack.known_rule_ids();
     let mut iac_units = extract_or_load_iac_units(
-        normalized_files,
+        active_files,
         pack,
-        config,
+        effective_cfg,
         &known_ids,
         local_cas.as_ref(),
     );
@@ -551,11 +1023,11 @@ pub fn scan_workspace_in_memory(
     let taint_langs = active_taint_languages(pack);
     let (cst_recomputed, cst_cached) = apply_cst_rules_to_units(
         &mut units,
-        normalized_files,
+        active_files,
         pack,
         &taint_langs,
-        config.debug_disable_prefilter,
-        config.budget.jobs.max(1),
+        effective_cfg.debug_disable_prefilter,
+        effective_cfg.budget.jobs.max(1),
         local_cas.as_ref(),
     );
     recomputed_units += cst_recomputed;
@@ -639,17 +1111,17 @@ pub fn scan_workspace_in_memory(
     let ast_meta = pack.ast_rule_meta();
     let mut findings = stitch_findings(
         &units,
-        normalized_files,
+        active_files,
         &graph,
         &solved,
         &pack.taint_specs,
-        &ast_meta,
+        ast_meta,
     );
     {
         use rayon::prelude::*;
         let has_secrets = !pack.secret_rules.is_empty();
-        let sec_jobs = config.budget.jobs.max(1);
-        let file_vec: Vec<(&RepoPath, &String)> = normalized_files
+        let sec_jobs = effective_cfg.budget.jobs.max(1);
+        let file_vec: Vec<(&RepoPath, &String)> = active_files
             .iter()
             .filter(|(_, src)| has_secrets || fouine_core::contains_suppression_hint(src))
             .collect();
@@ -676,13 +1148,20 @@ pub fn scan_workspace_in_memory(
             .then_with(|| a.match_based_id.cmp(&b.match_based_id))
     });
     findings.dedup_by(|a, b| a.rule_id == b.rule_id && a.path == b.path && a.region == b.region);
-    apply_repo_ignores(
+    let ignore_notices = apply_repo_ignores_audited(
         &mut findings,
-        &config.ignores,
-        config.reference_date.as_deref(),
+        &effective_cfg.ignores,
+        effective_cfg.reference_date.as_deref(),
+        Some(&known_ids),
     );
 
-    let mut notifications: Vec<ScanNotification> = config.extra_notifications.clone();
+    let mut notifications: Vec<ScanNotification> = effective_cfg.extra_notifications.clone();
+    for notice in ignore_notices {
+        notifications.push(ScanNotification::Info {
+            descriptor_id: notice.kind.descriptor_id().into(),
+            detail: notice.detail,
+        });
+    }
     for unit in &units {
         if let Some(reason) = unit.skipped {
             notifications.push(ScanNotification::FileSkipped {
@@ -715,15 +1194,21 @@ pub fn scan_workspace_in_memory(
         } else {
             "full".into()
         },
-        effective_scope: "full".into(),
-        base_commit_sha: config.base_commit_sha.clone(),
+        effective_scope: if effective_cfg.partial_scope {
+            "partial"
+        } else {
+            "full"
+        }
+        .into(),
+        base_commit_sha: effective_cfg.base_commit_sha.clone(),
         base_manifest_digest: None,
         rulepack_digest: format!("blake3:{}", pack.rpack_digest.to_hex()),
         total_units: units.len(),
         recomputed_units,
         recomputed_sccs: solved.stats.recomputed_sccs,
         early_cutoff_hits: solved.stats.early_cutoff_hits,
-        excluded_paths: config.exclude_paths.clone(),
+        excluded_paths: effective_cfg.exclude_paths.clone(),
+        target_paths: effective_cfg.target_paths.clone(),
     };
 
     let sarif = SarifLog::from_scan(&SarifBuildInput {
@@ -781,23 +1266,80 @@ fn scan_disk_with_fast_path(
     let code_only = !pack_has_iac_rules(pack)
         && pack.secret_rules.is_empty()
         && !pack.known_rule_ids().contains("H-META-001");
-    let mut entries = collect_workspace_file_paths(root, targets, &config.exclude_paths)?;
+    let (mut entries, discovery) = collect_workspace_file_paths(
+        root,
+        targets,
+        &config.exclude_paths,
+        config.limits.max_ignore_file_bytes,
+    )?;
     if code_only {
         entries.retain(|(repo_path, _)| frontend_for_path(repo_path).is_some());
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let max = config.limits.max_file_bytes;
+    let ws_byte_limit =
+        effective_workspace_byte_limit(config.limits, config.budget.max_memory_bytes);
+    let ignore_digest = discovery.combined_digest();
+    let mut settings = config.clone();
+    settings.partial_scope |= !targets.is_empty();
+    if !targets.is_empty() {
+        let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut tpaths: Vec<String> = targets
+            .iter()
+            .filter_map(|t| {
+                let abs = if t.is_absolute() {
+                    t.clone()
+                } else {
+                    root.join(t)
+                };
+                let canon = fs::canonicalize(abs).ok()?;
+                let rel = canon.strip_prefix(&canonical_root).ok()?;
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        tpaths.sort();
+        tpaths.dedup();
+        settings.target_paths = tpaths;
+    }
+    if !discovery.excluded_paths.is_empty() {
+        settings.exclude_paths.extend(discovery.excluded_paths);
+        settings.exclude_paths.sort();
+        settings.exclude_paths.dedup();
+    }
+    settings.extra_notifications.extend(discovery.notifications);
+
+    if entries.len() > settings.limits.max_workspace_files {
+        let overflow = entries.split_off(settings.limits.max_workspace_files);
+        let overflow_count = overflow.len();
+        for (p, _) in overflow.into_iter().take(MAX_TRUNCATION_FILE_NOTIFICATIONS) {
+            settings
+                .extra_notifications
+                .push(skipped_input(p, fouine_core::SkipReason::ResourceLimit));
+        }
+        settings
+            .extra_notifications
+            .push(ScanNotification::BoundaryUnresolved {
+                descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                path: workspace_boundary_path(),
+                detail: format!(
+                    "Workspace file limit exceeded ({}): {overflow_count} files omitted",
+                    settings.limits.max_workspace_files
+                ),
+            });
+    }
 
     let Some(cache_dir) = config.cache_dir.as_ref() else {
-        let loaded: Vec<(RepoPath, String)> = entries
-            .into_par_iter()
-            .filter_map(|(repo_path, abs_path)| {
-                let raw = fs::read(&abs_path).ok()?;
-                let normalized = normalize_newlines(&raw);
-                let text = String::from_utf8(normalized).ok()?;
-                Some((repo_path, text))
-            })
-            .collect();
-        let files: DetMap<RepoPath, String> = loaded.into_iter().collect();
-        return Ok(scan_workspace_in_memory(&files, pack, config));
+        let inputs = read_inputs_bounded(entries, max, ws_byte_limit);
+        settings.extra_notifications.extend(
+            inputs
+                .skipped
+                .into_iter()
+                .map(|(p, why)| skipped_input(p, why)),
+        );
+        settings.extra_notifications.extend(inputs.notifications);
+        return Ok(scan_workspace_in_memory(&inputs.files, pack, &settings));
     };
 
     let cas = LocalCas::new(cache_dir);
@@ -809,15 +1351,24 @@ fn scan_disk_with_fast_path(
         repo_path: RepoPath,
         abs_path: PathBuf,
         stat_key: String,
+        actual_len: usize,
         content_hash: [u8; 32],
         new_stat: Option<StatEntry>,
         loaded_text: Option<String>,
     }
 
-    let checked: Vec<FileCheck> = entries
+    let mut gaps = WorkspaceInputs::default();
+    let admitted = admit_inputs(entries, max, ws_byte_limit, &mut gaps);
+    let admit_had_boundary = gaps.truncated;
+    settings.extra_notifications.extend(
+        gaps.skipped
+            .into_iter()
+            .map(|(p, why)| skipped_input(p, why)),
+    );
+    settings.extra_notifications.extend(gaps.notifications);
+    let checks: Vec<_> = admitted
         .into_par_iter()
-        .filter_map(|(repo_path, abs_path)| {
-            let meta = fs::metadata(&abs_path).ok()?;
+        .map(|(repo_path, abs_path, meta)| {
             let len = meta.len();
             let (mtime_secs, mtime_nanos) = meta
                 .modified()
@@ -832,31 +1383,33 @@ fn scan_disk_with_fast_path(
                 && prev.mtime_nanos == mtime_nanos
                 && prev.len == len
             {
-                return Some(FileCheck {
+                return Ok(FileCheck {
                     repo_path,
                     abs_path,
                     stat_key,
+                    actual_len: usize::try_from(len).unwrap_or(usize::MAX),
                     content_hash: prev.content_hash,
                     new_stat: None,
                     loaded_text: None,
                 });
             }
 
-            let raw = fs::read(&abs_path).ok()?;
-            let normalized = normalize_newlines(&raw);
-            let text = String::from_utf8(normalized).ok()?;
+            let (text, fd_stat) = read_input_with_meta(&abs_path, max)
+                .map_err(|why| skipped_input(repo_path.clone(), why))?;
             let content_hash =
                 *ContentDigest::hash("fouine.file.v1", &[text.as_bytes()]).as_bytes();
-            let new_stat = Some(StatEntry {
-                mtime_secs,
-                mtime_nanos,
-                len,
+            let actual_len = text.len();
+            let new_stat = fd_stat.map(|(fd_mtime_secs, fd_mtime_nanos, fd_len)| StatEntry {
+                mtime_secs: fd_mtime_secs,
+                mtime_nanos: fd_mtime_nanos,
+                len: fd_len,
                 content_hash,
             });
-            Some(FileCheck {
+            Ok(FileCheck {
                 repo_path,
                 abs_path,
                 stat_key,
+                actual_len,
                 content_hash,
                 new_stat,
                 loaded_text: Some(text),
@@ -864,6 +1417,41 @@ fn scan_disk_with_fast_path(
         })
         .collect();
 
+    let mut checked = Vec::with_capacity(checks.len());
+    let mut actual_total = 0usize;
+    let mut extra_omitted = 0usize;
+    let mut extra_omitted_bytes = 0usize;
+    for result in checks {
+        match result {
+            Ok(check) => {
+                if actual_total.saturating_add(check.actual_len) > ws_byte_limit {
+                    extra_omitted += 1;
+                    extra_omitted_bytes = extra_omitted_bytes.saturating_add(check.actual_len);
+                    if extra_omitted <= MAX_TRUNCATION_FILE_NOTIFICATIONS {
+                        settings.extra_notifications.push(skipped_input(
+                            check.repo_path,
+                            fouine_core::SkipReason::ResourceLimit,
+                        ));
+                    }
+                    continue;
+                }
+                actual_total = actual_total.saturating_add(check.actual_len);
+                checked.push(check);
+            }
+            Err(skip) => settings.extra_notifications.push(skip),
+        }
+    }
+    if extra_omitted > 0 && !admit_had_boundary {
+        settings
+            .extra_notifications
+            .push(ScanNotification::BoundaryUnresolved {
+                descriptor_id: DiagnosticCode::ResourceBudgetExceeded.as_str().into(),
+                path: workspace_boundary_path(),
+                detail: format!(
+                    "Aggregate workspace byte budget exceeded ({ws_byte_limit} bytes): {extra_omitted} files ({extra_omitted_bytes} bytes) omitted after concurrent growth"
+                ),
+            });
+    }
     let mut stat_dirty = false;
     let mut tree_entries: Vec<(RepoPath, [u8; 32])> = Vec::with_capacity(checked.len());
     for item in &checked {
@@ -875,7 +1463,8 @@ fn scan_disk_with_fast_path(
     }
     tree_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let snapshot_key = compute_workspace_snapshot_key(&tree_entries, pack, config);
+    let snapshot_key =
+        compute_workspace_snapshot_key(&tree_entries, pack, &settings, ignore_digest);
     if let Some(raw) = cas.get_workspace_snapshot(snapshot_key)
         && let Ok(snap) = serde_json::from_slice::<CachedWorkspaceScan>(&raw)
     {
@@ -884,15 +1473,21 @@ fn scan_disk_with_fast_path(
         }
         let coverage = HibouCoverage {
             mode: "incremental-equivalent".into(),
-            effective_scope: "full".into(),
-            base_commit_sha: config.base_commit_sha.clone(),
+            effective_scope: if settings.partial_scope {
+                "partial"
+            } else {
+                "full"
+            }
+            .into(),
+            base_commit_sha: settings.base_commit_sha.clone(),
             base_manifest_digest: None,
             rulepack_digest: format!("blake3:{}", pack.rpack_digest.to_hex()),
             total_units: snap.total_units,
             recomputed_units: 0,
             recomputed_sccs: 0,
             early_cutoff_hits: snap.total_sccs,
-            excluded_paths: config.exclude_paths.clone(),
+            excluded_paths: settings.exclude_paths.clone(),
+            target_paths: settings.target_paths.clone(),
         };
         let sarif = SarifLog::from_scan(&SarifBuildInput {
             engine_version: &config.engine_version,
@@ -923,21 +1518,37 @@ fn scan_disk_with_fast_path(
     }
 
     // Snapshot miss: read any remaining stat-hit files in parallel and run incremental Stage 1+2.
-    let loaded_files: Vec<(RepoPath, String)> = checked
+    let loaded: Vec<_> = checked
         .into_par_iter()
-        .filter_map(|item| {
-            if let Some(text) = item.loaded_text {
-                return Some((item.repo_path, text));
-            }
-            let raw = fs::read(&item.abs_path).ok()?;
-            let normalized = normalize_newlines(&raw);
-            let text = String::from_utf8(normalized).ok()?;
-            Some((item.repo_path, text))
+        .map(|item| {
+            let text = item
+                .loaded_text
+                .map_or_else(|| read_input(&item.abs_path, max), Ok);
+            (item.repo_path, text)
         })
         .collect();
-    let files: DetMap<RepoPath, String> = loaded_files.into_iter().collect();
-
-    let out = scan_workspace_in_memory(&files, pack, config);
+    let mut files = DetMap::new();
+    let mut cacheable = true;
+    let mut loaded_bytes = 0usize;
+    for (path, result) in loaded {
+        match result {
+            Ok(text) => {
+                if loaded_bytes.saturating_add(text.len()) > ws_byte_limit {
+                    cacheable = false;
+                }
+                loaded_bytes = loaded_bytes.saturating_add(text.len());
+                files.insert(path, text);
+            }
+            Err(why) => {
+                settings.extra_notifications.push(skipped_input(path, why));
+                cacheable = false;
+            }
+        }
+    }
+    let out = scan_workspace_in_memory(&files, pack, &settings);
+    if !cacheable {
+        return Ok(out);
+    }
     let snap = CachedWorkspaceScan {
         findings: out.findings.clone(),
         notifications: out.notifications.clone(),
@@ -959,18 +1570,23 @@ fn compute_workspace_snapshot_key(
     sorted_files: &[(RepoPath, [u8; 32])],
     pack: &CompiledRulePack,
     config: &ScanConfig,
+    ignore_digest: ContentDigest,
 ) -> ContentDigest {
     let mut buf = Vec::with_capacity(sorted_files.len() * 64 + 512);
     buf.extend_from_slice(engine_digest().as_bytes());
     buf.extend_from_slice(pack.rpack_digest.as_bytes());
+    buf.extend_from_slice(ignore_digest.as_bytes());
     buf.push(u8::from(config.debug_disable_prefilter));
     if let Ok(cfg_bytes) = serde_json::to_vec(&(
         &config.engine_version,
+        &config.limits,
         &config.base_commit_sha,
         &config.exclude_paths,
         &config.ignores,
         &config.reference_date,
         &config.rulepacks,
+        config.partial_scope,
+        &config.target_paths,
         &config.extra_notifications,
     )) {
         buf.extend_from_slice(&cfg_bytes);
@@ -985,7 +1601,7 @@ fn compute_workspace_snapshot_key(
         buf.push(0);
         buf.extend_from_slice(hash);
     }
-    ContentDigest::hash("fouine.workspace.snapshot.v1", &[&buf])
+    ContentDigest::hash("fouine.workspace.snapshot.v3", &[&buf])
 }
 
 fn empty_unit_facts(
@@ -1061,6 +1677,12 @@ fn pack_has_iac_rules(pack: &CompiledRulePack) -> bool {
     })
 }
 
+fn is_global_boundary_id(descriptor_id: &str) -> bool {
+    descriptor_id == DiagnosticCode::ResourceBudgetExceeded.as_str()
+        || descriptor_id == DiagnosticCode::GraphJoinLimit.as_str()
+        || descriptor_id == DiagnosticCode::IgnoreFileLimit.as_str()
+}
+
 fn extract_or_load_iac_units(
     files: &DetMap<RepoPath, String>,
     pack: &CompiledRulePack,
@@ -1071,12 +1693,46 @@ fn extract_or_load_iac_units(
     if !pack_has_iac_rules(pack) && !known_ids.contains("H-META-001") {
         return Vec::new();
     }
+    let global_incomplete = config.partial_scope
+        || config.extra_notifications.iter().any(|n| match n {
+            ScanNotification::ConfigError { .. } => true,
+            ScanNotification::BoundaryUnresolved {
+                descriptor_id,
+                path,
+                ..
+            } => path.as_str() == "<workspace>" || is_global_boundary_id(descriptor_id),
+            ScanNotification::FileSkipped { .. } | ScanNotification::Info { .. } => false,
+        });
+    let mut skipped_paths: Vec<&RepoPath> = config
+        .extra_notifications
+        .iter()
+        .filter_map(|n| match n {
+            ScanNotification::FileSkipped { path, .. } => Some(path),
+            ScanNotification::BoundaryUnresolved { path, .. } if path.as_str() != "<workspace>" => {
+                Some(path)
+            }
+            _ => None,
+        })
+        .collect();
+    skipped_paths.sort();
+    skipped_paths.dedup();
     let iac_key = cas.map(|_| {
         let mut buf = Vec::new();
         buf.extend_from_slice(engine_digest().as_bytes());
         buf.extend_from_slice(pack.rpack_digest.as_bytes());
+        buf.push(u8::from(global_incomplete));
+        // A cached render must obey this scan's resource limits, exclusions, and scoped skips.
+        buf.extend_from_slice(&serde_json::to_vec(&config.limits).expect("numeric fuel limits"));
+        buf.extend_from_slice(
+            &serde_json::to_vec(&config.exclude_paths).expect("serializable exclude paths"),
+        );
+        for sp in &skipped_paths {
+            buf.extend_from_slice(sp.as_str().as_bytes());
+            buf.push(0);
+        }
+        buf.push(0xff);
         for (path, src) in files {
-            if frontend_for_path(path).is_none() {
+            if fouine_iac::is_iac_input_path(path) {
                 buf.extend_from_slice(path.as_str().as_bytes());
                 buf.push(0);
                 buf.extend_from_slice(
@@ -1084,7 +1740,7 @@ fn extract_or_load_iac_units(
                 );
             }
         }
-        ContentDigest::hash("fouine.iac.workspace.v1", &[&buf])
+        ContentDigest::hash("fouine.iac.workspace.v6", &[&buf])
     });
 
     if let (Some(cas), Some(key)) = (cas, iac_key)
@@ -1094,9 +1750,25 @@ fn extract_or_load_iac_units(
     }
 
     let mut iac_units = analyze_iac_workspace(files, config.limits, Some(known_ids));
-    pack.evaluate_iac_graph_rules(&mut iac_units);
+    fouine_iac::k8s::invalidate_policy_absence_for_inputs(
+        &mut iac_units,
+        global_incomplete,
+        &skipped_paths,
+        &config.exclude_paths,
+    );
+    fouine_iac::terraform::invalidate_terraform_absence_for_inputs(
+        &mut iac_units,
+        global_incomplete,
+        &skipped_paths,
+        &config.exclude_paths,
+    );
+    pack.evaluate_iac_graph_rules_with_limits(&mut iac_units, config.limits);
     if let (Some(cas), Some(key)) = (cas, iac_key) {
-        let _ = cas.put_iac_units(key, &iac_units);
+        let mut persisted = iac_units.clone();
+        for u in &mut persisted {
+            u.resources.clear();
+        }
+        let _ = cas.put_iac_units(key, &persisted);
     }
     iac_units
 }
@@ -1195,6 +1867,11 @@ fn extract_code_units(
     } else {
         BackpressureController::new(max_mem)
     });
+    let tracked_source_bytes: u64 = work_items
+        .iter()
+        .map(|item| item.payload.0.len() as u64)
+        .sum();
+    bp.add_bytes(tracked_source_bytes);
 
     let extracted = run_lpt_stage1(
         work_items,
@@ -1205,16 +1882,18 @@ fn extract_code_units(
             let lang_models = pack
                 .taint_models
                 .models_for_unit(frontend.language_id(), path);
-            let facts = frontend.extract_unit_facts(&ExtractionInput {
+            let mut facts = frontend.extract_unit_facts(&ExtractionInput {
                 path,
                 normalized_source: src,
                 limits: config.limits,
                 known_rule_ids: Some(&known_ids),
                 taint_models: lang_models.as_deref(),
             });
+            facts.redact_literals();
             (*key, facts)
         },
     );
+    bp.sub_bytes(tracked_source_bytes);
 
     if let Some(cas) = cas
         && allow_cst_fast_path
@@ -1354,7 +2033,7 @@ fn apply_cst_rules_to_units(
         };
         let cst_key = cas.map(|_| {
             ContentDigest::hash(
-                "fouine.cst.unit.v1",
+                "fouine.cst.unit.v2",
                 &[
                     eng.as_bytes(),
                     pack.rpack_digest.as_bytes(),
@@ -1412,8 +2091,13 @@ fn apply_cst_rules_to_units(
                 message: msg,
                 callable_qname: format!("<cst:{}>", unit.path),
                 span: m.span,
-                normalized_match: m.normalized_match,
+                normalized_match: fouine_ir::hash_normalized_match(&m.normalized_match),
                 origin: None,
+                dependencies: Some(fouine_ir::FindingDependencies {
+                    scope: fouine_ir::FindingDependencyKind::File,
+                    scope_path: None,
+                    files: vec![unit.path.clone()],
+                }),
             });
         }
 
@@ -1614,6 +2298,42 @@ func load(path string) ([]byte, error) {
             &["src/**".into()]
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helm_cache_respects_render_limits_even_for_the_final_literal() {
+        let dir = std::env::temp_dir().join(format!("fouine-helm-limit-{}", std::process::id()));
+        let cas = LocalCas::new(&dir);
+        let pack = CompiledRulePack::embedded_default();
+        let ids = pack.known_rule_ids();
+        let tpl = "apiVersion: v1\nkind: Pod\nmetadata: {name: worker}\n";
+        let files = DetMap::from([
+            (
+                RepoPath::new("app/Chart.yaml").unwrap(),
+                "name: app\n".into(),
+            ),
+            (RepoPath::new("app/values.yaml").unwrap(), "{}\n".into()),
+            (RepoPath::new("app/templates/pod.yaml").unwrap(), tpl.into()),
+        ]);
+        let mut cfg = ScanConfig::default();
+        cfg.limits.max_helm_rendered_bytes = tpl.len();
+        let key = compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero());
+        let full = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        assert_eq!(full.len(), 1);
+        assert!(!full[0].resources.is_empty());
+        cfg.limits.max_helm_rendered_bytes -= 1;
+        assert_ne!(
+            key,
+            compute_workspace_snapshot_key(&[], &pack, &cfg, ContentDigest::zero())
+        );
+        let limited = extract_or_load_iac_units(&files, &pack, &cfg, &ids, Some(&cas));
+        assert_eq!(limited.len(), 1);
+        assert_eq!(
+            limited[0].skipped,
+            Some(fouine_core::SkipReason::ResourceLimit)
+        );
+        assert!(limited[0].resources.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

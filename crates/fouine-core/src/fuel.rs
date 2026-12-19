@@ -2,6 +2,42 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_max_workspace_bytes() -> usize {
+    512 * 1024 * 1024
+}
+
+fn default_max_workspace_files() -> usize {
+    100_000
+}
+
+fn default_max_ignore_file_bytes() -> usize {
+    1024 * 1024
+}
+
+fn default_max_graph_nodes() -> usize {
+    100_000
+}
+
+fn default_max_graph_edges() -> usize {
+    250_000
+}
+
+fn default_max_graph_join_steps() -> usize {
+    1_000_000
+}
+
+fn default_max_iac_variants() -> usize {
+    64
+}
+
+fn default_max_expr_depth() -> usize {
+    64
+}
+
+fn default_max_expr_steps() -> usize {
+    50_000
+}
+
 /// Hardware-independent deterministic logical fuel limits (`ADR-005 §4`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FuelLimits {
@@ -14,6 +50,24 @@ pub struct FuelLimits {
     pub max_helm_tpl_depth: usize,
     pub max_helm_tpl_expansions: usize,
     pub max_helm_rendered_bytes: usize,
+    #[serde(default = "default_max_workspace_bytes")]
+    pub max_workspace_bytes: usize,
+    #[serde(default = "default_max_workspace_files")]
+    pub max_workspace_files: usize,
+    #[serde(default = "default_max_ignore_file_bytes")]
+    pub max_ignore_file_bytes: usize,
+    #[serde(default = "default_max_graph_nodes")]
+    pub max_graph_nodes: usize,
+    #[serde(default = "default_max_graph_edges")]
+    pub max_graph_edges: usize,
+    #[serde(default = "default_max_graph_join_steps")]
+    pub max_graph_join_steps: usize,
+    #[serde(default = "default_max_iac_variants")]
+    pub max_iac_variants: usize,
+    #[serde(default = "default_max_expr_depth")]
+    pub max_expr_depth: usize,
+    #[serde(default = "default_max_expr_steps")]
+    pub max_expr_steps: usize,
 }
 
 impl Default for FuelLimits {
@@ -28,6 +82,15 @@ impl Default for FuelLimits {
             max_helm_tpl_depth: 8,
             max_helm_tpl_expansions: 1_024,
             max_helm_rendered_bytes: 16 * 1024 * 1024,
+            max_workspace_bytes: default_max_workspace_bytes(),
+            max_workspace_files: default_max_workspace_files(),
+            max_ignore_file_bytes: default_max_ignore_file_bytes(),
+            max_graph_nodes: default_max_graph_nodes(),
+            max_graph_edges: default_max_graph_edges(),
+            max_graph_join_steps: default_max_graph_join_steps(),
+            max_iac_variants: default_max_iac_variants(),
+            max_expr_depth: default_max_expr_depth(),
+            max_expr_steps: default_max_expr_steps(),
         }
     }
 }
@@ -66,6 +129,7 @@ impl FuelCounter {
 pub enum SkipReason {
     ParseError,
     ResourceLimit,
+    Timeout,
     TooLarge,
 }
 
@@ -74,6 +138,7 @@ impl SkipReason {
         match self {
             Self::ParseError => "fouine.skip.parse_error",
             Self::ResourceLimit => "fouine.skip.resource_limit",
+            Self::Timeout => "fouine.skip.timeout",
             Self::TooLarge => "fouine.skip.too_large",
         }
     }
@@ -94,7 +159,17 @@ pub enum DiagnosticCode {
     RuleNamespaceMismatch,
     InvalidSuppression,
     ExternalModuleUnresolved,
+    IncompleteTerraformBlock,
+    InvalidKubernetesYaml,
+    UnresolvedPodSelector,
+    IncompletePolicyScope,
     SubchartMissing,
+    ResourceBudgetExceeded,
+    GraphJoinLimit,
+    IacVariantLimit,
+    TerraformModuleCycle,
+    InvalidKustomization,
+    IgnoreFileLimit,
 }
 
 impl DiagnosticCode {
@@ -112,7 +187,17 @@ impl DiagnosticCode {
             Self::RuleNamespaceMismatch => "E_RULE_NAMESPACE_MISMATCH",
             Self::InvalidSuppression => "H-META-001",
             Self::ExternalModuleUnresolved => "fouine.boundary.external_module_unresolved",
+            Self::IncompleteTerraformBlock => "fouine.boundary.incomplete_terraform_block",
+            Self::InvalidKubernetesYaml => "fouine.boundary.invalid_kubernetes_yaml",
+            Self::IncompletePolicyScope => "fouine.boundary.incomplete_policy_scope",
+            Self::UnresolvedPodSelector => "fouine.boundary.unresolved_pod_selector",
             Self::SubchartMissing => "fouine.boundary.subchart_missing",
+            Self::ResourceBudgetExceeded => "fouine.boundary.resource_budget_exceeded",
+            Self::GraphJoinLimit => "fouine.boundary.graph_join_limit",
+            Self::IacVariantLimit => "fouine.boundary.iac_variant_limit",
+            Self::TerraformModuleCycle => "fouine.boundary.terraform_module_cycle",
+            Self::InvalidKustomization => "fouine.boundary.invalid_kustomization",
+            Self::IgnoreFileLimit => "fouine.boundary.ignore_file_limit",
         }
     }
 }

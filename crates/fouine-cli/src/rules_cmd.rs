@@ -14,18 +14,11 @@ use fouine_cache::{OciRulepackClient, RulepackBlobCache, parse_ed25519_public_ke
 use fouine_core::DetSet;
 
 fn current_engine_semver() -> SemVer {
-    if fouine_core::is_dev_engine_version(fouine_core::ENGINE_VERSION) {
-        return SemVer {
-            major: u64::MAX,
-            minor: 0,
-            patch: 0,
-        };
+    let version = fouine_core::ENGINE_VERSION;
+    if fouine_core::is_dev_engine_version(version) {
+        return SemVer::parse("18446744073709551615.0.0").expect("development version");
     }
-    SemVer::parse(fouine_core::ENGINE_VERSION).unwrap_or(SemVer {
-        major: 0,
-        minor: 1,
-        patch: 0,
-    })
+    SemVer::parse(version).expect("engine version must be SemVer")
 }
 use fouine_rules::{
     CompiledRulePack, DefaultRulesSpec, IgnoreEntry, OciPackRef, RepoConfig, SemVer, UpgradeLevel,
@@ -193,7 +186,7 @@ fn load_rpack_file(
         };
         return Ok((p, prov));
     }
-    let bytes = fs::read(path)?;
+    let bytes = fouine_cache::oci::read_rpack(path)?;
     let sha = sha256_hex(&bytes);
     let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
     let prov = RulepackProvenance {
@@ -443,7 +436,7 @@ pub fn cmd_rules_push(
     signing_key_hex: Option<&str>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = fs::read(rpack_path)?;
+    let bytes = fouine_cache::oci::read_rpack(rpack_path)?;
     let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
     let parsed = OciPackRef::parse(oci_ref_raw)?;
     let version = parsed
@@ -512,7 +505,6 @@ pub fn cmd_rules_pull(
     let env_pub_key = std::env::var("FOUINE_RPACK_PUBLIC_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let engine_ver = current_engine_semver();
 
     for (raw_ref, as_alias, pub_key_opt) in targets {
         let parsed = OciPackRef::parse(&raw_ref)?;
@@ -529,22 +521,10 @@ pub fn cmd_rules_pull(
             vk.as_ref(),
             &cache,
         )?;
-        let pack = CompiledRulePack::from_bytes(&pulled.rpack_bytes)?;
-        if pack.format_version > 1 {
-            return Err(format!(
-                "rulepack `{raw_ref}` uses unsupported format_version {}; please upgrade fouine",
-                pack.format_version
-            )
-            .into());
-        }
-        if let Some(min_eng) = SemVer::parse(&pack.min_engine_version)
-            && min_eng > engine_ver
-        {
-            return Err(format!(
-                "rulepack `{raw_ref}` requires fouine >= {min_eng} (running {engine_ver})"
-            )
-            .into());
-        }
+        let pack = CompiledRulePack::from_bytes_for_engine(
+            &pulled.rpack_bytes,
+            fouine_core::ENGINE_VERSION,
+        )?;
         let expected_ns = parsed.expected_namespace(as_alias.as_deref());
         validate_pack_namespaces(&pack, expected_ns.as_deref())?;
         println!(
@@ -617,9 +597,7 @@ pub fn cmd_rules_upgrade(
         };
 
         let old_p = match &old_pin_opt {
-            Some(pin) => load_cached_pack_for_ref(&cache, pin, None)
-                .map(|(p, _)| p)
-                .unwrap_or_else(|_| CompiledRulePack::embedded_default()),
+            Some(pin) => load_cached_pack_for_ref(&cache, pin, None)?.0,
             None => CompiledRulePack::embedded_default(),
         };
         before_pack = Some(old_p.clone());
@@ -630,14 +608,20 @@ pub fn cmd_rules_upgrade(
             .filter_map(|d| {
                 Some(VersionCandidate {
                     version: SemVer::parse(&d.version)?,
-                    min_engine_version: SemVer::parse(&d.min_engine_version).unwrap_or(engine_ver),
+                    min_engine_version: SemVer::parse(&d.min_engine_version)?,
                     format_version: d.format_version,
                     sha256: d.manifest_sha256,
                 })
             })
             .collect();
 
-        let sel = select_upgrade_candidate(cur_ver, &cands, engine_ver, 1, level);
+        let sel = select_upgrade_candidate(
+            cur_ver,
+            &cands,
+            engine_ver.clone(),
+            fouine_rules::RPACK_FORMAT,
+            level,
+        );
         if let Some((blocked_v, req_eng)) = sel.newer_requires_engine {
             eprintln!(
                 "note: newer official rulepack {blocked_v} available (requires fouine >= {req_eng})"
@@ -653,7 +637,10 @@ pub fn cmd_rules_upgrade(
                 None,
                 &cache,
             )?;
-            let new_p = CompiledRulePack::from_bytes(&pulled.rpack_bytes)?;
+            let new_p = CompiledRulePack::from_bytes_for_engine(
+                &pulled.rpack_bytes,
+                fouine_core::ENGINE_VERSION,
+            )?;
             validate_pack_namespaces(&new_p, None)?;
 
             let diff = diff_packs(&old_p, &new_p);
@@ -682,15 +669,11 @@ pub fn cmd_rules_upgrade(
     for entry in &cfg.rules.packs {
         let parsed = OciPackRef::parse(&entry.pack_ref)?;
         let cur_ver = parsed.tag.as_deref().and_then(SemVer::parse);
-        let old_p = load_cached_pack_for_ref(&cache, &entry.pack_ref, entry.as_alias.as_deref())
-            .ok()
-            .map(|(p, _)| p);
-        if let Some(ref op) = old_p {
-            before_pack = Some(match before_pack {
-                Some(acc) => acc.merge_rules(op),
-                None => op.clone(),
-            });
-        }
+        let old_p = load_cached_pack_for_ref(&cache, &entry.pack_ref, entry.as_alias.as_deref())?.0;
+        before_pack = Some(match before_pack {
+            Some(acc) => acc.merge_packs_strict(&old_p)?,
+            None => old_p.clone(),
+        });
 
         let discovered = client.list_versions(&parsed.base_url(), &parsed.repository)?;
         let cands: Vec<VersionCandidate> = discovered
@@ -698,14 +681,20 @@ pub fn cmd_rules_upgrade(
             .filter_map(|d| {
                 Some(VersionCandidate {
                     version: SemVer::parse(&d.version)?,
-                    min_engine_version: SemVer::parse(&d.min_engine_version).unwrap_or(engine_ver),
+                    min_engine_version: SemVer::parse(&d.min_engine_version)?,
                     format_version: d.format_version,
                     sha256: d.manifest_sha256,
                 })
             })
             .collect();
 
-        let sel = select_upgrade_candidate(cur_ver, &cands, engine_ver, 1, level);
+        let sel = select_upgrade_candidate(
+            cur_ver,
+            &cands,
+            engine_ver.clone(),
+            fouine_rules::RPACK_FORMAT,
+            level,
+        );
         if let Some((blocked_v, req_eng)) = sel.newer_requires_engine {
             eprintln!(
                 "note: newer {}:{blocked_v} available (requires fouine >= {req_eng})",
@@ -726,19 +715,25 @@ pub fn cmd_rules_upgrade(
                 vk.as_ref(),
                 &cache,
             )?;
-            let new_p = CompiledRulePack::from_bytes(&pulled.rpack_bytes)?;
+            let new_p = CompiledRulePack::from_bytes_for_engine(
+                &pulled.rpack_bytes,
+                fouine_core::ENGINE_VERSION,
+            )?;
             let expected_ns = parsed.expected_namespace(entry.as_alias.as_deref());
             validate_pack_namespaces(&new_p, expected_ns.as_deref())?;
 
-            if let Some(ref op) = old_p {
-                let diff = diff_packs(op, &new_p);
-                print!("{}", diff.render_summary());
-            }
+            let diff = diff_packs(&old_p, &new_p);
+            print!("{}", diff.render_summary());
             let new_pin = parsed.format_pinned(&chosen.version, &pulled.manifest_sha256);
             replacements.push((entry.pack_ref.clone(), new_pin));
             after_pack = Some(match after_pack {
-                Some(acc) => acc.merge_rules(&new_p),
+                Some(acc) => acc.merge_packs_strict(&new_p)?,
                 None => new_p,
+            });
+        } else {
+            after_pack = Some(match after_pack {
+                Some(acc) => acc.merge_packs_strict(&old_p)?,
+                None => old_p,
             });
         }
     }
@@ -817,7 +812,9 @@ fn resolve_diff_pack(
     }
     let path = Path::new(spec);
     if path.is_file() {
-        return Ok(CompiledRulePack::from_bytes(&fs::read(path)?)?);
+        return Ok(CompiledRulePack::from_bytes(
+            &fouine_cache::oci::read_rpack(path)?,
+        )?);
     }
     if path.is_dir() {
         let docs = collect_yaml_rules(path)?;
@@ -854,39 +851,39 @@ pub fn cmd_rules_show(
     rpack: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pack = match rpack {
-        Some(p) => CompiledRulePack::from_bytes(&fs::read(p)?)?,
+        Some(p) => CompiledRulePack::from_bytes(&fouine_cache::oci::read_rpack(p)?)?,
         None => CompiledRulePack::embedded_default(),
     };
-    if let Some(rule) = pack.rules.iter().find(|r| r.id.as_str() == rule_id) {
-        if rule.name == rule.id.as_str() || rule.name.is_empty() {
-            println!(
-                "Rule {} | severity: {:?} | CWE: {:?}",
-                rule.id, rule.severity, rule.cwe_ids
-            );
+    let definition = pack
+        .rule_definition(rule_id)
+        .ok_or_else(|| format!("rule `{rule_id}` not found in pack"))?;
+    if let Ok(i) = pack
+        .rules
+        .binary_search_by(|rule| rule.id.as_str().cmp(rule_id))
+    {
+        let rule = &pack.rules[i];
+        let cwes = rule
+            .cwe_ids
+            .iter()
+            .map(|n| format!("CWE-{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if cwes.is_empty() {
+            String::new()
         } else {
-            println!(
-                "Rule {} ({}) | severity: {:?} | CWE: {:?}",
-                rule.id, rule.name, rule.severity, rule.cwe_ids
-            );
-        }
-    } else if let Some(secret) = pack.secret_rules.iter().find(|r| r.id == rule_id) {
-        if secret.name == secret.id || secret.name.is_empty() {
-            println!(
-                "SecretRule {} | severity: {:?} | CWE: [CWE-{}]",
-                secret.id, secret.severity, secret.cwe_id
-            );
-        } else {
-            println!(
-                "SecretRule {} ({}) | severity: {:?} | CWE: [CWE-{}]",
-                secret.id, secret.name, secret.severity, secret.cwe_id
-            );
-        }
+            format!(" | {cwes}")
+        };
+        println!(
+            "{} ({}) | {} | {:?}{suffix}",
+            rule.id,
+            rule.name,
+            rule.concern.label(false),
+            rule.severity
+        );
     } else {
-        return Err(format!("rule `{rule_id}` not found in pack").into());
+        println!("{rule_id} | Security");
     }
-    if let Some((path, yaml)) = pack.find_rule_yaml(rule_id) {
-        println!("# Source: {path}\n{yaml}");
-    }
+    println!("{definition}");
     Ok(())
 }
 

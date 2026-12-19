@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: GraphRule
     id: H-DOCKER-001
+    concern: security
     name: final-stage-root
     languages: [dockerfile]
     cwe: [CWE-250]
@@ -22,6 +23,7 @@ rules:
           value: "^(|root|0|0:.*)$"
   - kind: GraphRule
     id: H-DOCKER-002
+    concern: security
     name: latest-base-image
     languages: [dockerfile]
     cwe: [CWE-829]
@@ -38,6 +40,7 @@ rules:
           value: "@sha256:"
   - kind: GraphRule
     id: H-DOCKER-003
+    concern: security
     name: secret-in-arg-or-env
     languages: [dockerfile]
     cwe: [CWE-798]
@@ -57,6 +60,7 @@ rules:
           value: "--mount=type=secret"
   - kind: GraphRule
     id: H-DOCKER-004
+    concern: security
     name: curl-pipe-shell
     languages: [dockerfile]
     cwe: [CWE-829]
@@ -73,6 +77,7 @@ rules:
           value: "(?i)(curl|wget)\\s+.*\\|\\s*(sh|bash)"
   - kind: GraphRule
     id: H-DOCKER-005
+    concern: security
     name: add-remote-url
     languages: [dockerfile]
     cwe: [CWE-829]
@@ -89,6 +94,7 @@ rules:
           value: "(?i)(^|\\s)https?://"
   - kind: GraphRule
     id: H-DOCKER-006
+    concern: security
     name: chmod-777
     languages: [dockerfile]
     cwe: [CWE-732]
@@ -105,6 +111,7 @@ rules:
           value: "(?i)chmod\\s+(-[A-Za-z]+\\s+)?(0?777|a\\+rwx)"
   - kind: GraphRule
     id: H-DOCKER-007
+    concern: security
     name: expose-ssh
     languages: [dockerfile]
     cwe: [CWE-284]

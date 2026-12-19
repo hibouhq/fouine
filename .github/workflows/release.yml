@@ -9,6 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  iac-validation:
+    uses: ./.github/workflows/iac-validation.yml
+    permissions:
+      contents: read
+
   build:
     name: Build static reproducible binary (${{ matrix.target }})
     permissions:
@@ -87,7 +92,7 @@ jobs:
 
   publish:
     name: Checksums, Rules Pack, SLSA Provenance & Cosign
-    needs: build
+    needs: [build, iac-validation]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -114,7 +119,7 @@ jobs:
           - name: Install Sigstore cosign
             uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Verify & compile first-party Apache-2.0 rule pack
+      - name: Verify & compile first-party rule pack
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           VERSION="${GITHUB_REF_NAME#v}"

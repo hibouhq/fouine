@@ -388,7 +388,13 @@ impl PrefilterIndex {
         let mut seen = vec![false; self.atom_count];
         if let Some(ref ac) = self.automaton {
             // Overlapping search guarantees substring atoms like `"ab"` and `"bc"` inside `"abc"` are both seen!
-            for mat in ac.find_overlapping_iter(file_bytes) {
+            // required_literals folds True into always_active. Every remaining
+            // formula needs at least one atom, so a miss skips all evaluations.
+            let mut matches = ac.find_overlapping_iter(file_bytes).peekable();
+            if matches.peek().is_none() {
+                return active;
+            }
+            for mat in matches {
                 seen[mat.pattern().as_usize()] = true;
             }
         }

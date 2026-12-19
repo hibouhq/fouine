@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: TaintRule
     id: H-GO-001
+    concern: security
     name: sql-injection
     languages: [go]
     cwe: [CWE-89]
@@ -13,6 +14,7 @@ rules:
     sanitizers: [sql-param, int-parse]
   - kind: TaintRule
     id: H-GO-002
+    concern: security
     name: command-injection
     languages: [go]
     cwe: [CWE-78]
@@ -23,6 +25,7 @@ rules:
     sanitizers: [cmd-allowlist, int-parse]
   - kind: TaintRule
     id: H-GO-003
+    concern: security
     name: path-traversal
     languages: [go]
     cwe: [CWE-22]
@@ -33,6 +36,7 @@ rules:
     sanitizers: [path-clean]
   - kind: TaintRule
     id: H-GO-004
+    concern: security
     name: ssrf
     languages: [go]
     cwe: [CWE-918]
@@ -43,6 +47,7 @@ rules:
     sanitizers: [int-parse]
   - kind: TaintRule
     id: H-GO-005
+    concern: security
     name: reflected-xss
     languages: [go]
     cwe: [CWE-79]
@@ -53,6 +58,7 @@ rules:
     sanitizers: [html-escape, int-parse]
   - kind: TaintRule
     id: H-GO-006
+    concern: security
     name: open-redirect
     languages: [go]
     cwe: [CWE-601]
@@ -63,6 +69,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-GO-007
+    concern: security
     name: template-injection
     languages: [go]
     cwe: [CWE-94]

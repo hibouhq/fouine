@@ -233,43 +233,217 @@ pub fn parse_sarif_observations(
     Ok(out)
 }
 
-/// Scanners whose licence permits running, comparing and publishing results
-/// (`docs/LICENSING-NOTES.md` §3). Anything else is treated as not reviewed.
-const OPEN_SOURCE_SCANNERS: &[&str] = &[
-    "bandit",
-    "betterleaks",
-    "checkov",
-    "cppcheck",
-    "eslint",
-    "findsecbugs",
-    "flawfinder",
-    "fouine",
-    "gitleaks",
-    "gosec",
-    "govulncheck",
-    "grype",
-    "hadolint",
-    "infer",
-    "joern",
-    "kics",
-    "kingfisher",
-    "opengrep",
-    "osv-scanner",
-    "pmd",
-    "shellcheck",
-    "sighthound",
-    "spotbugs",
-    "staticcheck",
-    "tfsec",
-    "trivy",
-    "trufflehog",
-];
+/// Legal/licensing review classification for external comparison tools
+/// (`docs/LICENSING-NOTES.md` §1–§4, `ADR-021 §2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScannerReviewStatus {
+    /// First-party `fouine` binary.
+    FirstParty,
+    /// Open-source scanner whose engine license file has been reviewed; comparison
+    /// remains subject to the stated ruleset, data-feed, corpus, and copyleft caveats.
+    ConditionalOpenSource {
+        engine_license: &'static str,
+        caveat: &'static str,
+    },
+    /// Explicitly blocked or on hold pending legal/licensing review.
+    Blocked { reason: &'static str },
+    /// Not present in the review table; treated as not allowed per `LICENSING-NOTES.md` §1 Rule 3.
+    Unreviewed,
+}
 
-/// True when `kind` names a scanner on the open-source allowlist. The CLI prints a
-/// licensing notice for every other baseline or runner name; it grants and checks nothing.
+/// Classifies a scanner name for offline benchmarking/comparison (`docs/LICENSING-NOTES.md`).
+pub fn scanner_review_status(kind: &str) -> ScannerReviewStatus {
+    match kind.to_ascii_lowercase().as_str() {
+        "fouine" => ScannerReviewStatus::FirstParty,
+        // Permissive tools with verified license files in LICENSING-NOTES.md §3.
+        "bandit" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "verify pinned revision, ruleset, corpus and publication channel (LICENSING-NOTES.md §3, ADR-021 §2)",
+        },
+        "betterleaks" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify pinned revision, rules, corpus and attribution (LICENSING-NOTES.md §3, §4)",
+        },
+        "checkov" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "verify pinned revision, checks/plugins, corpus and publication channel (LICENSING-NOTES.md §3, ADR-021 §2)",
+        },
+        "eslint" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify plugins/rules separately from ESLint engine license (LICENSING-NOTES.md §3)",
+        },
+        "gitleaks" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify pinned revision, config rules and corpus (LICENSING-NOTES.md §3)",
+        },
+        "govulncheck" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "BSD-3-Clause",
+            caveat: "verify vulnerability database terms separately from engine license (LICENSING-NOTES.md §3, §5)",
+        },
+        "infer" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify pinned revision, corpus and publication channel (LICENSING-NOTES.md §3)",
+        },
+        "joern" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "verify pinned revision, queries and corpus (LICENSING-NOTES.md §3)",
+        },
+        "kics" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "verify pinned revision, queries, corpus and publication channel (LICENSING-NOTES.md §3, ADR-021 §2)",
+        },
+        "kingfisher" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "verify pinned revision, bundled rule licenses and attribution (LICENSING-NOTES.md §3, §4)",
+        },
+        "pmd" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "BSD-style",
+            caveat: "verify pinned revision, rulesets and corpus (LICENSING-NOTES.md §3)",
+        },
+        "sighthound" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify pinned revision, rules and corpus (LICENSING-NOTES.md §3, §4)",
+        },
+        "staticcheck" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "verify pinned revision, corpus and publication channel (LICENSING-NOTES.md §3)",
+        },
+        "tfsec" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "MIT",
+            caveat: "legacy migration reference only; verify pinned revision and corpus (LICENSING-NOTES.md §3, ADR-021 §1)",
+        },
+        "trivy" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "Apache-2.0",
+            caveat: "offline misconfig checks (MIT trivy-checks) only; vulnerability DB feeds have separate terms (LICENSING-NOTES.md §4–§5, ADR-021 §2)",
+        },
+        // Weak/strong copyleft tools: unmodified offline CLI comparison on cleared OSS corpora only.
+        "opengrep" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "LGPL-2.1",
+            caveat: "engine is LGPL-2.1 only; never use semgrep-rules (proprietary); opengrep-rules carries Commons Clause 1.0 (LICENSING-NOTES.md §3–§4)",
+        },
+        "spotbugs" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "LGPL-2.1",
+            caveat: "LGPL-2.1 unmodified CLI comparison on cleared OSS corpora only; verify plugins separately (LICENSING-NOTES.md §3)",
+        },
+        "findsecbugs" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "LGPL-3.0",
+            caveat: "LGPL-3.0 unmodified plugin comparison only; never copy detectors into Apache-2.0 packs (LICENSING-NOTES.md §3–§4)",
+        },
+        "hadolint" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "GPL-3.0",
+            caveat: "GPL-3.0 unmodified CLI comparison on cleared OSS corpora only; never copy rules or messages into Apache-2.0 packs (LICENSING-NOTES.md §3, ADR-021 §2)",
+        },
+        "shellcheck" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "GPL-3.0",
+            caveat: "GPL-3.0 unmodified CLI comparison on cleared OSS corpora only; never copy rules or messages into Apache-2.0 packs (LICENSING-NOTES.md §3, ADR-021 §2)",
+        },
+        "cppcheck" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "GPL-3.0",
+            caveat: "GPL-3.0 unmodified CLI comparison on cleared OSS corpora only; never copy rules or messages into Apache-2.0 packs (LICENSING-NOTES.md §3)",
+        },
+        "trufflehog" => ScannerReviewStatus::ConditionalOpenSource {
+            engine_license: "AGPL-3.0",
+            caveat: "AGPL-3.0 unmodified CLI comparison on cleared OSS corpora only; never copy detectors or code into Apache-2.0 packs (LICENSING-NOTES.md §3)",
+        },
+        // Blocked / on hold tools.
+        "tflint" => ScannerReviewStatus::Blocked {
+            reason: "on hold: TFLint documents BUSL-1.1 files in its executable; excluded from automated comparisons pending rights review (ADR-021 §2)",
+        },
+        "gosec" | "flawfinder" => ScannerReviewStatus::Blocked {
+            reason: "on hold: license text not yet verified from the repository license file (LICENSING-NOTES.md §3)",
+        },
+        "grype" | "osv-scanner" => ScannerReviewStatus::Blocked {
+            reason: "on hold: vulnerability database feeds carry separate unverified/restricted terms and belong to the separate future artifact scanner (LICENSING-NOTES.md §5)",
+        },
+        "semgrep" | "semgrep-pro" | "snyk" | "sonarqube" | "sonar" | "checkmarx" | "veracode"
+        | "mend" | "fortify" | "prisma" | "anchore-enterprise" | "blackduck" | "coverity"
+        | "codacy" | "datadog" | "deepsource" | "endor" | "fossa" | "klocwork" | "sysdig"
+        | "tenable" | "brakeman" | "bearer" | "codeql" => ScannerReviewStatus::Blocked {
+            reason: "blocked: commercial, source-available, or restricted terms prohibit or limit competitive benchmarking (LICENSING-NOTES.md §2–§3)",
+        },
+        _ => ScannerReviewStatus::Unreviewed,
+    }
+}
+
+/// Fail-closed gate for `fouine bench compare` and `fouine bench run`.
+/// Returns `Ok(None)` for `fouine`, `Ok(Some(caveat))` for conditionally reviewed OSS tools,
+/// and `Err(reason)` for blocked or unreviewed scanners (`ADR-021 §2`, `LICENSING-NOTES.md`).
+pub fn validate_comparison_scanner(kind: &str) -> Result<Option<&'static str>, String> {
+    match scanner_review_status(kind) {
+        ScannerReviewStatus::FirstParty => Ok(None),
+        ScannerReviewStatus::ConditionalOpenSource { caveat, .. } => Ok(Some(caveat)),
+        ScannerReviewStatus::Blocked { reason } => {
+            Err(format!("comparison with `{kind}` is disabled: {reason}"))
+        }
+        ScannerReviewStatus::Unreviewed => Err(format!(
+            "comparison with `{kind}` is disabled: not on the reviewed open-source scanner list (LICENSING-NOTES.md §1 Rule 3)"
+        )),
+    }
+}
+
+/// True when `kind` is first-party or conditionally reviewed for offline OSS comparison.
+/// Callers running comparisons must use [`validate_comparison_scanner`] to fail closed and
+/// surface engine/ruleset/copyleft caveats.
 pub fn is_reviewed_open_source_scanner(kind: &str) -> bool {
-    let kind = kind.to_ascii_lowercase();
-    OPEN_SOURCE_SCANNERS.contains(&kind.as_str())
+    matches!(
+        scanner_review_status(kind),
+        ScannerReviewStatus::FirstParty | ScannerReviewStatus::ConditionalOpenSource { .. }
+    )
+}
+
+/// Provenance and legal approval record required before running optional OSS comparisons
+/// (`ADR-021 §2`, `docs/LICENSING-NOTES.md`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComparisonApprovalRecord {
+    pub tool: String,
+    pub version: String,
+    pub binary_sha256: String,
+    pub engine_license: String,
+    pub checks_or_rules_license: String,
+    pub corpus_license: String,
+    pub reviewer: String,
+    pub permitted_channels: Vec<String>,
+}
+
+impl ComparisonApprovalRecord {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_comparison_scanner(&self.tool)?;
+        for (field, val) in [
+            ("version", self.version.as_str()),
+            ("engine_license", self.engine_license.as_str()),
+            (
+                "checks_or_rules_license",
+                self.checks_or_rules_license.as_str(),
+            ),
+            ("corpus_license", self.corpus_license.as_str()),
+            ("reviewer", self.reviewer.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(format!("comparison approval missing `{field}`"));
+            }
+        }
+        let sha = self.binary_sha256.trim();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "comparison approval `binary_sha256` must be a 64-char hex SHA-256 digest".into(),
+            );
+        }
+        if self.permitted_channels.is_empty()
+            || self.permitted_channels.iter().any(|c| c.trim().is_empty())
+        {
+            return Err("comparison approval must declare non-empty `permitted_channels`".into());
+        }
+        let rules_lic = self.checks_or_rules_license.to_ascii_lowercase();
+        let eng_lic = self.engine_license.to_ascii_lowercase();
+        for forbidden in ["semgrep-rules", "busl-1.1", "ssalv1", "elv2", "elastic-2.0"] {
+            if rules_lic.contains(forbidden) || eng_lic.contains(forbidden) {
+                return Err(format!(
+                    "comparison approval rejected restricted license `{forbidden}`"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Three-tier semantic correlation + automated root-cause gap classifier (`ADR-012 §3–§4`).

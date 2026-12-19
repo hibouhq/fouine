@@ -1,5 +1,6 @@
 rules:
   - id: H-PY-010
+    concern: security
     name: dynamic-eval
     languages: [python]
     severity: ERROR
@@ -8,6 +9,7 @@ rules:
       cwe: CWE-95
     pattern: eval($X)
   - id: H-PY-011
+    concern: security
     name: dynamic-exec
     languages: [python]
     severity: ERROR
@@ -16,6 +18,7 @@ rules:
       cwe: CWE-95
     pattern: exec($X)
   - id: H-PY-012
+    concern: security
     name: pickle-loads
     languages: [python]
     severity: ERROR
@@ -26,6 +29,7 @@ rules:
       - pattern: pickle.loads($X)
       - pattern: pickle.load($X)
   - id: H-PY-013
+    concern: security
     name: subprocess-shell-true
     languages: [python]
     severity: ERROR
@@ -38,6 +42,7 @@ rules:
       - pattern: subprocess.call($CMD, shell=True)
       - pattern: subprocess.check_output($CMD, shell=True)
   - id: H-PY-014
+    concern: security
     name: requests-verify-false
     languages: [python]
     severity: ERROR
@@ -50,6 +55,7 @@ rules:
       - pattern: requests.put($U, verify=False)
       - pattern: requests.delete($U, verify=False)
   - id: H-PY-015
+    concern: security
     name: weak-hash
     languages: [python]
     severity: WARNING
@@ -60,6 +66,7 @@ rules:
       - pattern: hashlib.md5($X)
       - pattern: hashlib.sha1($X)
   - id: H-PY-016
+    concern: security
     name: jinja2-autoescape-false
     languages: [python]
     severity: ERROR
@@ -68,6 +75,7 @@ rules:
       cwe: CWE-79
     pattern: Environment(..., autoescape=False)
   - id: H-PY-017
+    concern: security
     name: insecure-mktemp
     languages: [python]
     severity: WARNING
@@ -76,6 +84,7 @@ rules:
       cwe: CWE-377
     pattern: tempfile.mktemp(...)
   - id: H-PY-018
+    concern: security
     name: unsafe-xml-parse
     languages: [python]
     severity: WARNING
@@ -86,6 +95,7 @@ rules:
       - pattern: ElementTree.parse($X)
       - pattern: ElementTree.fromstring($X)
   - id: H-PY-019
+    concern: security
     name: flask-debug-true
     languages: [python]
     severity: ERROR
@@ -94,6 +104,7 @@ rules:
       cwe: CWE-489
     pattern: app.run(debug=True)
   - id: H-PY-020
+    concern: security
     name: os-chmod-777
     languages: [python]
     severity: WARNING

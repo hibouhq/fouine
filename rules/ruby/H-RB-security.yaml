@@ -1,5 +1,6 @@
 rules:
   - id: H-RB-001
+    concern: security
     name: code-injection
     languages: [ruby]
     severity: ERROR
@@ -8,6 +9,7 @@ rules:
       cwe: CWE-94
     pattern: eval(...)
   - id: H-RB-002
+    concern: security
     name: unsafe-yaml-load
     languages: [ruby]
     severity: ERROR
@@ -16,6 +18,7 @@ rules:
       cwe: CWE-502
     pattern: YAML.load(...)
   - id: H-RB-003
+    concern: security
     name: marshal-unsafe-load
     languages: [ruby]
     severity: ERROR
@@ -24,6 +27,7 @@ rules:
       cwe: CWE-502
     pattern: Marshal.load(...)
   - id: H-RB-004
+    concern: security
     name: open-uri-command-pipe
     languages: [ruby]
     severity: WARNING

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! Offline two-level rulepack diffing (`ADR-014 §4.4`):
-//! - Level 1: Semantic rule & model diff + unified YAML patch (`yaml_sources_zstd`)
+//! - Level 1: Semantic rule & model diff + compiled definition patch
 //! - Level 2: Codebase finding delta (`+ introduced`, `- eliminated`, `~ metadata shifts`)
 
 use fouine_core::{DetMap, RuleId};
-use fouine_taint::{Finding, FindingSeverity};
+use fouine_taint::{Concern, Finding, FindingSeverity};
 
 use crate::{CompiledRule, CompiledRulePack, secrets::CompiledSecretRule};
 
@@ -21,6 +21,7 @@ pub enum RuleChangeKind {
 pub struct RuleDiffEntry {
     pub id: RuleId,
     pub name: String,
+    pub concern: Concern,
     pub cwe_ids: Vec<u32>,
     pub severity: FindingSeverity,
     pub kind: RuleChangeKind,
@@ -32,7 +33,7 @@ pub struct PackDiff {
     pub to_version: String,
     pub taint_models_changed: bool,
     pub entries: Vec<RuleDiffEntry>,
-    pub yaml_patches: Vec<(String, String)>,
+    pub definition_patches: Vec<(String, String)>,
 }
 
 impl PackDiff {
@@ -66,7 +67,7 @@ impl PackDiff {
                 .cwe_ids
                 .first()
                 .map(|c| format!("CWE-{c}"))
-                .unwrap_or_else(|| "CWE-none".into());
+                .unwrap_or_else(|| e.concern.label(false).into());
             let sev = match e.severity {
                 FindingSeverity::Error => "ERROR",
                 FindingSeverity::Warning => "WARNING",
@@ -84,14 +85,14 @@ impl PackDiff {
 
     pub fn render_patch(&self) -> String {
         let mut out = self.render_summary();
-        for (path, patch) in &self.yaml_patches {
+        for (path, patch) in &self.definition_patches {
             out.push_str(&format!("\n--- a/{path}\n+++ b/{path}\n{patch}"));
         }
         out
     }
 }
 
-/// Computes a deterministic semantic + YAML diff between two `.rpack` bundles offline.
+/// Computes a deterministic semantic + compiled diff between two `.rpack` bundles offline.
 pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
     let from_map: DetMap<&RuleId, &CompiledRule> = from.rules.iter().map(|r| (&r.id, r)).collect();
     let to_map: DetMap<&RuleId, &CompiledRule> = to.rules.iter().map(|r| (&r.id, r)).collect();
@@ -106,6 +107,7 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
             (None, Some(r)) => entries.push(RuleDiffEntry {
                 id: r.id.clone(),
                 name: r.name.clone(),
+                concern: r.concern,
                 cwe_ids: r.cwe_ids.clone(),
                 severity: r.severity,
                 kind: RuleChangeKind::Added,
@@ -113,6 +115,7 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
             (Some(r), None) => entries.push(RuleDiffEntry {
                 id: r.id.clone(),
                 name: r.name.clone(),
+                concern: r.concern,
                 cwe_ids: r.cwe_ids.clone(),
                 severity: r.severity,
                 kind: RuleChangeKind::Removed,
@@ -123,10 +126,13 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
                     && old_r.pattern_expr == new_r.pattern_expr
                     && old_r.rule_clause == new_r.rule_clause
                     && old_r.dynamic_taint == new_r.dynamic_taint
+                    && old_r.path_includes == new_r.path_includes
+                    && old_r.path_excludes == new_r.path_excludes
                     && old_r.regex_pattern == new_r.regex_pattern;
                 entries.push(RuleDiffEntry {
                     id: new_r.id.clone(),
                     name: new_r.name.clone(),
+                    concern: new_r.concern,
                     cwe_ids: new_r.cwe_ids.clone(),
                     severity: new_r.severity,
                     kind: if logic_same {
@@ -159,6 +165,7 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
             (None, Some(r)) => entries.push(RuleDiffEntry {
                 id: RuleId::new(&r.id),
                 name: r.name.clone(),
+                concern: Concern::Security,
                 cwe_ids: vec![r.cwe_id],
                 severity: r.severity,
                 kind: RuleChangeKind::Added,
@@ -166,6 +173,7 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
             (Some(r), None) => entries.push(RuleDiffEntry {
                 id: RuleId::new(&r.id),
                 name: r.name.clone(),
+                concern: Concern::Security,
                 cwe_ids: vec![r.cwe_id],
                 severity: r.severity,
                 kind: RuleChangeKind::Removed,
@@ -183,6 +191,7 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
                 entries.push(RuleDiffEntry {
                     id: RuleId::new(&new_r.id),
                     name: new_r.name.clone(),
+                    concern: Concern::Security,
                     cwe_ids: vec![new_r.cwe_id],
                     severity: new_r.severity,
                     kind: if logic_same {
@@ -197,73 +206,32 @@ pub fn diff_packs(from: &CompiledRulePack, to: &CompiledRulePack) -> PackDiff {
     }
     entries.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let from_src: DetMap<String, String> = from.yaml_sources().into_iter().collect();
-    let to_src: DetMap<String, String> = to.yaml_sources().into_iter().collect();
-    let mut all_paths: Vec<String> = from_src.keys().chain(to_src.keys()).cloned().collect();
-    all_paths.sort();
-    all_paths.dedup();
-
-    let mut yaml_patches = Vec::new();
-    for path in all_paths {
-        let a = from_src.get(&path).map(String::as_str).unwrap_or("");
-        let b = to_src.get(&path).map(String::as_str).unwrap_or("");
-        if a != b {
-            yaml_patches.push((path, unified_line_diff(a, b)));
-        }
-    }
-
+    let definition_patches = entries
+        .iter()
+        .map(|entry| {
+            let id = entry.id.as_str();
+            let mut patch = String::new();
+            for (prefix, pack) in [('-', from), ('+', to)] {
+                if let Some(definition) = pack.rule_definition(id) {
+                    for line in definition.lines() {
+                        patch.push(prefix);
+                        patch.push_str(line);
+                        patch.push('\n');
+                    }
+                }
+            }
+            (format!("{id}.json"), patch)
+        })
+        .collect();
     PackDiff {
         from_version: from.bundle_version.clone(),
         to_version: to.bundle_version.clone(),
         taint_models_changed: from.taint_model_pack_digest != to.taint_model_pack_digest,
         entries,
-        yaml_patches,
+        definition_patches,
     }
 }
 
-/// Simple deterministic LCS-based unified line diff for YAML sources.
-fn unified_line_diff(a: &str, b: &str) -> String {
-    let a_lines: Vec<&str> = a.lines().collect();
-    let b_lines: Vec<&str> = b.lines().collect();
-    let m = a_lines.len();
-    let n = b_lines.len();
-
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i][j] = if a_lines[i] == b_lines[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut out = String::new();
-    let (mut i, mut j) = (0, 0);
-    while i < m || j < n {
-        if i < m && j < n && a_lines[i] == b_lines[j] {
-            out.push(' ');
-            out.push_str(a_lines[i]);
-            out.push('\n');
-            i += 1;
-            j += 1;
-        } else if j < n && (i == m || dp[i][j + 1] >= dp[i + 1][j]) {
-            out.push('+');
-            out.push_str(b_lines[j]);
-            out.push('\n');
-            j += 1;
-        } else {
-            out.push('-');
-            out.push_str(a_lines[i]);
-            out.push('\n');
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Level 2 Codebase Impact Diff (`fouine rules diff --impact <dir>`, `ADR-014 §4.4`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImpactDiff {
     pub introduced: Vec<Finding>,
@@ -285,7 +253,7 @@ impl ImpactDiff {
                 .cwe_ids
                 .first()
                 .map(|c| format!("CWE-{c}"))
-                .unwrap_or_else(|| "CWE-none".into());
+                .unwrap_or_else(|| f.concern.label(false).into());
             out.push_str(&format!(
                 "  + [{cwe}] {} {}:{} - {}\n",
                 f.rule_id, f.path, f.region.start_line, f.message
@@ -296,7 +264,7 @@ impl ImpactDiff {
                 .cwe_ids
                 .first()
                 .map(|c| format!("CWE-{c}"))
-                .unwrap_or_else(|| "CWE-none".into());
+                .unwrap_or_else(|| f.concern.label(false).into());
             out.push_str(&format!(
                 "  - [{cwe}] {} {}:{} - {}\n",
                 f.rule_id, f.path, f.region.start_line, f.message
@@ -304,10 +272,12 @@ impl ImpactDiff {
         }
         for (old_f, new_f) in &self.shifted {
             out.push_str(&format!(
-                "  ~ {} {}:{} severity {:?} -> {:?}, cwe {:?} -> {:?}\n",
+                "  ~ {} {}:{} concern {:?} -> {:?}, severity {:?} -> {:?}, cwe {:?} -> {:?}\n",
                 new_f.rule_id,
                 new_f.path,
                 new_f.region.start_line,
+                old_f.concern,
+                new_f.concern,
                 old_f.severity,
                 new_f.severity,
                 old_f.cwe_ids,
@@ -338,7 +308,11 @@ pub fn diff_findings(before: &[Finding], after: &[Finding]) -> ImpactDiff {
     for (fp, f) in &a_map {
         match b_map.get(fp) {
             None => introduced.push((*f).clone()),
-            Some(old_f) if old_f.severity != f.severity || old_f.cwe_ids != f.cwe_ids => {
+            Some(old_f)
+                if old_f.concern != f.concern
+                    || old_f.severity != f.severity
+                    || old_f.cwe_ids != f.cwe_ids =>
+            {
                 shifted.push(((*old_f).clone(), (*f).clone()));
             }
             _ => {}

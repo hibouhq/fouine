@@ -3,7 +3,8 @@
 use serde_json::Value;
 
 use fouine_core::{
-    ContentDigest, DetMap, DetSet, FileId, RepoPath, SuppressionPolicy, extract_suppressions,
+    ContentDigest, DetMap, DetSet, DiagnosticCode, FileId, FuelLimits, RepoPath, SkipReason,
+    SuppressionPolicy, extract_suppressions,
 };
 use fouine_ir::{
     FileSpan, ImportScope, LanguageId, OriginSpan, ResourceEdge, ResourceNode, SourceSpan,
@@ -54,18 +55,23 @@ pub fn analyze_k8s_documents(
     let mut doc_byte_offset = 0usize;
     for raw_doc in yaml_src.split("\n---") {
         let trimmed = raw_doc.trim();
-        if !trimmed.is_empty()
-            && let Ok(val) = serde_saphyr::from_str::<Value>(trimmed)
-        {
-            extract_k8s_resource(
-                path,
-                raw_doc,
-                doc_byte_offset,
-                &val,
-                provenance,
-                &deployment_unit,
-                &mut facts,
-            );
+        if !trimmed.is_empty() {
+            match serde_saphyr::from_str::<Value>(trimmed) {
+                Ok(val) => extract_k8s_resource(
+                    path,
+                    raw_doc,
+                    doc_byte_offset,
+                    &val,
+                    provenance,
+                    &deployment_unit,
+                    &mut facts,
+                ),
+                // The parser error may include sensitive manifest content.
+                Err(_) => facts.boundary_notices.push((
+                    DiagnosticCode::InvalidKubernetesYaml.as_str().into(),
+                    format!("Cannot parse Kubernetes YAML document at byte {doc_byte_offset}"),
+                )),
+            }
         }
         doc_byte_offset += raw_doc.len() + 4;
     }
@@ -163,7 +169,16 @@ fn extract_k8s_resource(
         };
 
         // Pod template labels for NetworkPolicy matching (`ADR-008 §2`).
-        if let Some(pod_lbls) = val
+        if kind != "Pod" {
+            // Only pod-template labels participate in podSelector matching.
+            labels.clear();
+        }
+        let workload = if kind == "CronJob" {
+            val.pointer("/spec/jobTemplate").unwrap_or(&Value::Null)
+        } else {
+            val
+        };
+        if let Some(pod_lbls) = workload
             .get("spec")
             .and_then(|s| s.get("template"))
             .and_then(|t| t.get("metadata"))
@@ -221,7 +236,11 @@ fn extract_k8s_resource(
                 .and_then(|sc| sc.get("runAsNonRoot"))
                 .and_then(|v| v.as_bool());
 
-            for container_list_key in ["containers", "initContainers"] {
+            let pod_uid = ps
+                .get("securityContext")
+                .and_then(|sc| sc.get("runAsUser"))
+                .and_then(Value::as_u64);
+            for container_list_key in ["containers", "initContainers", "ephemeralContainers"] {
                 if let Some(containers) = ps.get(container_list_key).and_then(|c| c.as_array()) {
                     for container in containers {
                         let cname = container
@@ -269,8 +288,10 @@ fn extract_k8s_resource(
                                 c_origins.insert("runAsNonRoot".into(), orig);
                             }
                         }
-                        if let Some(uid) =
-                            sc.and_then(|s| s.get("runAsUser")).and_then(|v| v.as_u64())
+                        if let Some(uid) = sc
+                            .and_then(|s| s.get("runAsUser"))
+                            .and_then(Value::as_u64)
+                            .or(pod_uid)
                         {
                             c_attrs.insert("runAsUser".into(), uid.to_string());
                             if uid == 0
@@ -385,7 +406,11 @@ fn extract_k8s_resource(
             edges.push(ResourceEdge {
                 target_kind: rk.to_string(),
                 target_name: rn.to_string(),
-                target_namespace: namespace.clone(),
+                target_namespace: if rk == "ClusterRole" {
+                    None
+                } else {
+                    namespace.clone()
+                },
                 relation: "role_ref".into(),
             });
         }
@@ -408,15 +433,32 @@ fn extract_k8s_resource(
             }
         }
     } else if kind == "NetworkPolicy" {
-        if let Some(match_labels) = val
-            .get("spec")
-            .and_then(|s| s.get("podSelector"))
-            .and_then(|p| p.get("matchLabels"))
-            .and_then(|m| m.as_object())
+        // Policy metadata labels do not restrict the selected pods.
+        labels.clear();
+        let selector = val.pointer("/spec/podSelector").and_then(Value::as_object);
+        let known = selector.is_some_and(|sel| {
+            sel.iter().all(|(key, value)| match key.as_str() {
+                "matchLabels" => value
+                    .as_object()
+                    .is_some_and(|map| map.values().all(Value::is_string)),
+                "matchExpressions" => value.as_array().is_some_and(Vec::is_empty),
+                _ => false,
+            })
+        });
+        if !known {
+            // An unsupported expression is not an empty (select-all) selector.
+            attributes.insert("selector_unknown".into(), "true".into());
+            facts.boundary_notices.push((
+                DiagnosticCode::UnresolvedPodSelector.as_str().into(),
+                "Cannot fully evaluate NetworkPolicy podSelector".into(),
+            ));
+        } else if let Some(map) = val
+            .pointer("/spec/podSelector/matchLabels")
+            .and_then(Value::as_object)
         {
-            for (ks, v) in match_labels {
-                if let Some(vs) = v.as_str() {
-                    labels.insert(ks.clone(), vs.to_string());
+            for (key, value) in map {
+                if let Some(label) = value.as_str() {
+                    labels.insert(key.clone(), label.to_string());
                 }
             }
         }
@@ -442,16 +484,192 @@ fn extract_k8s_resource(
     });
 }
 
+/// Missing input can invalidate a negative join while a known selector
+/// still proves that a workload is selected.
+pub fn invalidate_policy_absence(units: &mut [UnitFacts]) {
+    for res in units.iter_mut().flat_map(|u| &mut u.resources) {
+        if res
+            .attributes
+            .get("has_network_policy")
+            .is_some_and(|v| v == "false")
+        {
+            res.attributes.remove("has_network_policy");
+            res.attributes.remove("missing_network_policy");
+        }
+    }
+}
+
+fn helm_chart_root_for_path(path: &RepoPath) -> Option<&str> {
+    let s = path.as_str();
+    if let Some((prefix, _)) = s.split_once("/templates/") {
+        Some(prefix)
+    } else if s.starts_with("templates/") {
+        Some("")
+    } else {
+        None
+    }
+}
+
+fn path_is_under_dir(path: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Conservatively invalidates negative NetworkPolicy absence facts only for deployment units
+/// that could be affected by `skipped_paths`, or globally when `global_incomplete` is true.
+pub fn invalidate_policy_absence_for_paths(
+    units: &mut [UnitFacts],
+    global_incomplete: bool,
+    skipped_paths: &[&RepoPath],
+) {
+    invalidate_policy_absence_for_inputs(units, global_incomplete, skipped_paths, &[]);
+}
+
+/// Conservatively invalidates negative NetworkPolicy absence facts only for deployment units
+/// that could be affected by `skipped_paths` or `excluded_paths`, or globally when
+/// `global_incomplete` is true.
+pub fn invalidate_policy_absence_for_inputs(
+    units: &mut [UnitFacts],
+    global_incomplete: bool,
+    skipped_paths: &[&RepoPath],
+    excluded_paths: &[String],
+) {
+    if global_incomplete {
+        // A selected directory may still have unevaluated absence checks.
+        // Tell consumers that those results cannot be closed by this scan.
+        for unit in units.iter_mut() {
+            if unit.resources.iter().any(|res| {
+                res.attributes
+                    .get("has_network_policy")
+                    .is_some_and(|v| v == "false")
+            }) {
+                unit.boundary_notices.push((
+                    DiagnosticCode::IncompletePolicyScope.as_str().into(),
+                    "Cannot establish NetworkPolicy absence with restricted inputs".into(),
+                ));
+            }
+        }
+        invalidate_policy_absence(units);
+        return;
+    }
+    let relevant_skips: Vec<&RepoPath> = skipped_paths
+        .iter()
+        .copied()
+        .filter(|p| crate::is_helm_input_path(p) || crate::is_kustomize_input_path(p))
+        .collect();
+    if relevant_skips.is_empty() && excluded_paths.is_empty() {
+        return;
+    }
+    for unit in units.iter_mut() {
+        let chart_root = helm_chart_root_for_path(&unit.path);
+        for res in &mut unit.resources {
+            if !res
+                .attributes
+                .get("has_network_policy")
+                .is_some_and(|v| v == "false")
+            {
+                continue;
+            }
+            let affected = match res.deployment_unit.as_deref() {
+                Some(dep) if dep.starts_with("kustomize:") => {
+                    relevant_skips
+                        .iter()
+                        .any(|p| crate::is_kustomize_input_path(p))
+                        || excluded_paths.iter().any(|g| {
+                            fouine_core::glob_may_match_extensions_in_dir(
+                                g,
+                                "",
+                                true,
+                                crate::KUSTOMIZE_INPUT_EXTENSIONS,
+                            )
+                        })
+                }
+                Some(dep) if dep.starts_with("helm:") => {
+                    let root_dir = chart_root.unwrap_or("");
+                    relevant_skips.iter().any(|p| {
+                        crate::is_helm_input_path(p) && path_is_under_dir(p.as_str(), root_dir)
+                    }) || excluded_paths.iter().any(|g| {
+                        fouine_core::glob_may_match_extensions_in_dir(
+                            g,
+                            root_dir,
+                            true,
+                            crate::HELM_INPUT_EXTENSIONS,
+                        )
+                    })
+                }
+                Some(dep) => {
+                    let dir = if dep == "root" { "" } else { dep };
+                    relevant_skips.iter().any(|p| {
+                        crate::is_k8s_manifest_path(p) && p.parent().unwrap_or("root") == dep
+                    }) || excluded_paths.iter().any(|g| {
+                        fouine_core::glob_may_match_extensions_in_dir(
+                            g,
+                            dir,
+                            false,
+                            crate::K8S_MANIFEST_EXTENSIONS,
+                        )
+                    })
+                }
+                None => true,
+            };
+            if affected {
+                res.attributes.remove("has_network_policy");
+                res.attributes.remove("missing_network_policy");
+            }
+        }
+    }
+}
+
 /// Enriches Kubernetes workload `ResourceNode`s with cross-resource `has_network_policy`
 /// facts within each deployment unit (`ADR-008 §2`), with zero hardcoded rule IDs in Rust.
 pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
-    let mut netpol_selectors: Vec<(Option<String>, DetMap<String, String>)> = Vec::new();
-    for unit in units.iter() {
-        for res in &unit.resources {
-            if res.kind == "NetworkPolicy" {
-                netpol_selectors.push((res.deployment_unit.clone(), res.labels.clone()));
+    let mut incomplete_units: DetSet<String> = DetSet::new();
+    let mut any_unknown_dep_incomplete = false;
+    for u in units.iter() {
+        let is_inc = u.skipped.is_some()
+            || u.boundary_notices.iter().any(|(id, _)| {
+                id == DiagnosticCode::InvalidKubernetesYaml.as_str()
+                    || id == DiagnosticCode::InvalidKustomization.as_str()
+                    || id == DiagnosticCode::IacVariantLimit.as_str()
+                    || id == DiagnosticCode::ResourceBudgetExceeded.as_str()
+            });
+        if !is_inc {
+            continue;
+        }
+        if u.resources.is_empty() {
+            if matches!(
+                u.path.file_name(),
+                "kustomization.yaml" | "kustomization.yml"
+            ) {
+                incomplete_units.insert(format!("kustomize:{}", u.path.parent().unwrap_or("")));
+            } else {
+                incomplete_units.insert(u.path.parent().unwrap_or("root").to_string());
+            }
+        } else {
+            for r in &u.resources {
+                if let Some(ref dep) = r.deployment_unit {
+                    incomplete_units.insert(dep.clone());
+                } else {
+                    any_unknown_dep_incomplete = true;
+                }
             }
         }
+    }
+    let mut selectors = DetMap::new();
+    for res in units
+        .iter()
+        .flat_map(|u| &u.resources)
+        .filter(|r| r.kind == "NetworkPolicy")
+    {
+        selectors
+            .entry((res.deployment_unit.clone(), res.namespace.clone()))
+            .or_insert_with(Vec::new)
+            .push((!res.attributes.contains_key("selector_unknown")).then(|| res.labels.clone()));
     }
 
     for unit in units.iter_mut() {
@@ -463,18 +681,30 @@ pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
             if !is_workload {
                 continue;
             }
-            let unit_has_any_netpol = netpol_selectors
-                .iter()
-                .any(|(du, _)| du == &res.deployment_unit);
-            let covered = netpol_selectors.iter().any(|(du, sel)| {
-                du == &res.deployment_unit
-                    && (sel.is_empty() || sel.iter().all(|(k, v)| res.labels.get(k) == Some(v)))
+            let unit_incomplete = any_unknown_dep_incomplete
+                || res
+                    .deployment_unit
+                    .as_deref()
+                    .is_some_and(|d| incomplete_units.contains(d));
+            let policies = selectors.get(&(res.deployment_unit.clone(), res.namespace.clone()));
+            let covered = policies.is_some_and(|list| {
+                list.iter()
+                    .flatten()
+                    .any(|sel| sel.iter().all(|(k, v)| res.labels.get(k) == Some(v)))
             });
+            if !covered
+                && (unit_incomplete
+                    || policies.is_some_and(|list| list.iter().any(Option::is_none)))
+            {
+                res.attributes.remove("has_network_policy");
+                res.attributes.remove("missing_network_policy");
+                continue;
+            }
             res.attributes
                 .insert("has_network_policy".into(), covered.to_string());
             res.attributes.insert(
                 "missing_network_policy".into(),
-                (unit_has_any_netpol && !covered).to_string(),
+                (policies.is_some() && !covered).to_string(),
             );
         }
     }
@@ -486,9 +716,36 @@ pub fn annotate_k8s_cross_resource_facts(units: &mut [UnitFacts]) {
 pub fn analyze_kustomize_overlays(
     files: &DetMap<RepoPath, String>,
     skip_paths: &DetSet<RepoPath>,
+    limits: FuelLimits,
     known_rule_ids: Option<&DetSet<String>>,
 ) -> Vec<UnitFacts> {
     let mut out = Vec::new();
+    let variant_limit = limits.max_iac_variants.max(1);
+    let mut processed_variants = 0usize;
+    let mut total_nodes = 0usize;
+
+    let empty_unit = |path: &RepoPath, src: &str, desc: DiagnosticCode, detail: String| {
+        let mut unit = UnitFacts {
+            file_id: FileId::from_path(path),
+            path: path.clone(),
+            language: LanguageId::Kubernetes,
+            content_digest: ContentDigest::hash("fouine.src.v1", &[src.as_bytes()]),
+            declarations: Vec::new(),
+            imports: ImportScope::default(),
+            callables: DetMap::new(),
+            resources: Vec::new(),
+            suppressions: Vec::new(),
+            invalid_suppression_lines: Vec::new(),
+            ast_findings: Vec::new(),
+            spans: SpanTable::default(),
+            skipped: None,
+            boundary_notices: vec![(desc.as_str().to_string(), detail)],
+        };
+        unit.boundary_notices.sort();
+        unit.boundary_notices.dedup();
+        unit
+    };
+
     for (kpath, ksrc) in files {
         if skip_paths.contains(kpath) {
             continue;
@@ -497,11 +754,29 @@ pub fn analyze_kustomize_overlays(
         if fname != "kustomization.yaml" && fname != "kustomization.yml" {
             continue;
         }
+        if processed_variants >= variant_limit {
+            out.push(empty_unit(
+                kpath,
+                ksrc,
+                DiagnosticCode::IacVariantLimit,
+                format!("Kustomize overlay count exceeded max_iac_variants ({variant_limit})"),
+            ));
+            break;
+        }
+        processed_variants += 1;
+
         let Ok(kdoc) = serde_saphyr::from_str::<Value>(ksrc) else {
+            out.push(empty_unit(
+                kpath,
+                ksrc,
+                DiagnosticCode::InvalidKustomization,
+                "Cannot parse Kustomization manifest".into(),
+            ));
             continue;
         };
         let kdir = kpath.parent().unwrap_or("");
         let mut patch_docs: Vec<(RepoPath, Value)> = Vec::new();
+        let mut notices: Vec<(String, String)> = Vec::new();
 
         for patch_key in ["patchesStrategicMerge", "patches"] {
             if let Some(seq) = kdoc.get(patch_key).and_then(|v| v.as_array()) {
@@ -509,35 +784,70 @@ pub fn analyze_kustomize_overlays(
                     let rel = item
                         .as_str()
                         .or_else(|| item.get("path").and_then(|p| p.as_str()));
-                    if let Some(r) = rel
-                        && let Some(resolved) = resolve_rel_path(kdir, r)
-                        && let Some(psrc) = files.get(&resolved)
-                        && let Ok(pval) = serde_saphyr::from_str::<Value>(psrc)
-                    {
-                        patch_docs.push((resolved, pval));
+                    if let Some(r) = rel {
+                        match resolve_rel_path(kdir, r) {
+                            Some(resolved) => match files.get(&resolved) {
+                                Some(psrc) => match serde_saphyr::from_str::<Value>(psrc) {
+                                    Ok(pval) => patch_docs.push((resolved, pval)),
+                                    Err(_) => notices.push((
+                                        DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                                        "Cannot parse Kustomize patch".into(),
+                                    )),
+                                },
+                                None => notices.push((
+                                    DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                                    "Missing Kustomize patch".into(),
+                                )),
+                            },
+                            None => notices.push((
+                                DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                                "Kustomize patch path escapes workspace".into(),
+                            )),
+                        }
                     }
                 }
             }
         }
 
-        if patch_docs.is_empty() {
-            continue;
-        }
-
         if let Some(resources) = kdoc.get("resources").and_then(|v| v.as_array()) {
             for res_item in resources {
+                if total_nodes >= limits.max_graph_nodes {
+                    notices.push((
+                        DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                        format!(
+                            "Kustomize graph node limit exceeded ({})",
+                            limits.max_graph_nodes
+                        ),
+                    ));
+                    break;
+                }
                 let Some(rel) = res_item.as_str() else {
                     continue;
                 };
                 let Some(res_path) = resolve_rel_path(kdir, rel) else {
+                    notices.push((
+                        DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                        "Kustomize resource path escapes workspace".into(),
+                    ));
                     continue;
                 };
                 let Some(base_src) = files.get(&res_path) else {
+                    notices.push((
+                        DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                        "Missing Kustomize resource".into(),
+                    ));
                     continue;
                 };
                 let Ok(mut base_val) = serde_saphyr::from_str::<Value>(base_src) else {
+                    notices.push((
+                        DiagnosticCode::InvalidKustomization.as_str().to_string(),
+                        "Cannot parse Kustomize resource".into(),
+                    ));
                     continue;
                 };
+                if patch_docs.is_empty() {
+                    continue;
+                }
                 let base_kind = base_val
                     .get("kind")
                     .and_then(|v| v.as_str())
@@ -551,6 +861,7 @@ pub fn analyze_kustomize_overlays(
                     .to_string();
 
                 let mut applied_patch_path = None;
+                let mut merge_failed = false;
                 for (ppath, pval) in &patch_docs {
                     let pk = pval.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                     let pn = pval
@@ -559,9 +870,32 @@ pub fn analyze_kustomize_overlays(
                         .and_then(|n| n.as_str())
                         .unwrap_or("");
                     if pk == base_kind && pn == base_name {
-                        base_val = strategic_merge_yaml(base_val, pval.clone());
-                        applied_patch_path = Some(ppath.clone());
+                        match strategic_merge_yaml(
+                            base_val.clone(),
+                            pval.clone(),
+                            limits.max_expr_depth,
+                        ) {
+                            Ok(merged) => {
+                                base_val = merged;
+                                applied_patch_path = Some(ppath.clone());
+                            }
+                            Err(_) => {
+                                notices.push((
+                                    DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                                    format!(
+                                        "Kustomize strategic merge exceeded max_expr_depth ({}) for `{}`",
+                                        limits.max_expr_depth,
+                                        ppath.as_str()
+                                    ),
+                                ));
+                                merge_failed = true;
+                                break;
+                            }
+                        }
                     }
+                }
+                if merge_failed {
+                    continue;
                 }
 
                 if let Some(ppath) = applied_patch_path
@@ -574,6 +908,18 @@ pub fn analyze_kustomize_overlays(
                         Some(format!("kustomize:{kdir}")),
                         known_rule_ids,
                     );
+                    if total_nodes + unit.resources.len() > limits.max_graph_nodes {
+                        let keep = limits.max_graph_nodes.saturating_sub(total_nodes);
+                        unit.resources.truncate(keep);
+                        unit.boundary_notices.push((
+                            DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+                            format!(
+                                "Kustomize graph node limit exceeded ({})",
+                                limits.max_graph_nodes
+                            ),
+                        ));
+                    }
+                    total_nodes += unit.resources.len();
                     for f in &mut unit.ast_findings {
                         f.origin = Some(OriginSpan {
                             template_span: FileSpan {
@@ -590,6 +936,30 @@ pub fn analyze_kustomize_overlays(
                     out.push(unit);
                 }
             }
+        }
+
+        if !notices.is_empty() {
+            notices.sort();
+            notices.dedup();
+            let mut u = UnitFacts {
+                file_id: FileId::from_path(kpath),
+                path: kpath.clone(),
+                language: LanguageId::Kubernetes,
+                content_digest: ContentDigest::hash("fouine.src.v1", &[ksrc.as_bytes()]),
+                declarations: Vec::new(),
+                imports: ImportScope::default(),
+                callables: DetMap::new(),
+                resources: Vec::new(),
+                suppressions: Vec::new(),
+                invalid_suppression_lines: Vec::new(),
+                ast_findings: Vec::new(),
+                spans: SpanTable::default(),
+                skipped: None,
+                boundary_notices: notices,
+            };
+            u.boundary_notices.sort();
+            u.boundary_notices.dedup();
+            out.push(u);
         }
     }
     out
@@ -613,17 +983,24 @@ fn resolve_rel_path(base_dir: &str, rel: &str) -> Option<RepoPath> {
     RepoPath::new(parts.join("/")).ok()
 }
 
-fn strategic_merge_yaml(base: Value, patch: Value) -> Value {
+fn strategic_merge_yaml(
+    base: Value,
+    patch: Value,
+    remaining_depth: usize,
+) -> Result<Value, SkipReason> {
+    if remaining_depth == 0 {
+        return Err(SkipReason::ResourceLimit);
+    }
     match (base, patch) {
         (Value::Object(mut bm), Value::Object(pm)) => {
             for (k, pv) in pm {
                 if let Some(bv) = bm.remove(&k) {
-                    bm.insert(k, strategic_merge_yaml(bv, pv));
+                    bm.insert(k, strategic_merge_yaml(bv, pv, remaining_depth - 1)?);
                 } else {
                     bm.insert(k, pv);
                 }
             }
-            Value::Object(bm)
+            Ok(Value::Object(bm))
         }
         (Value::Array(mut bs), Value::Array(ps)) => {
             // Merge Kubernetes container lists by `name` key when present!
@@ -634,13 +1011,16 @@ fn strategic_merge_yaml(base: Value, patch: Value) -> Value {
                         .position(|b| b.get("name").and_then(|v| v.as_str()) == Some(pname))
                 {
                     let existing = bs.remove(pos);
-                    bs.insert(pos, strategic_merge_yaml(existing, p_item));
+                    bs.insert(
+                        pos,
+                        strategic_merge_yaml(existing, p_item, remaining_depth - 1)?,
+                    );
                     continue;
                 }
                 bs.push(p_item);
             }
-            Value::Array(bs)
+            Ok(Value::Array(bs))
         }
-        (_, pv) => pv,
+        (_, pv) => Ok(pv),
     }
 }

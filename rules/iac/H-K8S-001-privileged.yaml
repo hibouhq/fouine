@@ -1,6 +1,7 @@
 apiVersion: fouine.hibou.dev/v1
 kind: GraphRule
 id: H-K8S-001
+concern: security
 name: privileged-container
 languages: [kubernetes, helm]
 cwe: [CWE-250]

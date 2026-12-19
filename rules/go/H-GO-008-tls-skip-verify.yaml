@@ -1,5 +1,6 @@
 rules:
   - id: H-GO-008
+    concern: security
     name: tls-skip-verify
     languages: [go]
     severity: ERROR

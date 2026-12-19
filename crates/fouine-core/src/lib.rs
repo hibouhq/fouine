@@ -5,9 +5,11 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 pub mod fuel;
+pub mod glob;
 pub mod suppression;
 
 pub use fuel::{DiagnosticCode, FuelCounter, FuelLimits, SkipReason};
+pub use glob::{glob_matches, glob_may_affect_dir, glob_may_match_extensions_in_dir};
 pub use suppression::{
     SuppressionKind, SuppressionParseOutcome, SuppressionPolicy, SuppressionRecord,
     contains_suppression_hint, extract_suppressions,
@@ -15,6 +17,9 @@ pub use suppression::{
 
 pub type DetMap<K, V> = std::collections::BTreeMap<K, V>;
 pub type DetSet<T> = std::collections::BTreeSet<T>;
+
+/// Maximum encoded size of a runtime rulepack in all transports.
+pub const MAX_RPACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compile-time engine version (`FOUINE_VERSION` in tagged CI releases, `"0.0.0-dev"` locally).
 pub const ENGINE_VERSION: &str = env!("FOUINE_ENGINE_VERSION");

@@ -1,5 +1,6 @@
 rules:
   - id: H-JAVA-013
+    concern: security
     name: weak-cipher
     languages: [java]
     severity: ERROR
@@ -12,6 +13,7 @@ rules:
           metavariable: $ALG
           regex: "(?i)(DES|RC2|RC4|Blowfish|.*/ECB/)"
   - id: H-JAVA-014
+    concern: security
     name: tls-skip-verify
     languages: [java]
     severity: ERROR
@@ -22,6 +24,7 @@ rules:
       - pattern: NoopHostnameVerifier.INSTANCE
       - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
   - id: H-JAVA-015
+    concern: security
     name: jackson-default-typing
     languages: [java]
     severity: ERROR
@@ -30,6 +33,7 @@ rules:
       cwe: CWE-502
     pattern: $MAPPER.enableDefaultTyping(...)
   - id: H-JAVA-016
+    concern: security
     name: xstream-unsafe-deser
     languages: [java]
     severity: WARNING
@@ -38,6 +42,7 @@ rules:
       cwe: CWE-502
     pattern: new XStream()
   - id: H-JAVA-017
+    concern: security
     name: spel-expression-parser
     languages: [java]
     severity: WARNING
@@ -46,6 +51,7 @@ rules:
       cwe: CWE-917
     pattern: new SpelExpressionParser()
   - id: H-JAVA-018
+    concern: security
     name: spring-csrf-disabled
     languages: [java]
     severity: WARNING
@@ -54,6 +60,7 @@ rules:
       cwe: CWE-352
     pattern: $HTTP.csrf().disable()
   - id: H-JAVA-019
+    concern: security
     name: spring-cors-wildcard
     languages: [java]
     severity: WARNING
@@ -62,6 +69,7 @@ rules:
       cwe: CWE-942
     pattern: $REG.allowedOrigins("*")
   - id: H-JAVA-020
+    concern: security
     name: jwt-unverified
     languages: [java]
     severity: ERROR
@@ -70,6 +78,7 @@ rules:
       cwe: CWE-347
     pattern: $PARSER.parseClaimsJwt($TOK)
   - id: H-JAVA-021
+    concern: security
     name: cookie-insecure
     languages: [java]
     severity: WARNING
@@ -78,6 +87,7 @@ rules:
       cwe: CWE-614
     pattern: $COOKIE.setSecure(false)
   - id: H-JAVA-022
+    concern: security
     name: cookie-not-httponly
     languages: [java]
     severity: WARNING
@@ -86,6 +96,7 @@ rules:
       cwe: CWE-1004
     pattern: $COOKIE.setHttpOnly(false)
   - id: H-JAVA-023
+    concern: security
     name: script-engine-eval
     languages: [java]
     severity: ERROR

@@ -1,5 +1,6 @@
 rules:
   - id: H-TS-009
+    concern: security
     name: dynamic-eval
     languages: [ts]
     severity: ERROR

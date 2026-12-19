@@ -187,24 +187,24 @@ Every SARIF `result` populates both `fingerprints` and `partialFingerprints`:
        "totalUnits": 14820,
        "recomputedUnits": 7,
        "recomputedSccs": 19,
-       "earlyCutoffHits": 14
+       "earlyCutoffHits": 14,
+       "excludedPaths": ["vendor/**"],
+       "targetPaths": ["src/app.go"]
      }
      ```
-   - **Three structured SARIF notification classes (upgrading `hibou/internal/sarif/evidence.go`
+   - **Per-finding dependency scope (`results[].properties.fouineDependencies`):**
+     Each result declares its required re-check scope (`{ "scope": "file" | "directory" | "workspace", "scopePath"?: "...", "files"?: [...] }`). Single-file CST, secret, Dockerfile, standalone Kubernetes single-resource checks, and `H-META-001` emit `file`; Helm charts and cross-resource standalone Kubernetes checks emit `directory`; Terraform, Kustomize, and taint findings emit `workspace`. Hibou uses this together with `hibouCoverage.targetPaths`, `hibouCoverage.excludedPaths`, located `fouine.boundary.*` notifications, and `fouine.skip.{parse_error,resource_limit,timeout,too_large}` so partial scans can resolve provably unaffected findings without weakening closure guarantees on affected or global gaps.
+   - **Four structured SARIF notification classes (upgrading `hibou/internal/sarif/evidence.go`
      rather than working around Semgrep heuristics):**
      Hibou's current `evidence.go` assumes every `warning`/`error` `toolExecutionNotification`
      with a location means the entire file was skipped. Because we own both `fouine` and
      `hibou`, we define explicit `descriptor.id` prefixes and update `hibou/internal/sarif`
-     to distinguish all three real static-analysis states:
+     to distinguish four static-analysis states:
      1. **`fouine.skip.{parse_error,resource_limit,too_large}` (`effect = file_skipped`):**
         The file itself could not be analyzed. Hibou marks that file `Skipped` (`not_rechecked`).
-     2. **`fouine.boundary.{external_module_unresolved,subchart_missing}` (`effect =
-        boundary_unresolved`):** The calling file (`main.tf`, `Chart.yaml`) **was** fully
-        analyzed (so findings in `main.tf` remain `covered` and resolve normally!), while
-        the unvendored sub-path (e.g., `.terraform/modules/vpc/**`) is recorded as an
-        explicit uninspected boundary — surfaced honestly in Hibou's scan coverage UI and
-        preventing prior findings *inside* `.terraform/modules/vpc/**` from falsely
-        resolving if a CI step forgot `terraform init`.
+     2. **`fouine.boundary.*`** signals an unresolved dependency, invalid
+        input or unknown selector. Keep valid evidence from analyzed files
+        and mark the run partial. A missing input can affect another file.
      3. **`fouine.config.*` (`effect = run_degraded`, `level = "warning" | "error"`):**
         Global configuration/rule error affecting the run (`Outcome = partial`).
      4. **`fouine.info.*` (`effect = informational`, `level = "note"`):** Non-degrading
@@ -222,16 +222,16 @@ Every SARIF `result` populates both `fingerprints` and `partialFingerprints`:
    - Because `fouine` obeys the **Golden Determinism Invariant** ([ADR-005](005-work-stealing-scheduler-and-resource-budgets.md)),
      we add `deterministic: true` to `hibou/internal/scancatalog` and update
      `hibou/internal/presence`:
-     - **Covered run (`full` or verified `incremental-equivalent` in `hibouCoverage`, file
-       not in `file_skipped` or `boundary_unresolved` paths, unchanged `engine` +
-       `rulepack` digests):** **Absence resolves immediately on scan #1** — whether fixed
-       directly in `trace_files` or indirectly via a global Spring `Filter`, DI binding,
-       or model/config outside `trace_files` (zero 3-scan `unconfirmed` wait).
-     - **Uncovered / skipped / boundary / changed-producer cases ([Hibou ADR-034](https://github.com/hibouhq/hibou/blob/main/docs/adr/034-absence-is-not-resolution.md)):**
-       Missing run (`producer_missing`), failed run (`producer_failed`), uncached partial
-       `--paths` run (`outside_scope`), skipped file (`file_skipped:*`), or unvendored
-       boundary path (`boundary_unresolved`) stays **`not_rechecked`**; engine/rulepack
-       digest changes resolve as **`producer_changed`**, never a false `fixed`.
+     - A successful full-scope scan in `full` or `incremental-equivalent`
+       mode can prove absence when the engine, pack and supplied configuration
+       match the original reporting snapshot. Require consistent rulepack
+       digests in the driver and coverage manifest.
+     - Mark targeted subsets as `effectiveScope: partial` even on cache hits.
+       Preserve reported findings. Hold closure for explicit exclusions, gaps,
+       missing history and changed packs until coverage can be demonstrated.
+       A repeated scan using a pack that dropped a rule cannot prove a fix.
+       [Hibou ADR-066](https://github.com/hibouhq/hibou/blob/main/docs/adr/066-zero-ci-server-side-fouine-sast-and-ci-coexistence.md)
+       describes managed execution and the current conservative fallback.
 
 ## Consequences
 

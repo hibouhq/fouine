@@ -1809,6 +1809,24 @@ impl SpanTable {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingDependencyKind {
+    File,
+    Directory,
+    Workspace,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindingDependencies {
+    pub scope: FindingDependencyKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RepoPath>,
+}
+
 /// Stage 1 direct AST/pattern match emitted alongside `FlowIR` anchors.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct AstFindingCandidate {
@@ -1818,6 +1836,8 @@ pub struct AstFindingCandidate {
     pub span: SourceSpan,
     pub normalized_match: String,
     pub origin: Option<OriginSpan>,
+    #[serde(default)]
+    pub dependencies: Option<FindingDependencies>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1839,7 +1859,54 @@ pub struct UnitFacts {
     pub boundary_notices: Vec<(String, String)>,
 }
 
+/// Domain-hashes a CST/regex `normalized_match` string so `matchBasedId/v1` fingerprints
+/// match identically across CLI, SARIF, and IDE without persisting raw source/secret text.
+pub fn hash_normalized_match(raw: &str) -> String {
+    ContentDigest::hash("fouine.norm-match.v1", &[raw.as_bytes()]).to_hex()
+}
+
 impl UnitFacts {
+    /// Clears raw `Operand::Constant` string payloads and domain-hashes
+    /// `Projection::IndexConst` keys from every callable IR block so hardcoded literals
+    /// and secrets never persist into `LocalCas` or remote caches while preserving
+    /// field/key-sensitive taint distinctness.
+    pub fn redact_literals(&mut self) {
+        let clear_op = |op: &mut Operand| {
+            if let Operand::Constant(s) = op {
+                s.clear();
+            }
+        };
+        let hash_proj = |proj: &mut Projection| {
+            if let Projection::IndexConst(s) = proj
+                && !s.is_empty()
+            {
+                *s = ContentDigest::hash("fouine.index-const.v1", &[s.as_bytes()]).to_hex();
+            }
+        };
+        for callable in self.callables.values_mut() {
+            for block in &mut callable.blocks {
+                for stmt in &mut block.statements {
+                    match stmt {
+                        FlowStmt::Assign { src, .. } => clear_op(src),
+                        FlowStmt::Project { projection, .. }
+                        | FlowStmt::StoreField { projection, .. } => hash_proj(projection),
+                        FlowStmt::Concat { parts, .. } => {
+                            for part in parts {
+                                clear_op(part);
+                            }
+                        }
+                        FlowStmt::CallStatic { args, .. } | FlowStmt::CallVirtual { args, .. } => {
+                            for arg in args {
+                                clear_op(arg);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     pub fn unit_cache_key(
         engine_ir_ver: &str,
         grammar_ver: &str,

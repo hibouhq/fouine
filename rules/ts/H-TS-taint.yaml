@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: TaintRule
     id: H-TS-001
+    concern: security
     name: sql-injection
     languages: [typescript]
     cwe: [CWE-89]
@@ -13,6 +14,7 @@ rules:
     sanitizers: [sql-param, int-parse]
   - kind: TaintRule
     id: H-TS-002
+    concern: security
     name: command-injection
     languages: [typescript]
     cwe: [CWE-78]
@@ -23,6 +25,7 @@ rules:
     sanitizers: [cmd-allowlist, int-parse]
   - kind: TaintRule
     id: H-TS-003
+    concern: security
     name: reflected-xss
     languages: [typescript]
     cwe: [CWE-79]
@@ -33,6 +36,7 @@ rules:
     sanitizers: [html-escape, int-parse]
   - kind: TaintRule
     id: H-TS-004
+    concern: security
     name: path-traversal
     languages: [typescript]
     cwe: [CWE-22]
@@ -43,6 +47,7 @@ rules:
     sanitizers: [path-clean]
   - kind: TaintRule
     id: H-TS-005
+    concern: security
     name: ssrf
     languages: [typescript]
     cwe: [CWE-918]
@@ -53,6 +58,7 @@ rules:
     sanitizers: [int-parse]
   - kind: TaintRule
     id: H-TS-006
+    concern: security
     name: open-redirect
     languages: [typescript]
     cwe: [CWE-601]
@@ -63,6 +69,7 @@ rules:
     sanitizers: [int-parse]
   - kind: TaintRule
     id: H-TS-007
+    concern: security
     name: code-injection
     languages: [typescript]
     cwe: [CWE-94]
@@ -73,6 +80,7 @@ rules:
     sanitizers: [int-parse]
   - kind: TaintRule
     id: H-TS-008
+    concern: security
     name: template-injection
     languages: [typescript]
     cwe: [CWE-94]

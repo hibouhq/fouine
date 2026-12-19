@@ -120,22 +120,13 @@ fast paths** as `rules/**`:
 
 ---
 
-### 3. Build-Time Embedded Baseline `.rpack` (Single-Binary Out-of-the-Box UX)
+### 3. Embedded baseline
 
-To keep `fouine` a true zero-setup single static executable without writing rules in Rust:
-
-1. **`build.rs` AOT Compilation of `rules/**`:**
-   - During `cargo build`, `fouine-rules/build.rs` (with `cargo:rerun-if-changed=../../rules`)
-     compiles `rules/**/*.yaml` through the standard `fouine-rules` YAML compiler into a
-     deterministic, `zstd`-compressed `$OUT_DIR/default.rpack` artifact and embeds those
-     compiled bytes via `include_bytes!`.
-   - Any syntax error, forbidden key, or invalid MITRE CWE in `rules/**` fails
-     `cargo build` at compile time.
-2. **Licensing Cleanliness ([ADR-013](013-licensing-supply-chain-and-roadmap.md)):**
-   - Under `MPL-2.0 §3.3`, combining `Apache-2.0` compiled rulepack bytes (`rules/**`)
-     into the `MPL-2.0` `fouine` binary is explicitly permitted as a Larger Work, while
-     all source files under `rules/` and standalone `.rpack` artifacts remain licensed
-     purely under **`Apache-2.0`**.
+The build script checks catalog identity, naming and explicit categories and
+generates a manifest of included YAML files. The engine compiles that baseline
+once per process on first access. CI validates compilation and fixtures.
+Standalone FRPK v2 artifacts omit source files. Preserve the [catalog notices](../../THIRD_PARTY_NOTICES.md)
+with binaries and rulepacks, including the MIT portion of the secret catalog.
 
 ---
 
@@ -160,7 +151,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
      - External pull and pinning syntax uses standard OCI `[:tag][@sha256:<64-hex>]`
        references (`ghcr.io/hibouhq/fouine-rules:1.2.3@sha256:...`), natively supported
        by OCI Distribution registries, `cosign`, `oras`, Renovate, and Dependabot.
-     - Inside the verified `.rpack`, `fouine` retains `BLAKE3` digests for internal
+     - On loading a v2 `.rpack`, `fouine` computes `BLAKE3` digests for internal
        Stage 1/Stage 2 CAS keys and SARIF `rulepackBlake3`.
    - **OCI Version Discovery (`:index` + `/v2/<repo>/tags/list`) & `fouine rules push`:**
      - Every pushed OCI manifest carries lightweight compatibility annotations
@@ -168,28 +159,16 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
        `dev.hibou.fouine.min_engine_version`) so `hibou`, Renovate, and
        `fouine rules upgrade` can inspect candidate SemVer releases in a single `~1 KB`
        manifest `GET` without downloading `.rpack` blobs.
-     - `fouine rules push <oci-ref>` (used by CI and by organizations publishing custom
-       versioned packs) pushes `<repo>:<semver>` **and** updates a signed OCI Image Index
+     - The proposed publishing flow extends `fouine rules push <oci-ref>`
+       to publish `<repo>:<semver>` and update a signed OCI Image Index
        at `<repo>:index` cataloging released SemVer tags, `@sha256:` digests, and
        `min_engine_version`.
      - Version discovery checks `GET /v2/<repo>/manifests/index` first (succeeds even on
        locked-down corporate Artifactory/ECR registries where `pull`-only tokens forbid
        tag listing) and falls back to standard OCI `GET /v2/<repo>/tags/list` (supporting
        packs pushed manually via `oras push`).
-   - **Transparent Diffable `.rpack` Format:** Every `.rpack` embeds canonical normalized
-     YAML sources (`~40–80 KB` `zstd`-compressed) so any two `.rpack` bundles can be
-     diffed 100% offline without Git or network access:
-     ```text
-     magic:                   "FRPK" (4B)
-     rpack_format_version:    u32          // bytecode / schema version understood by engine
-     min_engine_version:      SemVer       // minimum fouine binary version required
-     bundle_version:          SemVer       // e.g. "1.2.3"
-     bundle_epoch:            u64          // monotonic release timestamp (SOURCE_DATE_EPOCH)
-     taint_model_pack_digest: Blake3_256   // Stage 1 UnitFacts invalidation key
-     rpack_digest:            Blake3_256   // Stage 2 / SARIF rulepack identity
-     yaml_sources_zstd:       Bytes        // canonical Apache-2.0 YAML per rule & model
-     dsse_ed25519_signature:  Option<[u8; 64]> // mandatory on hibouhq/*; optional on @sha256-pinned community packs
-     ```
+   - [ADR-019](019-self-verifying-rulepacks-and-engine-compatibility.md) defines
+     the sole runtime format, FRPK v2. Keep original YAML in version control.
 
 2. **Unified `.fouine.yaml` Repository Configuration (Separating `default` from `packs`):**
    Instead of scattered lockfiles or long CLI flags, a repository can commit **one**
@@ -301,10 +280,8 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
        and Ed25519-verifies all rulepacks pinned in `.fouine.yaml` into
        `~/.cache/fouine/rulepacks/` without modifying `.fouine.yaml`.
    - **`fouine rules diff [from] [to] [-p|--patch] [--impact <dir>]` (What SonarQube Cannot Do):**
-     - **Level 1 — Rule & Model YAML Diff (`< 5 ms`, 100% offline):** Defaults to
-       comparing uncommitted `.fouine.yaml` pins against `HEAD` (or current pins against
-       `embedded`) using `yaml_sources_zstd`. Reports `+ added`, `- removed`, and
-       `~ modified` rules and models, and with `-p` / `--patch` prints a unified YAML diff.
+     - **Level 1** compares compiled rules and reports model changes.
+       `--patch` shows removed and added compiled definitions.
      - **Level 2 — Codebase Finding Impact Diff (`--impact <dir>`, `~1–2 s` on warm CAS):**
        Evaluates **only the delta rules and affected taint models** between `[from]` and
        `[to]` against `<dir>` — reusing 100% of unchanged Stage 1 `UnitFacts` and Stage 2
@@ -312,8 +289,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
        (`+ introduced`, `- eliminated` false positives, `~ severity/CWE shifts`).
    - **`fouine scan --rules-version <semver|embedded> <dir>` & `fouine rules show <ID>`:**
      - `--rules-version` runs a one-off ephemeral scan against a specific version without
-       modifying `.fouine.yaml` or leaving sticky state; `show` prints the exact
-       `Apache-2.0` YAML source, CWEs, and referenced models of any rule.
+       modifying `.fouine.yaml` or leaving sticky state; `show` prints compiled metadata and logic.
 
 5. **Standalone `fouine` vs. Hibou-Managed Multi-Repo / Multi-Org Consistency (`--managed`):**
    - **Standalone `fouine` (without Hibou):** `.fouine.yaml` is the self-contained
@@ -368,7 +344,7 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
        `<target>/.fouine/models/**/*.yaml` and `<target>/.fouine/rules/**/*.yaml` (cached
        in local CAS by directory `BLAKE3` in `< 20 ms`).
      - **Safe, Monotonic & Non-Breaking on Untrusted PRs and Upgrades:**
-       - Declarative YAML has zero RCE or ReDoS risk on untrusted pull requests.
+       - Bound parsing, compilation and execution of untrusted rules.
        - **No Fake-Sanitizer Bypass ([Hibou ADR-036 §2](https://github.com/hibouhq/hibou/blob/main/docs/adr/036-automatic-scan-planning-and-verification.md)):**
          In-repo `.fouine/models/` may add `sources`, `propagators`, and `sinks` globally
          (strictly monotonic — they can only uncover *more* flows), whereas **in-repo

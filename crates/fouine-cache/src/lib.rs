@@ -964,7 +964,8 @@ impl LocalCas {
         Ok(())
     }
 
-    fn read_zst_blob_verified(&self, path: &Path) -> Option<Vec<u8>> {
+    /// Reads, verifies the trailing BLAKE3 digest, and zstd-decompresses a cache blob.
+    pub fn read_zst_blob_verified(&self, path: &Path) -> Option<Vec<u8>> {
         let bytes = fs::read(path).ok()?;
         if bytes.len() < 32 {
             return None;
@@ -1506,6 +1507,7 @@ mod tests {
             span: fouine_ir::SourceSpan::new(0, 4),
             normalized_match: "test".into(),
             origin: None,
+            dependencies: None,
         }];
         cas.put_cst_findings(ckey, cands.clone());
         cas.flush_cst_pack().unwrap();

@@ -17,36 +17,22 @@ use crate::{CompiledRulePack, RuleCompileError};
 pub const DEFAULT_OCI_REGISTRY: &str = "ghcr.io";
 pub const DEFAULT_OCI_REPO: &str = "hibouhq/fouine-rules";
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-}
+/// Compare precedence exactly as pack admission does. OCI release tags
+/// cannot contain build metadata, and engine build metadata has no precedence.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SemVer(semver::Version);
 
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().trim_start_matches('v');
-        // Strip optional pre-release/build suffix for base precedence comparison.
-        let core = s.split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self {
-            major,
-            minor,
-            patch,
-        })
+        let mut v = semver::Version::parse(raw).ok()?;
+        v.build = semver::BuildMetadata::EMPTY;
+        Some(Self(v))
     }
 }
 
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        self.0.fmt(f)
     }
 }
 
@@ -87,18 +73,26 @@ pub fn select_upgrade_candidate(
     let mut best_blocked: Option<(SemVer, SemVer)> = None;
 
     for cand in candidates {
-        let within_level = match (current, level) {
+        // Automatic upgrades follow stable releases. Explicit pins can
+        // still select prereleases, which retain their exact precedence.
+        if !cand.version.0.pre.is_empty() {
+            continue;
+        }
+        let within_level = match (current.as_ref(), level) {
             (None, _) | (_, UpgradeLevel::Major) => true,
-            (Some(cur), UpgradeLevel::Minor) => cand.version.major == cur.major,
+            (Some(cur), UpgradeLevel::Minor) => cand.version.0.major == cur.0.major,
             (Some(cur), UpgradeLevel::Patch) => {
-                cand.version.major == cur.major && cand.version.minor == cur.minor
+                cand.version.0.major == cur.0.major && cand.version.0.minor == cur.0.minor
             }
         };
-        if !within_level {
+        if !within_level
+            || cand.format_version < supported_format_version
+            || current.as_ref().is_some_and(|cur| &cand.version < cur)
+        {
             continue;
         }
 
-        let compatible = cand.format_version <= supported_format_version
+        let compatible = cand.format_version == supported_format_version
             && cand.min_engine_version <= engine_version;
         if compatible {
             if best_compatible
@@ -107,8 +101,8 @@ pub fn select_upgrade_candidate(
             {
                 best_compatible = Some(cand.clone());
             }
-        } else if best_blocked.as_ref().is_none_or(|(v, _)| cand.version > *v) {
-            best_blocked = Some((cand.version, cand.min_engine_version));
+        } else if best_blocked.as_ref().is_none_or(|(v, _)| &cand.version > v) {
+            best_blocked = Some((cand.version.clone(), cand.min_engine_version.clone()));
         }
     }
 
@@ -693,6 +687,37 @@ pub struct IgnoreEntry {
     pub paths: Vec<String>,
     #[serde(default)]
     pub expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreAuditKind {
+    IncompleteImported,
+    Expired,
+    Unmapped,
+    Ambiguous,
+}
+
+impl IgnoreAuditKind {
+    pub fn descriptor_id(&self) -> &'static str {
+        match self {
+            Self::IncompleteImported => "fouine.info.ignore_unreviewed",
+            Self::Expired => "fouine.info.ignore_expired",
+            Self::Unmapped => "fouine.info.ignore_unmapped",
+            Self::Ambiguous => "fouine.info.ignore_ambiguous",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct IgnoreAuditNotice {
+    pub kind: IgnoreAuditKind,
+    pub rule_id: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -859,11 +884,24 @@ impl RepoConfig {
                     }
                     None => None,
                 };
+                let reviewer = item
+                    .get("reviewer")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let imported_from = item
+                    .get("importedFrom")
+                    .or_else(|| item.get("imported_from"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 ignore.push(IgnoreEntry {
                     id,
                     reason,
                     paths,
                     expires,
+                    reviewer,
+                    imported_from,
                 });
             }
         }
@@ -895,64 +933,10 @@ pub fn is_valid_iso_date(s: &str) -> bool {
         && b[8..10].iter().all(|c| c.is_ascii_digit())
 }
 
-/// Pure, linear-time glob matcher supporting `**`, `*`, and `?` over forward-slash repo paths.
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let norm_path = path.trim_start_matches("./").replace('\\', "/");
-    let norm_pat = pattern.trim_start_matches("./").replace('\\', "/");
-    let pat_chars: Vec<char> = norm_pat.chars().collect();
-    let txt_chars: Vec<char> = norm_path.chars().collect();
-    glob_match_dp(&pat_chars, &txt_chars)
-}
+pub use fouine_core::glob_matches;
 
-fn glob_match_dp(pat: &[char], txt: &[char]) -> bool {
-    let m = pat.len();
-    let n = txt.len();
-    // DP table `dp[j]` = pattern prefix matches `txt[..j]`
-    let mut dp = vec![false; n + 1];
-    dp[0] = true;
-    let mut i = 0;
-    while i < m {
-        let mut next = vec![false; n + 1];
-        if pat[i] == '*' && i + 1 < m && pat[i + 1] == '*' {
-            // `**/` matches zero or more path segments (including empty prefix!).
-            let skip_slash = i + 2 < m && pat[i + 2] == '/';
-            let mut seen = false;
-            for j in 0..=n {
-                if dp[j] {
-                    seen = true;
-                }
-                if seen {
-                    next[j] = true;
-                }
-            }
-            dp = next;
-            i += if skip_slash { 3 } else { 2 };
-            continue;
-        }
-        if pat[i] == '*' {
-            for j in 0..=n {
-                if dp[j] || (j > 0 && next[j - 1] && txt[j - 1] != '/') {
-                    next[j] = true;
-                }
-            }
-        } else if pat[i] == '?' {
-            for j in 1..=n {
-                if dp[j - 1] && txt[j - 1] != '/' {
-                    next[j] = true;
-                }
-            }
-        } else {
-            let c = pat[i];
-            for j in 1..=n {
-                if dp[j - 1] && txt[j - 1] == c {
-                    next[j] = true;
-                }
-            }
-        }
-        dp = next;
-        i += 1;
-    }
-    dp[n]
+fn is_catch_all_ignore_glob(glob: &str) -> bool {
+    matches!(glob.trim(), "*" | "**" | "**/*" | "./**" | "./**/*")
 }
 
 /// Applies `.fouine.yaml` `ignore:` entries to findings, emitting SARIF `"kind": "external"`
@@ -962,33 +946,114 @@ pub fn apply_repo_ignores(
     ignores: &[IgnoreEntry],
     reference_date: Option<&str>,
 ) {
+    let _ = apply_repo_ignores_audited(findings, ignores, reference_date, None);
+}
+
+/// Applies `.fouine.yaml` `ignore:` entries with full governance checks for imported,
+/// expired, unmapped, and ambiguous entries, returning audit notices without suppressing
+/// any finding that lacks an unambiguous, reviewed, valid ignore entry.
+pub fn apply_repo_ignores_audited(
+    findings: &mut [Finding],
+    ignores: &[IgnoreEntry],
+    reference_date: Option<&str>,
+    known_rule_ids: Option<&DetSet<String>>,
+) -> Vec<IgnoreAuditNotice> {
     if ignores.is_empty() {
-        return;
+        return Vec::new();
     }
+    let mut notices = Vec::new();
+    let mut eligible: Vec<&IgnoreEntry> = Vec::new();
+
+    for ig in ignores {
+        if known_rule_ids.is_some_and(|known| !known.contains(&ig.id)) {
+            notices.push(IgnoreAuditNotice {
+                kind: IgnoreAuditKind::Unmapped,
+                rule_id: ig.id.clone(),
+                detail: format!("Ignore entry references unmapped rule `{}`", ig.id),
+            });
+            continue;
+        }
+        if let (Some(exp), Some(today)) = (ig.expires.as_deref(), reference_date)
+            && exp < today
+        {
+            notices.push(IgnoreAuditNotice {
+                kind: IgnoreAuditKind::Expired,
+                rule_id: ig.id.clone(),
+                detail: format!(
+                    "Ignore entry for `{}` expired on {exp} (reference date {today})",
+                    ig.id
+                ),
+            });
+            continue;
+        }
+        if let Some(ref origin) = ig.imported_from {
+            let mut missing = Vec::new();
+            if ig.reason.trim().is_empty() {
+                missing.push("reason");
+            }
+            if ig.reviewer.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                missing.push("reviewer");
+            }
+            if ig.expires.is_none() {
+                missing.push("expires");
+            }
+            if ig.paths.is_empty() || ig.paths.iter().any(|p| is_catch_all_ignore_glob(p)) {
+                missing.push("scoped paths");
+            }
+            if !missing.is_empty() {
+                notices.push(IgnoreAuditNotice {
+                    kind: IgnoreAuditKind::IncompleteImported,
+                    rule_id: ig.id.clone(),
+                    detail: format!(
+                        "Imported ignore for `{}` (from `{origin}`) is missing {}; finding not suppressed",
+                        ig.id,
+                        missing.join(", ")
+                    ),
+                });
+                continue;
+            }
+        }
+        eligible.push(ig);
+    }
+
     for finding in findings.iter_mut() {
         if finding.suppression.is_some() {
             continue;
         }
-        for ig in ignores {
-            if ig.id != finding.rule_id.as_str() {
-                continue;
+        let matching: Vec<&IgnoreEntry> = eligible
+            .iter()
+            .copied()
+            .filter(|ig| {
+                ig.id == finding.rule_id.as_str()
+                    && (ig.paths.is_empty()
+                        || ig
+                            .paths
+                            .iter()
+                            .any(|glob| glob_matches(glob, finding.path.as_str())))
+            })
+            .collect();
+        match matching.as_slice() {
+            [only] => {
+                finding.suppression = Some(InSourceSuppression::external(only.reason.clone()));
             }
-            if let (Some(exp), Some(today)) = (ig.expires.as_deref(), reference_date)
-                && exp < today
-            {
-                continue;
+            [_, _, ..] => {
+                notices.push(IgnoreAuditNotice {
+                    kind: IgnoreAuditKind::Ambiguous,
+                    rule_id: finding.rule_id.as_str().to_string(),
+                    detail: format!(
+                        "Multiple ignore entries match `{}` at `{}`; finding not suppressed",
+                        finding.rule_id.as_str(),
+                        finding.path.as_str()
+                    ),
+                });
             }
-            let path_ok = ig.paths.is_empty()
-                || ig
-                    .paths
-                    .iter()
-                    .any(|glob| glob_matches(glob, finding.path.as_str()));
-            if path_ok {
-                finding.suppression = Some(InSourceSuppression::external(ig.reason.clone()));
-                break;
-            }
+            [] => {}
         }
     }
+
+    notices.sort();
+    notices.dedup();
+    notices
 }
 
 /// Rewrites pinned OCI refs inside `.fouine.yaml` in place while preserving user comments
@@ -1066,6 +1131,8 @@ ignore:
         assert!(glob_matches("src/legacy/**", "src/legacy/sub/Cache.java"));
         assert!(!glob_matches("src/legacy/**", "src/main/App.java"));
         assert!(glob_matches("**/testdata/**", "a/b/testdata/x.go"));
+        assert!(!glob_matches("**/testdata/**", "mytestdata/x.go"));
+        assert!(!glob_matches("a/**/b.go", "a/cb.go"));
 
         let missing_reason = "apiVersion: fouine.hibou.dev/v1\nkind: Config\nignore:\n  - id: H-JAVA-011\n    reason: \"   \"\n";
         assert!(RepoConfig::parse_yaml(missing_reason).is_err());
@@ -1076,10 +1143,14 @@ ignore:
         let mk = |v: &str, eng: &str| VersionCandidate {
             version: SemVer::parse(v).unwrap(),
             min_engine_version: SemVer::parse(eng).unwrap(),
-            format_version: 1,
+            format_version: crate::RPACK_FORMAT,
             sha256: "a".repeat(64),
         };
         let cands = vec![
+            VersionCandidate {
+                format_version: 1,
+                ..mk("4.0.0", "0.1.0")
+            },
             mk("1.2.1", "0.1.0"),
             mk("1.2.4", "0.1.0"),
             mk("1.3.0", "0.1.0"),
@@ -1089,19 +1160,32 @@ ignore:
         let cur = Some(SemVer::parse("1.2.1").unwrap());
         let eng = SemVer::parse("0.1.0").unwrap();
 
-        let patch = select_upgrade_candidate(cur, &cands, eng, 1, UpgradeLevel::Patch);
+        let patch = select_upgrade_candidate(
+            cur.clone(),
+            &cands,
+            eng.clone(),
+            crate::RPACK_FORMAT,
+            UpgradeLevel::Patch,
+        );
         assert_eq!(
             patch.selected.unwrap().version,
             SemVer::parse("1.2.4").unwrap()
         );
 
-        let minor = select_upgrade_candidate(cur, &cands, eng, 1, UpgradeLevel::Minor);
+        let minor = select_upgrade_candidate(
+            cur.clone(),
+            &cands,
+            eng.clone(),
+            crate::RPACK_FORMAT,
+            UpgradeLevel::Minor,
+        );
         assert_eq!(
             minor.selected.unwrap().version,
             SemVer::parse("1.3.0").unwrap()
         );
 
-        let major = select_upgrade_candidate(cur, &cands, eng, 1, UpgradeLevel::Major);
+        let major =
+            select_upgrade_candidate(cur, &cands, eng, crate::RPACK_FORMAT, UpgradeLevel::Major);
         assert_eq!(
             major.selected.unwrap().version,
             SemVer::parse("2.0.0").unwrap()

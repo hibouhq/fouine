@@ -3,6 +3,7 @@ kind: RuleSet
 rules:
   - kind: TaintRule
     id: H-CS-001
+    concern: security
     name: sql-injection
     languages: [csharp]
     cwe: [CWE-89]
@@ -13,6 +14,7 @@ rules:
     sanitizers: [sql-param, int-parse]
   - kind: TaintRule
     id: H-CS-002
+    concern: security
     name: command-injection
     languages: [csharp]
     cwe: [CWE-78]
@@ -23,6 +25,7 @@ rules:
     sanitizers: [cmd-allowlist, int-parse]
   - kind: TaintRule
     id: H-CS-003
+    concern: security
     name: path-traversal
     languages: [csharp]
     cwe: [CWE-22]
@@ -33,6 +36,7 @@ rules:
     sanitizers: [path-clean]
   - kind: TaintRule
     id: H-CS-004
+    concern: security
     name: ssrf
     languages: [csharp]
     cwe: [CWE-918]
@@ -43,6 +47,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-CS-005
+    concern: security
     name: unsafe-deserialization
     languages: [csharp]
     cwe: [CWE-502]
@@ -53,6 +58,7 @@ rules:
     sanitizers: []
   - kind: TaintRule
     id: H-CS-006
+    concern: security
     name: open-redirect
     languages: [csharp]
     cwe: [CWE-601]
@@ -63,6 +69,7 @@ rules:
     sanitizers: [url-allowlist, int-parse]
   - kind: TaintRule
     id: H-CS-007
+    concern: security
     name: reflected-xss
     languages: [csharp]
     cwe: [CWE-79]

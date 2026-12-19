@@ -27,6 +27,7 @@ fn is_zero_u16(v: &u16) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompiledSecretRule {
     pub id: String,
     pub name: String,
@@ -96,14 +97,16 @@ pub struct SecretScanOutput {
 
 impl SecretFinding {
     pub fn into_taint_finding(self) -> Finding {
+        let path = RepoPath::new(self.rel_path)
+            .unwrap_or_else(|_| RepoPath::new("<unknown>").expect("valid"));
         let mut out = Finding {
+            concern: fouine_taint::Concern::Security,
             rule_id: RuleId::new(self.rule_id),
             rule_name: self.rule_name,
             cwe_ids: vec![self.cwe_id],
             severity: self.severity,
             message: self.message,
-            path: RepoPath::new(self.rel_path)
-                .unwrap_or_else(|_| RepoPath::new("<unknown>").expect("valid")),
+            path: path.clone(),
             region: SpanRegion {
                 start_line: self.line_1based.max(1),
                 start_column: self.start_col_1based.max(1),
@@ -114,6 +117,11 @@ impl SecretFinding {
             flow_hash: None,
             code_flow: Vec::new(),
             suppression: self.suppression,
+            dependencies: Some(fouine_ir::FindingDependencies {
+                scope: fouine_ir::FindingDependencyKind::File,
+                scope_path: None,
+                files: vec![path],
+            }),
         };
         if out.region.end_column < out.region.start_column {
             out.region.end_column = out.region.start_column;
@@ -477,6 +485,20 @@ pub fn compile_fouine_secret_rules_namespaced(
             source: file_label.to_string(),
             message: "SecretRulePack must contain `rules: [...]`".into(),
         })?;
+    for node in std::iter::once(doc).chain(items) {
+        if node
+            .get("concern")
+            .is_some_and(|value| value.as_str() != Some("security"))
+            || node.get("concerns").is_some()
+            || node.pointer("/metadata/concern").is_some()
+        {
+            return Err(RuleCompileError {
+                code: DiagnosticCode::RuleUnsupportedOp,
+                source: file_label.into(),
+                message: "secret rules always have the security concern".into(),
+            });
+        }
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let raw_id = item
@@ -1274,10 +1296,7 @@ rules:
         assert_eq!(err.code, DiagnosticCode::RuleInvalidId);
 
         let embedded = crate::CompiledRulePack::embedded_default();
-        let (path, stanza) = embedded
-            .find_rule_yaml("H-SEC-002")
-            .expect("H-SEC-002 stanza");
-        assert!(path.contains("H-SEC-catalog.yaml"), "path={path}");
+        let stanza = embedded.rule_definition("H-SEC-002").unwrap();
         assert!(stanza.contains("H-SEC-002"));
         assert!(!stanza.contains("H-SEC-003"), "stanza={stanza}");
 

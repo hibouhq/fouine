@@ -1758,22 +1758,18 @@ fn gate7_audit_regressions_utf8_patterns_typed_metavar_prefilter_hcl_helm_and_be
 
 #[test]
 fn adr014_external_cross_file_taint_warm_cas_local_sanitizer_scoping_and_frpk_roundtrip() {
-    // 1. FRPK `.rpack` binary round-trip preserves all 32+ external YAML rules, models, and YAML sources!
+    // 1. FRPK `.rpack` binary round-trip preserves all 32+ external YAML rules, and models.
     let base = CompiledRulePack::embedded_default();
     assert!(
         base.rules.len() >= 32,
         "expected >= 32 external YAML rules in embedded default.rpack, got {}",
         base.rules.len()
     );
-    assert!(
-        base.yaml_sources().len() >= 15,
-        "embedded default.rpack must retain compressed canonical YAML sources"
-    );
     let rpack_bytes = base.to_bytes().unwrap();
     assert_eq!(&rpack_bytes[..4], b"FRPK");
     let decoded = CompiledRulePack::from_bytes(&rpack_bytes).unwrap();
     assert_eq!(base, decoded);
-    assert_eq!(base.yaml_sources(), decoded.yaml_sources());
+    assert_eq!(decoded.to_bytes().unwrap(), rpack_bytes);
 
     // 2. External user YAML pack adds a brand-new source in File A -> helper in File B -> sink in File C,
     //    detects the 3-file taint flow on cold scan, and reuses `.fpack` CAS summaries on warm scan!

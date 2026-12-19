@@ -206,6 +206,13 @@ fn validate_embedded_rules(
                 seen_ids.insert(id.to_string()),
                 "[E_RULE_DUPLICATE_ID] {rel}: duplicate rule ID `{id}`"
             );
+            assert!(
+                matches!(
+                    item.get("concern").and_then(|v| v.as_str()),
+                    Some("security" | "performance" | "reliability" | "maintainability")
+                ),
+                "{rel}: {id} needs an explicit primary concern"
+            );
             let domain = parse_hibou_domain(id).unwrap_or_else(|| {
                 panic!(
                     "[E_RULE_INVALID_ID] {rel}: official rule `{id}` must match `H-<DOMAIN>-<NNN>`"

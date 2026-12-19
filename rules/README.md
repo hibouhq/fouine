@@ -48,7 +48,10 @@ annotated verification fixtures.
    - Unique `(domain, name)` within a domain; reuse shared primary slugs across domains (`sql-injection`, `command-injection`, `path-traversal`, `ssrf`, `reflected-xss`, `open-redirect`, `template-injection`, `unsafe-deserialization`, `xxe`, `weak-hash`, `weak-cipher`, `tls-skip-verify`).
    - Both `RuleSet` and `SecretRulePack` rules carry a concise prose `message` field for SARIF and Hibou's `DESCRIPTION` column.
 
-3. **Mandatory MITRE CWE Mapping (`cwe` / `metadata.cwe`):**
+3. **Primary concern and CWE**
+   - Choose one top-level `concern` from 🛡️ `security`, 🔧 `reliability`, ⚡ `performance` or 🧹 `maintainability`. Secret detectors always use security. External rules without an explicit concern follow the security validation path.
+   - Omit CWE and security tags for other concerns. Add the rule to the [inventory](../docs/rule-inventory.md). A blank comparison means the mapping still needs review. Use `—` for that case.
+   - Add every graph rule to the [positive and safe matrix](../crates/fouine-arch-test/tests/iac_matrix.rs). Include incomplete inputs when the rule depends on graph completeness.
    - Every SAST and IaC security rule MUST declare one or more concrete Base/Variant CWEs (e.g., `cwe: [CWE-89]`, `cwe: [CWE-250]`). Abstract Pillar/View-only IDs and deprecated IDs fail compilation.
 
 4. **Rule Superseding Invariant:**
@@ -66,7 +69,6 @@ annotated verification fixtures.
 
 ## License
 
-Everything under `rules/` is licensed under the **Apache License, Version 2.0**
-([`LICENSE`](./LICENSE), `SPDX-License-Identifier: Apache-2.0`), so enterprises can
-freely bundle `fouine-rules` or compile internal `.fouine-models.yaml` files alongside it
-into `.rpack` artifacts with zero copyleft obligations.
+First-party rules use [Apache-2.0](LICENSE). The converted secret detector
+catalog uses `Apache-2.0 AND MIT`. Preserve the [third-party notices](../THIRD_PARTY_NOTICES.md)
+with distributed artifacts. External packs require their own provenance review.

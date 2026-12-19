@@ -1,5 +1,6 @@
 rules:
   - id: H-JAVA-011
+    concern: security
     name: weak-rsa-key
     languages: [java]
     severity: ERROR
@@ -12,6 +13,7 @@ rules:
           comparison: $BITS < 2048
       - focus-metavariable: $BITS
   - id: H-JAVA-012
+    concern: security
     name: weak-hash
     languages: [java]
     severity: ERROR
