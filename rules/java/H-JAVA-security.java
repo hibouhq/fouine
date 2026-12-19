@@ -80,6 +80,14 @@ public class SecurityFixture {
         GCMParameterSpec okGcm1 = new GCMParameterSpec(128, randIv);
         // ok: H-JAVA-027
         GCMParameterSpec okGcm2 = new GCMParameterSpec(128, loadIv());
+
+        // ruleid: H-JAVA-028
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", false);
+        // ok: H-JAVA-028
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+
+        // ruleid: H-JAVA-029
+        Runtime.getRuntime().exec(cmd);
     }
 
     private byte[] loadIv() { return new byte[12]; }

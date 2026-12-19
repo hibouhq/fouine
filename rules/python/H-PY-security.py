@@ -50,3 +50,20 @@ def test_cases(user_input, data, url, xml_path, app):
     os.chmod("/tmp/x", 0o777)
     # ok: H-PY-020
     os.chmod("/tmp/x", 0o600)
+
+    # ruleid: H-PY-021
+    ssl._create_unverified_context()
+    # ok: H-PY-021
+    ssl.create_default_context()
+
+    # ruleid: H-PY-022
+    random.randint(1, 100)
+    # ok: H-PY-022
+    secrets.randbelow(100)
+
+    # ruleid: H-PY-023
+    jwt.decode(data, verify=False)
+    # ruleid: H-PY-023
+    jwt.decode(data, options={"verify_signature": False})
+    # ok: H-PY-023
+    jwt.decode(data, key="k", algorithms=["HS256"])

@@ -120,3 +120,33 @@ rules:
     metadata:
       cwe: CWE-79
     pattern: "$EL.innerHTML = `...${$X}...`"
+  - id: H-TS-023
+    concern: security
+    name: weak-random
+    languages: [ts]
+    severity: WARNING
+    message: Math.random() is predictable and unsuitable for security tokens or secrets (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern: Math.random()
+  - id: H-TS-024
+    concern: security
+    name: vm-code-injection
+    languages: [ts]
+    severity: ERROR
+    message: Node.js vm execution can break sandbox isolation and execute arbitrary code (CWE-95).
+    metadata:
+      cwe: CWE-95
+    pattern-either:
+      - pattern: vm.runInNewContext(...)
+      - pattern: vm.runInThisContext(...)
+      - pattern: vm.runInContext(...)
+  - id: H-TS-025
+    concern: security
+    name: postmessage-wildcard-origin
+    languages: [ts]
+    severity: WARNING
+    message: postMessage uses wildcard targetOrigin "*" exposing messages to any frame (CWE-345).
+    metadata:
+      cwe: CWE-345
+    pattern: $W.postMessage($MSG, "*")

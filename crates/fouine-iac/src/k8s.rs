@@ -207,11 +207,17 @@ fn extract_k8s_resource(
                 target_namespace: namespace.clone(),
                 relation: "uses_service_account".into(),
             });
-            let automount = ps
+            let explicit_automount = ps
                 .get("automountServiceAccountToken")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .and_then(|v| v.as_bool());
+            let automount = explicit_automount.unwrap_or(true);
             attributes.insert("automountServiceAccountToken".into(), automount.to_string());
+            if explicit_automount == Some(true) {
+                attributes.insert(
+                    "automountServiceAccountToken_explicit".into(),
+                    "true".into(),
+                );
+            }
 
             let host_network = ps
                 .get("hostNetwork")
@@ -402,6 +408,17 @@ fn extract_k8s_resource(
                         if let Some(st) = seccomp_type {
                             c_attrs.insert("seccompProfile".into(), st.to_string());
                         }
+                        let has_host_port = container
+                            .get("ports")
+                            .and_then(Value::as_array)
+                            .is_some_and(|ports| {
+                                ports.iter().any(|p| {
+                                    p.get("hostPort")
+                                        .and_then(Value::as_u64)
+                                        .is_some_and(|n| n > 0)
+                                })
+                            });
+                        c_attrs.insert("has_host_port".into(), has_host_port.to_string());
                         // Pod Security Standards baseline & restricted evaluation (`ADR-021`).
                         let is_windows = pod_os.is_some_and(|o| o.eq_ignore_ascii_case("windows"));
                         let baseline_cap_bad = caps_add.iter().any(|c| {

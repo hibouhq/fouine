@@ -200,3 +200,45 @@ rules:
         - attr: missing_network_policy
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-K8S-015
+    concern: security
+    name: container-unconfined-seccomp
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "Container `{name}` disables seccomp filtering with seccompProfile.type=Unconfined (CWE-250)."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: seccompProfile
+          op: eq
+          value: "Unconfined"
+  - kind: GraphRule
+    id: H-K8S-016
+    concern: security
+    name: pod-automount-service-account-token
+    languages: [kubernetes, helm]
+    cwe: [CWE-250]
+    severity: WARNING
+    message: "Workload `{kind}/{name}` explicitly enables automountServiceAccountToken: true (CWE-250)."
+    match:
+      kinds: [Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod]
+      where:
+        - attr: automountServiceAccountToken_explicit
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-017
+    concern: security
+    name: container-host-port
+    languages: [kubernetes, helm]
+    cwe: [CWE-284]
+    severity: WARNING
+    message: "Container `{name}` binds directly to a node hostPort (CWE-284)."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: has_host_port
+          op: eq
+          value: "true"

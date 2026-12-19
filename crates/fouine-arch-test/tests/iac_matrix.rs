@@ -388,11 +388,89 @@ fn pairs() -> Vec<(String, Files, Files)> {
         "H-SH-010".into(),
         one(
             ".github/workflows/ci.yml",
-            "name: ci\non: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
+            "name: ci\non: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
         ),
         one(
             ".github/workflows/ci.yml",
-            "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
+            "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-011".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\npermissions: write-all\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-012".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-013".into(),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  only:\n    - main\n  script:\n    - echo ok\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  rules:\n    - if: $CI_COMMIT_BRANCH\n  script:\n    - echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-K8S-015".into(),
+        one(
+            "pod.yaml",
+            pod(
+                "securityContext:\n    seccompProfile:\n      type: Unconfined",
+                "image: app:1",
+            ),
+        ),
+        one(
+            "pod.yaml",
+            pod(
+                "securityContext:\n    seccompProfile:\n      type: RuntimeDefault",
+                "image: app:1",
+            ),
+        ),
+    ));
+    cases.push((
+        "H-K8S-016".into(),
+        one(
+            "pod.yaml",
+            pod("automountServiceAccountToken: true", "image: app:1"),
+        ),
+        one(
+            "pod.yaml",
+            pod("automountServiceAccountToken: false", "image: app:1"),
+        ),
+    ));
+    cases.push((
+        "H-K8S-017".into(),
+        one(
+            "pod.yaml",
+            pod(
+                "restartPolicy: Always",
+                "image: app:1\n      ports:\n        - containerPort: 8080\n          hostPort: 8080",
+            ),
+        ),
+        one(
+            "pod.yaml",
+            pod(
+                "restartPolicy: Always",
+                "image: app:1\n      ports:\n        - containerPort: 8080",
+            ),
         ),
     ));
     cases

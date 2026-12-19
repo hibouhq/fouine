@@ -58,5 +58,16 @@ export function testCases(code: string, tok: string, html: string) {
   // ok: H-TS-022
   el.innerHTML = `<p>static</p>`;
 
-  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts };
+  // ruleid: H-TS-023
+  const r = Math.random();
+
+  // ruleid: H-TS-024
+  vm.runInNewContext(code);
+
+  // ruleid: H-TS-025
+  window.postMessage(code, "*");
+  // ok: H-TS-025
+  window.postMessage(code, "https://example.com");
+
+  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r };
 }

@@ -50,6 +50,9 @@ imported IDs against the same normalization used during import.
 | H-K8S-012 | [pod-bound-to-secret-reader-role](../rules/iac/H-K8S-kubernetes.yaml) | security | KICS [`b7bca5c4-1dab-4c2c-8cbe-3050b9d59b14`](https://docs.kics.io/latest/queries/kubernetes-queries/b7bca5c4-1dab-4c2c-8cbe-3050b9d59b14/) | Fouine joins workload, subject, binding and role. A role alone is insufficient. |
 | H-K8S-013 | [rbac-pod-exec-grant](../rules/iac/H-K8S-kubernetes.yaml) | security | Checkov [`CKV2_K8S_2`](https://www.checkov.io/5.Policy%20Index/kubernetes.html) · KICS [`c589f42c-7924-4871-aee2-1cede9bc7cbc`](https://docs.kics.io/latest/queries/kubernetes-queries/c589f42c-7924-4871-aee2-1cede9bc7cbc/) | Subresource and verb scope varies. |
 | H-K8S-014 | [workload-missing-network-policy](../rules/iac/H-K8S-kubernetes.yaml) | security | Checkov [`CKV2_K8S_6`](https://www.checkov.io/5.Policy%20Index/kubernetes.html) | Partial graph and selector support. No proof of enforcement. |
+| H-K8S-015 | [container-unconfined-seccomp](../rules/iac/H-K8S-kubernetes.yaml) | security | — | Explicit seccompProfile.type=Unconfined. |
+| H-K8S-016 | [pod-automount-service-account-token](../rules/iac/H-K8S-kubernetes.yaml) | security | — | Explicit automountServiceAccountToken: true. |
+| H-K8S-017 | [container-host-port](../rules/iac/H-K8S-kubernetes.yaml) | security | — | Container port with hostPort > 0. |
 
 ## Terraform
 
@@ -82,6 +85,7 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-CPP-003 | [path-traversal](../rules/cpp/H-CPP-taint.yaml) | security | — |
 | H-CPP-004 | [buffer-overflow](../rules/cpp/H-CPP-taint.yaml) | security | — |
 | H-CPP-005 | [double-free](../rules/cpp/H-CPP-security.yaml) | security | — |
+| H-CPP-006 | [unsafe-gets-strcpy](../rules/cpp/H-CPP-security.yaml) | security | — |
 | H-CS-001 | [sql-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-002 | [command-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-003 | [path-traversal](../rules/csharp/H-CS-taint.yaml) | security | — |
@@ -109,6 +113,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-GO-018 | [syscall-exec](../rules/go/H-GO-security.yaml) | security | — |
 | H-GO-019 | [cgi-serve](../rules/go/H-GO-security.yaml) | security | — |
 | H-GO-020 | [http-plaintext-serve](../rules/go/H-GO-security.yaml) | security | — |
+| H-GO-021 | [weak-random](../rules/go/H-GO-security.yaml) | security | — |
+| H-GO-022 | [html-template-unescaped](../rules/go/H-GO-security.yaml) | security | — |
+| H-GO-023 | [hardcoded-bind-all-interfaces](../rules/go/H-GO-security.yaml) | security | — |
 | H-JAVA-001 | [sql-injection](../rules/java/H-JAVA-001-jdbc-sqli.yaml) | security | — |
 | H-JAVA-002 | [command-injection](../rules/java/H-JAVA-taint.yaml) | security | — |
 | H-JAVA-003 | [path-traversal](../rules/java/H-JAVA-taint.yaml) | security | — |
@@ -136,6 +143,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-JAVA-025 | [trust-manager-skip-verify](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-026 | [ldap-object-deserialization](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-027 | [gcm-static-iv](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-028 | [xxe-disallow-doctype-false](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-029 | [runtime-exec-string](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-KT-001 | [sql-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-002 | [command-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-003 | [path-traversal](../rules/kotlin/H-KT-taint.yaml) | security | — |
@@ -169,6 +178,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-PY-018 | [unsafe-xml-parse](../rules/python/H-PY-security.yaml) | security | — |
 | H-PY-019 | [flask-debug-true](../rules/python/H-PY-security.yaml) | security | Bandit [`B201`](https://bandit.readthedocs.io/en/latest/plugins/index.html) |
 | H-PY-020 | [os-chmod-777](../rules/python/H-PY-security.yaml) | security | — |
+| H-PY-021 | [ssl-unverified-context](../rules/python/H-PY-security.yaml) | security | — |
+| H-PY-022 | [weak-random](../rules/python/H-PY-security.yaml) | security | — |
+| H-PY-023 | [jwt-unverified](../rules/python/H-PY-security.yaml) | security | — |
 | H-RB-001 | [code-injection](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-002 | [unsafe-yaml-load](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-003 | [marshal-unsafe-load](../rules/ruby/H-RB-security.yaml) | security | — |
@@ -188,6 +200,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-RUST-013 | [jwt-unverified](../rules/rust/H-RUST-security.yaml) | security | — |
 | H-RUST-014 | [world-writable-permissions](../rules/rust/H-RUST-security.yaml) | security | — |
 | H-RUST-015 | [predictable-temp-path](../rules/rust/H-RUST-security.yaml) | security | — |
+| H-RUST-016 | [unsafe-set-len](../rules/rust/H-RUST-security.yaml) | reliability | — |
+| H-RUST-017 | [mutex-lock-unwrap](../rules/rust/H-RUST-security.yaml) | reliability | — |
 | H-SH-001 | [dynamic-eval-execution](../rules/shell/H-SH-security.yaml) | security | — |
 | H-SH-002 | [host-input-command-injection](../rules/shell/H-SH-security.yaml) | security | — |
 | H-SH-003 | [undefined-or-out-of-scope-variable](../rules/shell/H-SH-security.yaml) | reliability | — |
@@ -198,6 +212,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-SH-008 | [wget-insecure-tls](../rules/shell/H-SH-security.yaml) | security | — |
 | H-SH-009 | [predictable-temp-file](../rules/shell/H-SH-security.yaml) | security | — |
 | H-SH-010 | [gha-pull-request-target-checkout](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-011 | [gha-write-all-permissions](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-012 | [gha-unpinned-action](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-013 | [gitlab-deprecated-only-except](../rules/shell/H-SH-security.yaml) | maintainability | — |
 | H-TS-001 | [sql-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-002 | [command-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-003 | [reflected-xss](../rules/ts/H-TS-taint.yaml) | security | — |
@@ -220,6 +237,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-TS-020 | [cors-wildcard](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-021 | [cookie-insecure](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-022 | [dom-innerhtml-template](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-023 | [weak-random](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-024 | [vm-code-injection](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-025 | [postmessage-wildcard-origin](../rules/ts/H-TS-security.yaml) | security | — |
 
 ## Secret detectors
 

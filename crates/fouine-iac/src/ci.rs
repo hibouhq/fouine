@@ -607,6 +607,17 @@ fn check_polyglot_host_env_taint(
     }
 }
 
+fn is_unpinned_gha_action(uses: &str) -> bool {
+    let trimmed = uses.trim();
+    if trimmed.is_empty() || trimmed.starts_with("./") || trimmed.starts_with("docker://") {
+        return false;
+    }
+    let Some((_, ref_str)) = trimmed.rsplit_once('@') else {
+        return true;
+    };
+    !(ref_str.len() == 40 && ref_str.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub fn is_github_actions_path(path: &RepoPath) -> bool {
     let s = path.as_str();
     let in_workflows = s.starts_with(".github/workflows/") || s.contains("/.github/workflows/");
@@ -858,12 +869,16 @@ pub fn analyze_github_actions_with_snippets(
             let mut uses_cache = false;
             let mut checks_out_pr_head = false;
             let mut runs_script_after_checkout = false;
+            let mut has_unpinned_action = false;
             let mut job_github_env_exports: DetSet<String> = DetSet::new();
             let mut job_dynamic_github_env = false;
 
             if let Some(steps) = job_val.get("steps").and_then(Value::as_array) {
                 for step in steps {
                     if let Some(uses) = step.get("uses").and_then(Value::as_str) {
+                        if is_unpinned_gha_action(uses) {
+                            has_unpinned_action = true;
+                        }
                         if uses.contains("actions/cache") {
                             uses_cache = true;
                         }
@@ -1065,6 +1080,10 @@ pub fn analyze_github_actions_with_snippets(
             job_attrs.insert(
                 "runs_script_after_checkout".to_string(),
                 runs_script_after_checkout.to_string(),
+            );
+            job_attrs.insert(
+                "has_unpinned_action".to_string(),
+                has_unpinned_action.to_string(),
             );
             job_attrs.insert(
                 "has_curl_pipe_shell".to_string(),

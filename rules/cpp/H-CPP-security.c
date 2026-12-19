@@ -26,3 +26,14 @@ void safe_early_return(char *buf) {
     return;
     free(buf);
 }
+
+void unsafe_string_copy(char *dst, const char *src) {
+    // ruleid: H-CPP-006
+    strcpy(dst, src);
+    // ruleid: H-CPP-006
+    gets(dst);
+    // ruleid: H-CPP-006
+    sprintf(dst, "%s", src);
+    // ok: H-CPP-006
+    snprintf(dst, 16, "%s", src);
+}

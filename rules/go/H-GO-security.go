@@ -64,4 +64,17 @@ func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) 
 
 	// ruleid: H-GO-020
 	_ = http.ListenAndServe(":8080", nil)
+
+	// ruleid: H-GO-021
+	_ = rand.Intn(100)
+	// ok: H-GO-021
+	_, _ = rand.Read(make([]byte, 16))
+
+	// ruleid: H-GO-022
+	_ = template.HTML("<b>hi</b>")
+
+	// ruleid: H-GO-023
+	_, _ = net.Listen("tcp", "0.0.0.0:8080")
+	// ok: H-GO-023
+	_, _ = net.Listen("tcp", "127.0.0.1:8080")
 }

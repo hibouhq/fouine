@@ -139,3 +139,44 @@ rules:
         - attr: runs_script_after_checkout
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-SH-011
+    concern: security
+    name: gha-write-all-permissions
+    languages: [shell, kubernetes]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "GitHub Actions job `{name}` uses overly broad write permissions instead of least privilege (CWE-250)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: write_all_permissions
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-SH-012
+    concern: security
+    name: gha-unpinned-action
+    languages: [shell, kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "GitHub Actions job `{name}` references a third-party action without a full 40-character commit SHA pin (CWE-829)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: has_unpinned_action
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-SH-013
+    concern: maintainability
+    name: gitlab-deprecated-only-except
+    languages: [shell, kubernetes]
+    severity: WARNING
+    message: "GitLab CI job `{name}` uses deprecated only/except keywords instead of rules."
+    match:
+      kinds: [GitLabCiJob]
+      where:
+        - attr: deprecated_syntax
+          op: eq
+          value: "true"

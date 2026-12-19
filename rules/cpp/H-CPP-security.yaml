@@ -30,3 +30,15 @@ rules:
           goto $LBL;
           ...
           free($PTR);
+  - id: H-CPP-006
+    concern: security
+    name: unsafe-gets-strcpy
+    languages: [c, cpp]
+    severity: ERROR
+    message: Unbounded C string/input function (gets/strcpy/sprintf) risks buffer overflow (CWE-120).
+    metadata:
+      cwe: CWE-120
+    pattern-either:
+      - pattern: gets($BUF)
+      - pattern: strcpy($DST, $SRC)
+      - pattern: sprintf($DST, ...)

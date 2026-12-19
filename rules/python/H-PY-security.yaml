@@ -112,3 +112,35 @@ rules:
     metadata:
       cwe: CWE-732
     pattern: os.chmod($P, 0o777)
+  - id: H-PY-021
+    concern: security
+    name: ssl-unverified-context
+    languages: [python]
+    severity: ERROR
+    message: ssl._create_unverified_context() disables TLS certificate verification (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: ssl._create_unverified_context()
+  - id: H-PY-022
+    concern: security
+    name: weak-random
+    languages: [python]
+    severity: WARNING
+    message: Predictable pseudo-random generator in random module used instead of secrets (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern-either:
+      - pattern: random.random()
+      - pattern: random.randint($A, $B)
+      - pattern: random.choice($X)
+  - id: H-PY-023
+    concern: security
+    name: jwt-unverified
+    languages: [python]
+    severity: ERROR
+    message: JWT decoded with signature verification disabled (CWE-347).
+    metadata:
+      cwe: CWE-347
+    pattern-either:
+      - pattern: jwt.decode(..., verify=False)
+      - pattern: 'jwt.decode(..., options={"verify_signature": False})'

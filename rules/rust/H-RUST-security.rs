@@ -33,4 +33,12 @@ pub fn test_cases(builder: reqwest::ClientBuilder, validation: &mut Validation, 
     let _ = Permissions::from_mode(0o777);
     // ok: H-RUST-014
     let _ = Permissions::from_mode(0o600);
+
+    // ruleid: H-RUST-016
+    unsafe { vec.set_len(10) };
+
+    // ruleid: H-RUST-017
+    let _g = mu.lock().unwrap();
+    // ok: H-RUST-017
+    let _g2 = mu.lock();
 }

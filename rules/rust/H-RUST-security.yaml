@@ -93,3 +93,17 @@ rules:
     metadata:
       cwe: CWE-377
     pattern: File::create("/tmp/...")
+  - id: H-RUST-016
+    concern: reliability
+    name: unsafe-set-len
+    languages: [rust]
+    severity: WARNING
+    message: Calling set_len() directly can expose uninitialized memory if invariants are not upheld.
+    pattern: $V.set_len(...)
+  - id: H-RUST-017
+    concern: reliability
+    name: mutex-lock-unwrap
+    languages: [rust]
+    severity: WARNING
+    message: Unwrapping a Mutex lock panics if a prior holder panicked while holding the lock.
+    pattern: $M.lock().unwrap()

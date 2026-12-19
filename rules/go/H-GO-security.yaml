@@ -127,3 +127,37 @@ rules:
     metadata:
       cwe: CWE-400
     pattern: http.ListenAndServe($ADDR, $H)
+  - id: H-GO-021
+    concern: security
+    name: weak-random
+    languages: [go]
+    severity: WARNING
+    message: Non-cryptographic math/rand generator used instead of crypto/rand (CWE-330).
+    metadata:
+      cwe: CWE-330
+    pattern-either:
+      - pattern: rand.Int()
+      - pattern: rand.Intn($N)
+      - pattern: rand.Int63()
+      - pattern: rand.Float64()
+  - id: H-GO-022
+    concern: security
+    name: html-template-unescaped
+    languages: [go]
+    severity: WARNING
+    message: html/template bypass type (HTML/JS/URL) disables contextual auto-escaping and can cause XSS (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern-either:
+      - pattern: template.HTML($X)
+      - pattern: template.JS($X)
+      - pattern: template.URL($X)
+  - id: H-GO-023
+    concern: security
+    name: hardcoded-bind-all-interfaces
+    languages: [go]
+    severity: NOTE
+    message: Network listener explicitly binds to 0.0.0.0 on all interfaces (CWE-668).
+    metadata:
+      cwe: CWE-668
+    pattern: 'net.Listen($PROTO, "=~/^0\.0\.0\.0:/")'
