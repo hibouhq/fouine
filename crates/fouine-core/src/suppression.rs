@@ -340,6 +340,90 @@ fn strip_migration_alias_prefix(body: &str) -> Option<(bool, &str)> {
     None
 }
 
+/// Returns an `H-META-001` notice message when a suppression justification is missing,
+/// empty, too short (< 4 alphanumeric characters), or boilerplate placeholder text
+/// (for example the literal `reason` inserted by an LSP quick-fix snippet).
+pub fn invalid_justification_message(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+        return Some(
+            "H-META-001: suppression directive missing mandatory justification after '--'",
+        );
+    }
+
+    let stripped = trimmed.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '.'
+                    | '_'
+                    | '-'
+                    | '?'
+                    | '!'
+                    | ':'
+                    | '*'
+                    | '`'
+            )
+    });
+    let alnum_count = stripped.chars().filter(|c| c.is_alphanumeric()).count();
+    let norm = stripped
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let is_placeholder = matches!(
+        norm.as_str(),
+        "reason"
+            | "reasons"
+            | "justification"
+            | "why this is safe"
+            | "explain"
+            | "explain why"
+            | "explanation"
+            | "add reason"
+            | "enter reason"
+            | "insert reason"
+            | "your reason"
+            | "your reason here"
+            | "reason here"
+            | "put reason"
+            | "put reason here"
+            | "placeholder"
+            | "todo"
+            | "fixme"
+            | "hack"
+            | "none"
+            | "null"
+            | "ignore"
+            | "ignored"
+            | "suppress"
+            | "suppressed"
+            | "skip"
+            | "skipped"
+            | "false positive"
+            | "safe"
+            | "fine"
+            | "trust me"
+    );
+
+    if alnum_count < 4 || is_placeholder {
+        return Some(
+            "H-META-001: suppression directive requires a specific justification after '--', not a placeholder",
+        );
+    }
+    None
+}
+
 fn parse_native_directive(
     line_no: u32,
     target_line: u32,
@@ -417,11 +501,10 @@ fn parse_native_directive(
         return;
     }
 
-    if justification.is_empty() {
+    if let Some(msg) = invalid_justification_message(justification) {
         outcome.invalid_notices.push(InvalidSuppressionNotice {
             line: line_no,
-            message: "H-META-001: suppression directive missing mandatory justification after '--'"
-                .into(),
+            message: msg.into(),
         });
         if policy == SuppressionPolicy::RequireJustification {
             return;
@@ -593,5 +676,62 @@ fn keep<'a>(x: &'a str) { // #nosec H-RUST-001 -- validated constant query
         );
         assert_eq!(out.records.len(), 1);
         assert_eq!(out.records[0].rule_ids, vec![RuleId::new("H-RUST-001")]);
+    }
+
+    #[test]
+    fn rejects_placeholder_and_boilerplate_justifications() {
+        let bad = "\
+// #nosec H-GO-003 -- reason
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- <reason>
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- [reason]
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- justification
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- why this is safe
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- TODO
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- FIXME
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- n/a
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- ok
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- ...
+defer func() { _ = os.RemoveAll(slot) }()
+";
+        let out_bad = extract_suppressions(bad, None, SuppressionPolicy::RequireJustification);
+        assert!(
+            out_bad.records.is_empty(),
+            "placeholder justifications must never suppress: {:?}",
+            out_bad.records
+        );
+        assert_eq!(out_bad.invalid_notices.len(), 10);
+        assert!(
+            out_bad
+                .invalid_notices
+                .iter()
+                .all(|n| n.message.starts_with("H-META-001:"))
+        );
+
+        let good = "\
+// #nosec H-GO-003 -- best-effort temp cleanup
+defer func() { _ = os.RemoveAll(slot) }()
+// #nosec H-GO-003 -- bad id
+run()
+// #nosec H-GO-003 -- cli arg
+run2()
+// #nosec H-GO-003 -- fixed binary
+run3()
+";
+        let out_good = extract_suppressions(good, None, SuppressionPolicy::RequireJustification);
+        assert!(
+            out_good.invalid_notices.is_empty(),
+            "real short justifications must pass: {:?}",
+            out_good.invalid_notices
+        );
+        assert_eq!(out_good.records.len(), 4);
     }
 }

@@ -1435,6 +1435,28 @@ fn span_to_lsp_range(
     let start_line_0 = region.start_line.saturating_sub(1);
     let end_line_0 = region.end_line.saturating_sub(1);
     let src = buffers.get(path).map(String::as_str);
+    if region.start_line == region.end_line
+        && region.start_column == 1
+        && region.end_column == 1
+        && let Some(line) = src.and_then(|s| line_at_0based(s, start_line_0))
+    {
+        let trimmed_end = line.trim_end();
+        if !trimmed_end.trim().is_empty() {
+            let lead_bytes = line.len() - line.trim_start().len();
+            let start_char = byte_col_to_utf16(line, (lead_bytes + 1) as u32);
+            let end_char = byte_col_to_utf16(line, (trimmed_end.len() + 1) as u32);
+            return LspRange {
+                start: LspPosition {
+                    line: start_line_0,
+                    character: start_char,
+                },
+                end: LspPosition {
+                    line: end_line_0,
+                    character: end_char,
+                },
+            };
+        }
+    }
     let start_char = src
         .and_then(|s| line_at_0based(s, start_line_0))
         .map(|l| byte_col_to_utf16(l, region.start_column))
@@ -1973,6 +1995,9 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                                 continue;
                             }
                             if let Some(code) = d.get("code").and_then(|c| c.as_str()) {
+                                if code == "H-META-001" {
+                                    continue;
+                                }
                                 let line = d
                                     .get("range")
                                     .and_then(|r| r.get("start"))
@@ -2199,7 +2224,7 @@ fn unit_buf_digest(text: &str, pack: &CompiledRulePack) -> ContentDigest {
 
 fn unit_cas_key(path: &RepoPath, text: &str, pack: &CompiledRulePack) -> ContentDigest {
     ContentDigest::hash(
-        "fouine.lsp-cas-unit.v12",
+        "fouine.lsp-cas-unit.v13",
         &[
             path.as_str().as_bytes(),
             text.as_bytes(),
@@ -3037,6 +3062,39 @@ func RunShell(script string) ([]byte, error) {
                 .count(),
             1,
             "dual [c, cpp] pattern-regex rule on .h header must fire once cleanly: {h_diags:?}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_placeholder_reason_keeps_finding_open_and_emits_h_meta_001() {
+        let mut lsp = LspServerState::new("file:///ws", None);
+        lsp.pack = CompiledRulePack::embedded_default();
+        let path = RepoPath::new("internal/server/cleanup.go").unwrap();
+
+        let with_placeholder = "package server\n\nimport \"os\"\n\nfunc f() {\n\tslot := os.Getenv(\"SLOT\")\n\t// #nosec H-GO-003 -- reason\n\tdefer func() { _ = os.RemoveAll(slot) }()\n}\n";
+        let diags = lsp.did_open_or_change(path.clone(), with_placeholder.into());
+        let meta = diags
+            .iter()
+            .find(|d| d.code == "H-META-001")
+            .expect("placeholder `-- reason` must emit H-META-001");
+        assert_eq!(meta.range.start.line, 6);
+        assert_eq!(meta.range.start.character, 1, "skip leading tab");
+        assert_eq!(meta.range.end.line, 6);
+        assert!(meta.range.end.character > meta.range.start.character);
+        assert!(
+            diags.iter().any(|d| d.code == "H-GO-003"),
+            "placeholder `-- reason` must NOT suppress H-GO-003: {diags:?}"
+        );
+
+        let with_real_reason = "package server\n\nimport \"os\"\n\nfunc f() {\n\tslot := os.Getenv(\"SLOT\")\n\t// #nosec H-GO-003 -- best-effort temp dir cleanup\n\tdefer func() { _ = os.RemoveAll(slot) }()\n}\n";
+        let resolved = lsp.did_open_or_change(path, with_real_reason.into());
+        assert!(
+            !resolved.iter().any(|d| d.code == "H-META-001"),
+            "real justification must clear H-META-001: {resolved:?}"
+        );
+        assert!(
+            !resolved.iter().any(|d| d.code == "H-GO-003"),
+            "real justification must suppress H-GO-003: {resolved:?}"
         );
     }
 }
