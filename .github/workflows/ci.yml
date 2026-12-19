@@ -57,3 +57,16 @@ jobs:
             run: |
               ./target/debug/fouine rules compile ./rules -o target/fouine-rules.rpack
               ./target/debug/fouine rules verify ./rules
+
+      - name: Check release verification and rollback harness
+        run: |
+          cargo check --locked -p fouine-cli
+          cargo test --locked -p fouine-cli --features sigstore --bin fouine
+          python3 -B -m unittest discover -s scripts -p 'test_*.py'
+          python3 -B -m unittest discover -s scripts/bench -p 'test_*.py'
+          timeout 90 python3 -B scripts/bench/capacity.py --binary target/debug/fouine --counts 10 --runs 2 --files 4
+
+      - name: Audit dependency advisories, licenses, bans and sources
+        run: |
+          git clone --depth 1 --quiet https://github.com/rustsec/advisory-db.git "$RUNNER_TEMP/advisory-db"
+          python3 -B scripts/check_supply_chain.py --advisory-db "$RUNNER_TEMP/advisory-db"

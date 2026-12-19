@@ -650,6 +650,29 @@ impl OciRulepackClient {
         verifying_key: Option<&VerifyingKey>,
         cache: &RulepackBlobCache,
     ) -> Result<PulledRpack, CacheError> {
+        self.pull_rpack_verified(
+            base_url,
+            repository,
+            tag_or_digest,
+            expected_sha256,
+            verifying_key,
+            cache,
+            None,
+        )
+    }
+
+    /// Enforce a separately authenticated runtime digest before downloading or caching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pull_rpack_verified(
+        &self,
+        base_url: &str,
+        repository: &str,
+        tag_or_digest: &str,
+        expected_sha256: Option<&str>,
+        verifying_key: Option<&VerifyingKey>,
+        cache: &RulepackBlobCache,
+        signed_runtime: Option<&str>,
+    ) -> Result<PulledRpack, CacheError> {
         let base = base_url.trim_end_matches('/');
         let manifest_ref = match expected_sha256 {
             Some(sha) if tag_or_digest.is_empty() => format!("sha256:{sha}"),
@@ -691,6 +714,11 @@ impl OciRulepackClient {
             }
         }
 
+        if signed_runtime.is_some_and(|expected| {
+            expected.len() != 64 || !expected.eq_ignore_ascii_case(&layer_sha)
+        }) {
+            return Err(CacheError::PackDigestMismatch);
+        }
         let blob_url = format!("{base}/v2/{repository}/blobs/sha256:{layer_sha}");
         let mut resp = self.oci_get(&blob_url, None)?;
         let mut rpack_bytes = Vec::new();
@@ -1783,6 +1811,18 @@ mod tests {
         let cache_dir =
             std::env::temp_dir().join(format!("fouine-oci-test-{}", std::process::id()));
         let cache = RulepackBlobCache::new(&cache_dir);
+        assert!(matches!(
+            client.pull_rpack_verified(
+                &base,
+                "acme/rules",
+                "1.2.3",
+                Some(&m_sha),
+                Some(&vk),
+                &cache,
+                Some(&"0".repeat(64))
+            ),
+            Err(CacheError::PackDigestMismatch)
+        ));
         let pulled = client
             .pull_rpack(
                 &base,

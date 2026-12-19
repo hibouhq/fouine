@@ -44,8 +44,8 @@ jobs:
           mkdir -p release-artifacts
           cp THIRD_PARTY_NOTICES.md release-artifacts/
           cp rules/LICENSE release-artifacts/RULES_LICENSE
-          cargo run --locked --release -p fouine-cli -- rules verify ./rules
-          cargo run --locked --release -p fouine-cli -- rules compile ./rules \
+          cargo run --locked --release --features sigstore -p fouine-cli -- rules verify ./rules
+          cargo run --locked --release --features sigstore -p fouine-cli -- rules compile ./rules \
             --bundle-version "$VERSION" \
             -o "release-artifacts/fouine-default-${VERSION}.rpack"
           # Bind the isolated fixtures to the runtime via keyless signed checksums.
@@ -81,6 +81,30 @@ jobs:
                 fi
                 sleep $((attempt * 5))
               done
+
+      - name: Require offline verification before official publication
+        if: github.repository == 'hibouhq/fouine'
+        run: |
+          VERSION="${GITHUB_REF_NAME#rules/v}"
+          mkdir -p "$RUNNER_TEMP/proofs/$VERSION"
+          cp release-artifacts/SHA256SUMS{,.sigstore.json} "$RUNNER_TEMP/proofs/$VERSION/"
+          target/release/fouine rules verify-release "release-artifacts/fouine-default-$VERSION.rpack" \
+            --version "$VERSION" --sigstore-dir "$RUNNER_TEMP/proofs"
+
+          (cd release-artifacts && sha256sum --strict -c SHA256SUMS)
+          # Exercise the actual production signature under a different workflow tag.
+          wrong="0.0.0-wrong-tag.$GITHUB_RUN_ID"
+          mkdir "$RUNNER_TEMP/proofs/$wrong"
+          cp release-artifacts/SHA256SUMS{,.sigstore.json} "$RUNNER_TEMP/proofs/$wrong/"
+          if target/release/fouine rules verify-release "release-artifacts/fouine-default-$VERSION.rpack" \
+            --version "$wrong" --sigstore-dir "$RUNNER_TEMP/proofs"; then
+            exit 1
+          fi
+          printf '\n' >> "$RUNNER_TEMP/proofs/$VERSION/SHA256SUMS"
+          if target/release/fouine rules verify-release "release-artifacts/fouine-default-$VERSION.rpack" \
+            --version "$VERSION" --sigstore-dir "$RUNNER_TEMP/proofs"; then
+            exit 1
+          fi
 
       - name: Push SemVer OCI rulepack & :index to GHCR (`ADR-014 §4.1`)
         if: github.repository_owner == 'hibouhq' || vars.FOUINE_SIGNED_RULEPACK_PUBLICATION != 'true'

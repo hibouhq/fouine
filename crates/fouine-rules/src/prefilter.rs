@@ -364,8 +364,12 @@ impl PrefilterIndex {
         let automaton = if atoms.is_empty() {
             None
         } else {
+            let mut builder = AhoCorasick::builder();
+            if atoms.len() >= 4_096 {
+                builder.kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA));
+            }
             Some(
-                AhoCorasick::builder()
+                builder
                     .build(&atoms)
                     .expect("Aho-Corasick prefilter compiles"),
             )
@@ -405,5 +409,134 @@ impl PrefilterIndex {
             }
         }
         active
+    }
+}
+
+/// Compact, zero-clone per-language prefilter returning `usize` indices into
+/// `CompiledRulePack::rules` instead of cloning `RuleId` strings or `PatternExpr` trees.
+/// Uses an inverted atom -> rule-index list so per-file candidate evaluation scales with
+/// matched atoms instead of linearly scanning all 20k rules.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedPrefilter {
+    automaton: Option<AhoCorasick>,
+    atom_count: usize,
+    always_active: Vec<usize>,
+    gated_rules: Vec<(usize, CompiledFormula)>,
+    atom_to_gated: Vec<Vec<usize>>,
+}
+
+impl IndexedPrefilter {
+    pub(crate) fn compile_borrowed<'a>(
+        rules: impl IntoIterator<Item = (usize, Option<&'a PatternExpr>)>,
+    ) -> Self {
+        let mut atom_set = DetSet::new();
+        let mut formulas: Vec<(usize, LiteralFormula)> = Vec::new();
+        for (rule_idx, expr_opt) in rules {
+            let formula = expr_opt
+                .map(PatternExpr::required_literals)
+                .unwrap_or(LiteralFormula::True);
+            formula.collect_atoms(&mut atom_set);
+            formulas.push((rule_idx, formula));
+        }
+
+        let atoms: Vec<String> = atom_set.into_iter().collect();
+        let atom_ids: DetMap<String, usize> = atoms
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i))
+            .collect();
+
+        let mut always_active = Vec::new();
+        let mut gated_rules = Vec::new();
+        let mut atom_to_gated = vec![Vec::new(); atoms.len()];
+        for (rule_idx, formula) in formulas {
+            match formula {
+                LiteralFormula::True => always_active.push(rule_idx),
+                LiteralFormula::False => {}
+                other => {
+                    let compiled = other.compile_ids(&atom_ids);
+                    let gated_pos = gated_rules.len();
+                    let mut ref_atoms = Vec::new();
+                    collect_compiled_atoms(&compiled, &mut ref_atoms);
+                    ref_atoms.sort_unstable();
+                    ref_atoms.dedup();
+                    for aid in ref_atoms {
+                        atom_to_gated[aid].push(gated_pos);
+                    }
+                    gated_rules.push((rule_idx, compiled));
+                }
+            }
+        }
+
+        let automaton = if atoms.is_empty() {
+            None
+        } else {
+            let mut builder = AhoCorasick::builder();
+            if atoms.len() >= 4_096 {
+                builder.kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA));
+            }
+            Some(
+                builder
+                    .build(&atoms)
+                    .expect("Aho-Corasick indexed prefilter compiles"),
+            )
+        };
+
+        Self {
+            automaton,
+            atom_count: atoms.len(),
+            always_active,
+            gated_rules,
+            atom_to_gated,
+        }
+    }
+
+    pub(crate) fn candidate_indices(&self, file_bytes: &[u8]) -> Vec<usize> {
+        let mut active = self.always_active.clone();
+        if self.gated_rules.is_empty() {
+            return active;
+        }
+        let Some(ref ac) = self.automaton else {
+            return active;
+        };
+        let mut seen = vec![false; self.atom_count];
+        let mut hit_atoms = Vec::new();
+        for mat in ac.find_overlapping_iter(file_bytes) {
+            let id = mat.pattern().as_usize();
+            if !seen[id] {
+                seen[id] = true;
+                hit_atoms.push(id);
+            }
+        }
+        if hit_atoms.is_empty() {
+            return active;
+        }
+        let mut touched_gated = Vec::new();
+        for aid in hit_atoms {
+            touched_gated.extend_from_slice(&self.atom_to_gated[aid]);
+        }
+        touched_gated.sort_unstable();
+        touched_gated.dedup();
+        for gated_pos in touched_gated {
+            let (rule_idx, ref formula) = self.gated_rules[gated_pos];
+            if formula.eval(&seen) {
+                active.push(rule_idx);
+            }
+        }
+        active.sort_unstable();
+        active.dedup();
+        active
+    }
+}
+
+fn collect_compiled_atoms(formula: &CompiledFormula, out: &mut Vec<usize>) {
+    match formula {
+        CompiledFormula::True | CompiledFormula::False => {}
+        CompiledFormula::Atom(id) => out.push(*id),
+        CompiledFormula::And(cs) | CompiledFormula::Or(cs) => {
+            for c in cs {
+                collect_compiled_atoms(c, out);
+            }
+        }
     }
 }

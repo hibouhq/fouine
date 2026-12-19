@@ -568,7 +568,7 @@ fn origin_span_to_code_flow(
         steps.push(CodeFlowStep {
             path: helper.path.clone(),
             region: resolve_reg(&helper.path, helper.span),
-            message: "Expanded via template helper".into(),
+            message: "Configuration propagated here".into(),
             nesting_level: 1,
             kind: CodeFlowStepKind::Propagator,
         });
@@ -576,7 +576,7 @@ fn origin_span_to_code_flow(
     steps.push(CodeFlowStep {
         path: origin.template_span.path.clone(),
         region: resolve_reg(&origin.template_span.path, origin.template_span.span),
-        message: "Rendered manifest configuration".into(),
+        message: "Effective configuration".into(),
         nesting_level: 1,
         kind: CodeFlowStepKind::Sink,
     });

@@ -546,3 +546,77 @@ fn runtime_digest_identical_with_and_without_tests_and_budget_thresholds() {
     assert!(fail_parity.investigate_release_regression);
     assert_eq!(fail_parity.diagnostics.len(), 3);
 }
+
+#[test]
+fn realistic_mixed_pack_size_and_lazy_prefilter_parity() {
+    // Non-repetitive mixed rulepack (CST, regex, taint, GraphRule across multiple languages)
+    // to compare FRPK v2 compressed bytes-per-rule vs repetitive templates and verify
+    // lazy per-language prefilter parity against disable_prefilter=true.
+    let verbs = [
+        "exec", "query", "parse", "decode", "fetch", "write", "open", "load", "render", "verify",
+    ];
+    let domains = [
+        "auth", "sql", "tls", "crypto", "xml", "yaml", "jwt", "cookie", "path", "cmd",
+    ];
+    let langs = ["go", "python", "java", "typescript"];
+    let mut code_yaml = String::from("rules:\n");
+    for i in 0..400 {
+        let lang = langs[i % langs.len()];
+        let verb = verbs[(i * 3) % verbs.len()];
+        let dom = domains[(i * 7) % domains.len()];
+        if i % 3 == 0 {
+            code_yaml.push_str(&format!(
+                "  - id: mix/cst-{dom}-{verb}-{i}\n    languages: [{lang}]\n    message: \"Avoid unchecked {dom} {verb} variant {i}\"\n    severity: WARNING\n    pattern: '{dom}_{verb}_{i}($ARG)'\n    metadata:\n      cwe: CWE-20\n"
+            ));
+        } else if i % 3 == 1 {
+            code_yaml.push_str(&format!(
+                "  - id: mix/rx-{dom}-{verb}-{i}\n    languages: [{lang}]\n    message: \"Disallow legacy {dom} {verb} token {i}\"\n    severity: WARNING\n    pattern-regex: '{dom}_{verb}_tok_{i}_[a-f0-9]+'\n    metadata:\n      cwe: CWE-200\n"
+            ));
+        } else {
+            code_yaml.push_str(&format!(
+                "  - id: mix/cst-kw-{dom}-{verb}-{i}\n    languages: [{lang}]\n    message: \"Review {dom} {verb} call {i}\"\n    severity: INFO\n    concern: maintainability\n    pattern: 'legacy_{dom}_{verb}_{i}($X, $Y)'\n"
+            ));
+        }
+    }
+    let compiled = CompiledRulePack::compile_yaml_documents(&[("mix.yaml", &code_yaml)]).unwrap();
+    let rpack_bytes = compiled.to_bytes().unwrap();
+    assert!(
+        rpack_bytes.len() > 2_000,
+        "realistic mixed pack must carry meaningful metadata ({} bytes)",
+        rpack_bytes.len()
+    );
+
+    let loaded = CompiledRulePack::from_bytes(&rpack_bytes).unwrap();
+    assert_eq!(loaded.compiled_regex_count(), 0);
+    let go_src = "package main\nfunc f(x string) {\n    auth_exec_0(x)\n    _ = \"path_parse_tok_4_deadbeef\"\n}\n";
+    let mut files = DetMap::new();
+    files.insert(RepoPath::new("main.go").unwrap(), go_src.into());
+    let filtered = scan_workspace_in_memory(&files, &loaded, &ScanConfig::default());
+    // Go has 33 regex rules (below RegexBucket's 64-entry gate threshold); Python/Java/TS stay lazy.
+    assert!(
+        loaded.compiled_regex_count() <= 33,
+        "only Go bucket regexes should compile, got {}",
+        loaded.compiled_regex_count()
+    );
+    let unfiltered = scan_workspace_in_memory(
+        &files,
+        &loaded,
+        &ScanConfig {
+            debug_disable_prefilter: true,
+            ..ScanConfig::default()
+        },
+    );
+    assert_eq!(filtered.findings, unfiltered.findings);
+    assert!(
+        filtered
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "mix/cst-auth-exec-0")
+    );
+    assert!(
+        filtered
+            .findings
+            .iter()
+            .any(|f| f.rule_id.as_str() == "mix/rx-path-parse-4")
+    );
+}

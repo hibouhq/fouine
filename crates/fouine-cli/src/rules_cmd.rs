@@ -611,6 +611,7 @@ pub fn cmd_rules_pull(
     config_path: Option<&Path>,
     rpack_cache_dir: Option<&Path>,
     explicit_ref: Option<&str>,
+    sigstore_dir: Option<&Path>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cache = rulepack_cache(rpack_cache_dir);
@@ -646,18 +647,28 @@ pub fn cmd_rules_pull(
             None => None,
         };
         let tag_or_dig = parsed.tag.as_deref().unwrap_or("");
-        let pulled = client.pull_rpack(
+        let pulled = client.pull_rpack_verified(
             &parsed.base_url(),
             &parsed.repository,
             tag_or_dig,
             parsed.sha256.as_deref(),
             vk.as_ref(),
             &cache,
+            release_digest(
+                sigstore_dir,
+                &parsed.base_url(),
+                &parsed.repository,
+                tag_or_dig,
+            )?
+            .as_deref(),
         )?;
         let pack = CompiledRulePack::from_bytes_for_engine(
             &pulled.rpack_bytes,
             fouine_core::ENGINE_VERSION,
         )?;
+        if sigstore_dir.is_some() && pack.bundle_version != tag_or_dig {
+            return Err("signed release version mismatch".into());
+        }
         let expected_ns = parsed.expected_namespace(as_alias.as_deref());
         validate_pack_namespaces(&pack, expected_ns.as_deref())?;
         println!(
@@ -683,6 +694,7 @@ pub fn cmd_rules_upgrade(
     dry_run: bool,
     impact_dir: Option<&Path>,
     default_registry_override: Option<&str>,
+    sigstore_dir: Option<&Path>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cache = rulepack_cache(rpack_cache_dir);
@@ -762,18 +774,22 @@ pub fn cmd_rules_upgrade(
         }
         if let Some(chosen) = sel.selected {
             let ver_str = chosen.version.to_string();
-            let pulled = client.pull_rpack(
+            let pulled = client.pull_rpack_verified(
                 &base_url,
                 &repo,
                 &ver_str,
                 Some(&chosen.sha256),
                 None,
                 &cache,
+                release_digest(sigstore_dir, &base_url, &repo, &ver_str)?.as_deref(),
             )?;
             let new_p = CompiledRulePack::from_bytes_for_engine(
                 &pulled.rpack_bytes,
                 fouine_core::ENGINE_VERSION,
             )?;
+            if sigstore_dir.is_some() && new_p.bundle_version != ver_str {
+                return Err("signed release version mismatch".into());
+            }
             validate_pack_namespaces(&new_p, None)?;
 
             let diff = diff_packs(&old_p, &new_p);
@@ -840,19 +856,29 @@ pub fn cmd_rules_upgrade(
                 Some(pk) => Some(parse_ed25519_public_key(pk)?),
                 None => None,
             };
-            let pulled = client.pull_rpack(
+            let pulled = client.pull_rpack_verified(
                 &parsed.base_url(),
                 &parsed.repository,
                 &ver_str,
                 Some(&chosen.sha256),
                 vk.as_ref(),
                 &cache,
+                release_digest(
+                    sigstore_dir,
+                    &parsed.base_url(),
+                    &parsed.repository,
+                    &ver_str,
+                )?
+                .as_deref(),
             )?;
             let new_p = CompiledRulePack::from_bytes_for_engine(
                 &pulled.rpack_bytes,
                 fouine_core::ENGINE_VERSION,
             )?;
             let expected_ns = parsed.expected_namespace(entry.as_alias.as_deref());
+            if sigstore_dir.is_some() && new_p.bundle_version != ver_str {
+                return Err("signed release version mismatch".into());
+            }
             validate_pack_namespaces(&new_p, expected_ns.as_deref())?;
 
             let diff = diff_packs(&old_p, &new_p);
@@ -1279,4 +1305,280 @@ pub fn cmd_rules_search(
         );
     }
     Ok(())
+}
+
+pub fn verify_release(
+    path: &Path,
+    version: &str,
+    dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let digest = release_digest(
+        Some(dir),
+        "https://ghcr.io",
+        fouine_rules::DEFAULT_OCI_REPO,
+        version,
+    )?
+    .ok_or("missing release digest")?;
+    let bytes = fouine_cache::oci::read_rpack(path)?;
+    if sha256_hex(&bytes) != digest {
+        return Err("signed release checksum mismatch".into());
+    }
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, fouine_core::ENGINE_VERSION)?;
+    if pack.bundle_version != version {
+        return Err("signed release version mismatch".into());
+    }
+    Ok(())
+}
+
+fn release_digest(
+    dir: Option<&Path>,
+    base: &str,
+    repo: &str,
+    version: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let Some(dir) = dir else { return Ok(None) };
+    if version.is_empty() {
+        return Err("--sigstore-dir requires an explicit SemVer release tag".into());
+    }
+    if base != "https://ghcr.io"
+        || repo != fouine_rules::DEFAULT_OCI_REPO
+        || !SemVer::parse(version).is_some_and(|v| v.to_string() == version)
+    {
+        return Err(
+            "Sigstore requires the official registry, repository and exact release version".into(),
+        );
+    }
+    #[cfg(not(feature = "sigstore"))]
+    {
+        let _ = dir;
+        Err("Sigstore verification requires a build with --features sigstore".into())
+    }
+    #[cfg(feature = "sigstore")]
+    {
+        use sigstore_verify::{
+            VerificationPolicy,
+            trust_root::{SIGSTORE_PRODUCTION_TRUSTED_ROOT, TrustedRoot},
+            types::Bundle,
+        };
+        use std::io::Read;
+        if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err("expected non-symlink proof base directory".into());
+        }
+        let ver_dir = dir.join(version);
+        if !fs::symlink_metadata(&ver_dir)?.file_type().is_dir() {
+            return Err("expected non-symlink proof version directory".into());
+        }
+        let read = |file: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let path = ver_dir.join(file);
+            if !fs::symlink_metadata(&path)?.file_type().is_file() {
+                return Err("expected regular proof file".into());
+            }
+            let mut data = String::new();
+            fs::File::open(path)?
+                .take(1024 * 1024 + 1)
+                .read_to_string(&mut data)?;
+            if data.len() > 1024 * 1024 {
+                return Err("oversized Sigstore proof".into());
+            }
+            Ok(data)
+        };
+        let sums = read("SHA256SUMS")?;
+        let bundle = Bundle::from_json(&read("SHA256SUMS.sigstore.json")?)?;
+        let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT)?;
+        let policy = VerificationPolicy::new(
+            format!(
+                "https://github.com/hibouhq/fouine/.github/workflows/release-rules.yml@refs/tags/rules/v{version}"
+            ),
+            "https://token.actions.githubusercontent.com",
+        );
+        sigstore_verify::verify(sums.as_bytes(), &bundle, &policy, &root)?;
+        Ok(Some(runtime_checksum(&sums, version)?))
+    }
+}
+
+#[cfg(any(test, feature = "sigstore"))]
+fn runtime_checksum(sums: &str, version: &str) -> Result<String, &'static str> {
+    let name = format!("fouine-default-{version}.rpack");
+    let mut found: Option<String> = None;
+    for line in sums.lines() {
+        let Some((digest, file)) = line.split_once("  ") else {
+            return Err("malformed line in signed SHA256SUMS");
+        };
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid digest in signed SHA256SUMS");
+        }
+        if file.is_empty()
+            || file.starts_with('*')
+            || file.starts_with('/')
+            || file.contains('\\')
+            || file
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err("invalid filename in signed SHA256SUMS");
+        }
+        if file == name {
+            if found.is_some() {
+                return Err("invalid or duplicate signed runtime checksum");
+            }
+            found = Some(digest.to_ascii_lowercase());
+        }
+    }
+    found.ok_or("missing signed runtime checksum")
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    #[cfg(feature = "sigstore")]
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(feature = "sigstore")]
+    static PROOF_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(feature = "sigstore")]
+    fn temp_proof_dir(label: &str) -> PathBuf {
+        let id = PROOF_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fouine-sigstore-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checksum_requires_an_unambiguous_release_and_registry() {
+        let digest = "a".repeat(64);
+        let upper = "A".repeat(64);
+        let line = format!("{digest}  fouine-default-1.0.0.rpack\n");
+        let upper_line = format!("{upper}  fouine-default-1.0.0.rpack\n");
+        assert_eq!(runtime_checksum(&line, "1.0.0").unwrap(), digest);
+        assert_eq!(runtime_checksum(&upper_line, "1.0.0").unwrap(), digest);
+        assert!(runtime_checksum(&line.repeat(2), "1.0.0").is_err());
+        assert!(runtime_checksum(&line, "1.0.1").is_err());
+        assert!(runtime_checksum(&format!("{line}\n"), "1.0.0").is_err());
+        assert!(
+            runtime_checksum(
+                &format!("{digest}  ../fouine-default-1.0.0.rpack\n"),
+                "1.0.0"
+            )
+            .is_err()
+        );
+        assert!(
+            runtime_checksum(&format!("{digest}  *fouine-default-1.0.0.rpack\n"), "1.0.0").is_err()
+        );
+        assert!(
+            release_digest(
+                Some(Path::new(".")),
+                "https://ghcr.io",
+                fouine_rules::DEFAULT_OCI_REPO,
+                ""
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("explicit SemVer release tag")
+        );
+        for (base, version) in [
+            ("https://mirror.invalid", "1.0.0"),
+            ("https://ghcr.io", "../proof"),
+        ] {
+            assert!(
+                release_digest(
+                    Some(Path::new(".")),
+                    base,
+                    fouine_rules::DEFAULT_OCI_REPO,
+                    version
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("official registry")
+            );
+        }
+    }
+
+    #[cfg(feature = "sigstore")]
+    #[test]
+    fn release_digest_rejects_symlinks_oversized_and_corrupt_proofs() {
+        let base = temp_proof_dir("checks");
+        let real_ver = base.join("real");
+        fs::create_dir_all(&real_ver).unwrap();
+        let digest = "a".repeat(64);
+        fs::write(
+            real_ver.join("SHA256SUMS"),
+            format!("{digest}  fouine-default-1.0.0.rpack\n"),
+        )
+        .unwrap();
+        fs::write(real_ver.join("SHA256SUMS.sigstore.json"), "{}").unwrap();
+
+        // Corrupt bundle fails closed.
+        let good_dir = base.join("1.0.0");
+        fs::rename(&real_ver, &good_dir).unwrap();
+        assert!(
+            release_digest(
+                Some(&base),
+                "https://ghcr.io",
+                fouine_rules::DEFAULT_OCI_REPO,
+                "1.0.0"
+            )
+            .is_err()
+        );
+
+        // Oversized proof file fails closed before JSON parse.
+        let big = base.join("1.0.1");
+        fs::create_dir_all(&big).unwrap();
+        fs::write(big.join("SHA256SUMS"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        fs::write(big.join("SHA256SUMS.sigstore.json"), "{}").unwrap();
+        assert!(
+            release_digest(
+                Some(&base),
+                "https://ghcr.io",
+                fouine_rules::DEFAULT_OCI_REPO,
+                "1.0.1"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("oversized Sigstore proof")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_ver = base.join("1.0.2");
+            std::os::unix::fs::symlink(&good_dir, &link_ver).unwrap();
+            assert!(
+                release_digest(
+                    Some(&base),
+                    "https://ghcr.io",
+                    fouine_rules::DEFAULT_OCI_REPO,
+                    "1.0.2"
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("non-symlink proof version directory")
+            );
+
+            let file_sym_dir = base.join("1.0.3");
+            fs::create_dir_all(&file_sym_dir).unwrap();
+            std::os::unix::fs::symlink(
+                good_dir.join("SHA256SUMS"),
+                file_sym_dir.join("SHA256SUMS"),
+            )
+            .unwrap();
+            fs::write(file_sym_dir.join("SHA256SUMS.sigstore.json"), "{}").unwrap();
+            assert!(
+                release_digest(
+                    Some(&base),
+                    "https://ghcr.io",
+                    fouine_rules::DEFAULT_OCI_REPO,
+                    "1.0.3"
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("regular proof file")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

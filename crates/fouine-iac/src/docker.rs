@@ -18,6 +18,7 @@ struct DockerStage {
     from_span: SourceSpan,
     user: Option<String>,
     user_known: bool,
+    user_span: Option<SourceSpan>,
     inherited_from: Option<String>,
     args: DetMap<String, String>,
 }
@@ -27,6 +28,9 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() > 65536 {
+            return "$UNRESOLVED".into();
+        }
         if bytes[i] == b'$' {
             if bytes.get(i + 1) == Some(&b'{')
                 && let Some(rel_end) = input[i + 2..].find('}')
@@ -72,6 +76,218 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+    }
+    if out.len() > 65536 {
+        return "$UNRESOLVED".into();
+    }
+    out
+}
+
+/// Replace RHS values on `ARG` and `ENV` instructions with `<redacted>` so literal
+/// credentials never enter `UnitFacts`, `LocalCas` (`iac/*.zst`), or diagnostics.
+fn sanitize_instruction_args(instr: &str, raw: &str) -> String {
+    if !matches!(instr, "ARG" | "ENV") {
+        return raw.to_string();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve `--mount=type=secret` markers if present.
+    if instr == "ENV" && !trimmed.contains('=') {
+        // Legacy form: `ENV KEY value...`
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let key = parts.next().unwrap_or("");
+        return if parts.next().is_some_and(|rest| !rest.trim().is_empty()) {
+            format!("{key}=<redacted>")
+        } else {
+            key.to_string()
+        };
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &trimmed[start..i];
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && quote == b'"' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            out.push(format!("{key}=<redacted>"));
+        } else {
+            out.push(key.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Strip matching surrounding quotes from a Dockerfile scalar token (e.g. `USER "0"`).
+fn unquote_docker_token(raw: &str) -> &str {
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw)
+}
+
+/// Extract a trailing heredoc delimiter from `<<EOF`, `<<-EOF`, `<<'EOF'`, or `<<"EOF"`.
+fn detect_heredoc_delim(logical_line: &str) -> Option<String> {
+    let mut rest = logical_line;
+    while let Some(pos) = rest.find("<<") {
+        let after = &rest[pos + 2..];
+        let after = after.strip_prefix('-').unwrap_or(after);
+        let after = after.trim_start();
+        let (delim, _) = if let Some(q) = after.strip_prefix('\'') {
+            let end = q.find('\'')?;
+            (&q[..end], &q[end + 1..])
+        } else if let Some(q) = after.strip_prefix('"') {
+            let end = q.find('"')?;
+            (&q[..end], &q[end + 1..])
+        } else {
+            let end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..])
+        };
+        if !delim.is_empty()
+            && delim
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Some(delim.to_string());
+        }
+        rest = &rest[pos + 2..];
+    }
+    None
+}
+
+/// Collect logical Dockerfile instructions, honoring optional `# escape=` header,
+/// joining line continuations, skipping embedded comments, and skipping heredoc bodies.
+fn collect_dockerfile_instructions(src: &str) -> Vec<(String, SourceSpan)> {
+    let mut out = Vec::new();
+    let mut escape_char = b'\\';
+    let mut saw_instruction = false;
+    let mut offset = 0usize;
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let line_start = offset;
+        let line_len = raw_line.len();
+        offset += line_len;
+        i += 1;
+
+        let content = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !saw_instruction
+                && let Some(rest) = trimmed.strip_prefix('#').map(str::trim_start)
+                && let Some((k, v)) = rest.split_once('=')
+                && k.trim().eq_ignore_ascii_case("escape")
+            {
+                let v = v.trim();
+                if v == "`" {
+                    escape_char = b'`';
+                } else if v == "\\" {
+                    escape_char = b'\\';
+                }
+            }
+            continue;
+        }
+        saw_instruction = true;
+
+        let mut logical = String::new();
+        let mut cur_content = content;
+        let mut span_end = line_start + content.len();
+        loop {
+            let trimmed_end = cur_content.trim_end();
+            let esc_bytes = trimmed_end.as_bytes();
+            let mut trailing_escapes = 0usize;
+            for &b in esc_bytes.iter().rev() {
+                if b == escape_char {
+                    trailing_escapes += 1;
+                } else {
+                    break;
+                }
+            }
+            let has_continuation = trailing_escapes % 2 == 1;
+            if has_continuation {
+                logical.push_str(&trimmed_end[..trimmed_end.len() - 1]);
+                logical.push(' ');
+                let mut found_next = false;
+                while i < lines.len() {
+                    let next_raw = lines[i];
+                    let next_start = offset;
+                    offset += next_raw.len();
+                    i += 1;
+                    let next_content = next_raw.trim_end_matches(['\r', '\n']);
+                    let next_trimmed = next_content.trim();
+                    if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                        continue;
+                    }
+                    cur_content = next_trimmed;
+                    span_end = next_start + next_content.len();
+                    found_next = true;
+                    break;
+                }
+                if !found_next {
+                    break;
+                }
+            } else {
+                logical.push_str(cur_content.trim());
+                break;
+            }
+        }
+
+        let upper_head = logical
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(upper_head.as_str(), "RUN" | "COPY" | "ADD")
+            && let Some(delim) = detect_heredoc_delim(&logical)
+        {
+            while i < lines.len() {
+                let body_raw = lines[i];
+                offset += body_raw.len();
+                i += 1;
+                if body_raw.trim_end_matches(['\r', '\n']).trim() == delim {
+                    break;
+                }
+            }
+        }
+
+        out.push((logical, SourceSpan::new(line_start as u32, span_end as u32)));
     }
     out
 }
@@ -133,22 +349,11 @@ pub fn analyze_dockerfile_for_target(
     let mut global_args: DetMap<String, String> = DetMap::new();
     let mut stages: Vec<DockerStage> = Vec::new();
     let mut aliases: DetMap<String, usize> = DetMap::new();
-    let mut offset = 0usize;
     let mut instr_ordinal = 0usize;
     let mut truncated = false;
     let mut instr_stage_idx: Vec<(usize, usize)> = Vec::new();
 
-    for raw_line in src.split_inclusive('\n') {
-        let line_len = raw_line.len();
-        let line = raw_line.trim();
-        let content = raw_line.trim_end_matches(['\r', '\n']);
-        let span = SourceSpan::new(offset as u32, (offset + content.len()) as u32);
-        offset += line_len;
-
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
+    for (line, span) in collect_dockerfile_instructions(src) {
         let mut parts = line.split_whitespace();
         let Some(instr_raw) = parts.next() else {
             continue;
@@ -163,11 +368,11 @@ pub fn analyze_dockerfile_for_target(
                     idx += 1;
                 }
                 let raw_base = rest.get(idx).copied().unwrap_or("");
-                let mut from_scope = global_args.clone();
-                for (k, v) in build_args {
-                    from_scope.insert(k.clone(), v.clone());
+                if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
+                    truncated = true;
+                    break;
                 }
-                let base_image = expand_docker_args(raw_base, &from_scope);
+                let base_image = expand_docker_args(raw_base, &global_args);
                 let base_lower = base_image.to_ascii_lowercase();
                 let explicit_alias = if rest
                     .get(idx + 1)
@@ -200,16 +405,13 @@ pub fn analyze_dockerfile_for_target(
                 } else {
                     format!("stage_{}", stages.len())
                 };
-                if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
-                    truncated = true;
-                    continue;
-                }
                 stages.push(DockerStage {
                     name: stage_name,
                     base_image,
                     from_span: span,
                     user: inherited_user,
                     user_known: inherited_user_known,
+                    user_span: parent_idx.and_then(|i| stages[i].user_span),
                     inherited_from,
                     args: DetMap::new(),
                 });
@@ -250,7 +452,7 @@ pub fn analyze_dockerfile_for_target(
                 };
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert("args".into(), raw);
+                attrs.insert("args".into(), sanitize_instruction_args(&instr, &raw));
                 attrs.insert("stage".into(), stage_label.clone());
                 instr_ordinal += 1;
                 let res_idx = unit.resources.len();
@@ -281,8 +483,9 @@ pub fn analyze_dockerfile_for_target(
                 if let Some(u) = rest.first()
                     && let Some(cur) = stages.last_mut()
                 {
-                    let expanded = expand_docker_args(u, &cur.args);
-                    let known = !expanded.contains('$');
+                    let expanded = expand_docker_args(unquote_docker_token(u), &cur.args);
+                    let known = !expanded.is_empty() && !expanded.contains('$');
+                    cur.user_span = Some(span);
                     cur.user = Some(expanded);
                     cur.user_known = known;
                 }
@@ -305,7 +508,7 @@ pub fn analyze_dockerfile_for_target(
                 };
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert("args".into(), joined.clone());
+                attrs.insert("args".into(), sanitize_instruction_args(&instr, &joined));
                 attrs.insert("stage".into(), stage_label.clone());
                 let mut edges = Vec::new();
                 if instr == "COPY"
@@ -360,9 +563,16 @@ pub fn analyze_dockerfile_for_target(
     }
 
     let stage_count = stages.len();
-    let selected_idx = target_stage
-        .and_then(|t| aliases.get(&t.to_ascii_lowercase()).copied())
-        .or_else(|| stage_count.checked_sub(1));
+    let selected_idx = match target_stage {
+        Some(name) => aliases.get(&name.to_ascii_lowercase()).copied(),
+        None => stage_count.checked_sub(1),
+    };
+    if target_stage.is_some() && selected_idx.is_none() {
+        unit.boundary_notices.push((
+            "fouine.boundary.unknown_build_stage".into(),
+            "Selected Dockerfile stage was not found".into(),
+        ));
+    }
 
     for (res_idx, si) in instr_stage_idx {
         let is_intermediate = selected_idx.is_some_and(|sel| si != sel);
@@ -403,7 +613,26 @@ pub fn analyze_dockerfile_for_target(
             namespace: None,
             deployment_unit: Some(path.as_str().to_string()),
             attributes: attrs,
-            attribute_origins: DetMap::new(),
+            attribute_origins: stage
+                .user_span
+                .map(|span| {
+                    (
+                        "user".into(),
+                        OriginSpan {
+                            template_span: FileSpan {
+                                path: path.clone(),
+                                span: stage.from_span,
+                            },
+                            value_origin: Some(Box::new(FileSpan {
+                                path: path.clone(),
+                                span,
+                            })),
+                            helper_chain: Vec::new(),
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
             labels: DetMap::new(),
             edges,
             origin: Some(OriginSpan {
@@ -510,6 +739,35 @@ fn parse_hcl_string_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+// Build argument values belong to this invocation and never enter the descriptor facts.
+pub(crate) type BuildInputs = DetMap<(RepoPath, String), DetMap<String, String>>;
+fn string_map(value: Option<&Value>) -> DetMap<String, String> {
+    match value {
+        Some(Value::Object(obj)) => obj
+            .iter()
+            .map(|(key, value)| {
+                let text = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Number(_) | Value::Bool(_) => value.to_string(),
+                    _ => format!("${key}"),
+                };
+                (key.clone(), text)
+            })
+            .collect(),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| {
+                s.split_once('=').map_or_else(
+                    || (s.into(), format!("${s}")),
+                    |(k, v)| (k.into(), v.into()),
+                )
+            })
+            .collect(),
+        _ => DetMap::new(),
+    }
+}
+
 /// Offline extractor for Docker Buildx Bake files (`docker-bake.json` / `docker-bake.hcl`).
 /// Connects targets to local Dockerfiles, contexts, target stages, platforms, matrices, and
 /// flags tag collisions without pulling images (`ADR-018`, `ADR-021`).
@@ -519,12 +777,23 @@ pub fn analyze_docker_bake(
     workspace_files: &DetMap<RepoPath, String>,
     limits: FuelLimits,
 ) -> UnitFacts {
+    analyze_docker_bake_inputs(path, src, workspace_files, limits, &mut DetMap::new())
+}
+
+pub(crate) fn analyze_docker_bake_inputs(
+    path: &RepoPath,
+    src: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    inputs: &mut BuildInputs,
+) -> UnitFacts {
     let mut unit = empty_docker_unit(path, src, LanguageId::Dockerfile);
     let base_dir = path.parent().unwrap_or("");
     let variant_limit = limits.max_iac_variants;
 
     #[derive(Default)]
     struct BakeTarget {
+        parents: Vec<String>,
         name: String,
         context: String,
         dockerfile: String,
@@ -532,6 +801,7 @@ pub fn analyze_docker_bake(
         platforms: Vec<String>,
         tags: Vec<String>,
         contexts: Vec<(String, String)>,
+        args: DetMap<String, String>,
         unresolved_matrix: bool,
         matrix_dims: Vec<usize>,
     }
@@ -549,19 +819,27 @@ pub fn analyze_docker_bake(
             for (tname, spec) in tmap {
                 let mut bt = BakeTarget {
                     name: tname.clone(),
+                    parents: spec
+                        .get("inherits")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p.as_str().unwrap_or("").to_string())
+                        .collect(),
                     context: spec
                         .get("context")
                         .and_then(Value::as_str)
-                        .unwrap_or(".")
+                        .unwrap_or_default()
                         .to_string(),
                     dockerfile: spec
                         .get("dockerfile")
                         .and_then(Value::as_str)
-                        .unwrap_or("Dockerfile")
+                        .unwrap_or_default()
                         .to_string(),
                     target: spec.get("target").and_then(Value::as_str).map(String::from),
                     ..Default::default()
                 };
+                bt.args = string_map(spec.get("args"));
                 if let Some(arr) = spec.get("platforms").and_then(Value::as_array) {
                     bt.platforms = arr
                         .iter()
@@ -600,6 +878,7 @@ pub fn analyze_docker_bake(
         let mut depth: usize = 0;
         let mut in_matrix = false;
         let mut in_contexts = false;
+        let mut in_args = false;
         for line in src.lines() {
             let trimmed = strip_hcl_comment_preserving_quotes(line).trim();
             if trimmed.is_empty() {
@@ -613,8 +892,7 @@ pub fn analyze_docker_bake(
                 let tname = rest[q1 + 1..q1 + 1 + q2].to_string();
                 cur = Some(BakeTarget {
                     name: tname,
-                    context: ".".into(),
-                    dockerfile: "Dockerfile".into(),
+
                     ..Default::default()
                 });
                 depth = trimmed
@@ -634,11 +912,22 @@ pub fn analyze_docker_bake(
                 if let Some((k, v)) = trimmed.split_once('=') {
                     let key = k.trim();
                     let val = v.trim();
-                    if depth == 1 && matches!(key, "matrix" | "contexts") {
+                    if depth == 1 && matches!(key, "matrix" | "contexts" | "args") {
                         in_matrix = key == "matrix";
-                        in_contexts = !in_matrix;
+                        in_contexts = key == "contexts";
+                        in_args = key == "args";
                         if let Some(body) = val.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
                         {
+                            if in_args {
+                                for pair in body.split(',') {
+                                    if let Some((name, v)) = pair.split_once('=') {
+                                        bt.args.insert(
+                                            name.trim().trim_matches('"').into(),
+                                            v.trim().trim_matches('"').into(),
+                                        );
+                                    }
+                                }
+                            }
                             for entry in body.split(',').filter(|_| in_contexts) {
                                 if let Some((alias, target)) = entry.split_once('=') {
                                     bt.contexts.push((
@@ -656,11 +945,15 @@ pub fn analyze_docker_bake(
                         if !list.is_empty() {
                             bt.matrix_dims.push(list.len());
                         }
+                    } else if in_args {
+                        bt.args
+                            .insert(key.trim_matches('"').into(), val.trim_matches('"').into());
                     } else if in_contexts {
                         bt.contexts
                             .push((key.to_string(), val.trim_matches('"').to_string()));
                     } else if depth == 1 {
                         match key {
+                            "inherits" => bt.parents = parse_hcl_string_list(val),
                             "context" => bt.context = val.trim_matches('"').to_string(),
                             "dockerfile" => bt.dockerfile = val.trim_matches('"').to_string(),
                             "target" => bt.target = Some(val.trim_matches('"').to_string()),
@@ -676,6 +969,7 @@ pub fn analyze_docker_bake(
                 if depth <= 1 {
                     in_matrix = false;
                     in_contexts = false;
+                    in_args = false;
                 }
                 if depth == 0 {
                     targets.push(cur.take().unwrap());
@@ -690,6 +984,126 @@ pub fn analyze_docker_bake(
         }
     }
 
+    // Visit parents left to right, applying the child last. Charge repeated
+    // visits and copied bytes even for diamonds in the inheritance graph.
+    fn apply(
+        target: &BakeTarget,
+        index: &DetMap<&str, &BakeTarget>,
+        result: &mut BakeTarget,
+        depth: usize,
+        steps: &mut usize,
+        bytes: &mut usize,
+    ) -> Option<()> {
+        *steps = steps.checked_sub(1)?;
+        for parent in &target.parents {
+            apply(
+                index.get(parent.as_str())?,
+                index,
+                result,
+                depth.checked_sub(1)?,
+                steps,
+                bytes,
+            )?;
+        }
+        let cost = target.context.len()
+            + target.dockerfile.len()
+            + target.target.as_ref().map_or(0, String::len)
+            + target
+                .args
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 64)
+                .sum::<usize>()
+            + target
+                .contexts
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 48)
+                .sum::<usize>()
+            + target
+                .tags
+                .iter()
+                .chain(&target.platforms)
+                .map(|s| s.len() + 24)
+                .sum::<usize>();
+        *bytes = bytes.checked_sub(cost)?;
+        if !target.context.is_empty() {
+            result.context.clone_from(&target.context);
+        }
+        if !target.dockerfile.is_empty() {
+            result.dockerfile.clone_from(&target.dockerfile);
+        }
+        if target.target.is_some() {
+            result.target.clone_from(&target.target);
+        }
+        if !target.tags.is_empty() {
+            result.tags.clone_from(&target.tags);
+        }
+        if !target.platforms.is_empty() {
+            result.platforms.clone_from(&target.platforms);
+        }
+        result.args.extend(target.args.clone());
+        result.contexts.extend(target.contexts.clone());
+        result.unresolved_matrix |= target.unresolved_matrix || !target.matrix_dims.is_empty();
+        Some(())
+    }
+    let mut budget = limits.max_workspace_bytes;
+    let mut steps = limits.max_graph_join_steps;
+    let originals = targets;
+    let index: DetMap<_, _> = originals.iter().map(|t| (t.name.as_str(), t)).collect();
+    if originals.iter().filter(|t| !t.parents.is_empty()).count() > variant_limit {
+        unit.boundary_notices.push((
+            DiagnosticCode::IacVariantLimit.as_str().into(),
+            "Too many inherited Bake targets".into(),
+        ));
+    }
+    let mut resolved = DetMap::new();
+    for target in originals
+        .iter()
+        .filter(|t| !t.parents.is_empty())
+        .take(variant_limit)
+    {
+        let mut merged = BakeTarget {
+            name: target.name.clone(),
+            ..Default::default()
+        };
+        if index.len() != originals.len()
+            || apply(
+                target,
+                &index,
+                &mut merged,
+                limits.max_expr_depth.min(64),
+                &mut steps,
+                &mut budget,
+            )
+            .is_none()
+        {
+            unit.boundary_notices.push((
+                "fouine.boundary.unresolved_build".into(),
+                "Missing, cyclic or oversized Bake inheritance".into(),
+            ));
+            continue;
+        }
+        merged.contexts.reverse();
+        let mut seen = DetSet::new();
+        merged
+            .contexts
+            .retain(|(alias, _)| seen.insert(alias.clone()));
+        resolved.insert(target.name.clone(), merged);
+    }
+    let targets: Vec<_> = originals
+        .into_iter()
+        .filter_map(|mut t| {
+            if !t.parents.is_empty() {
+                t = resolved.remove(&t.name)?;
+            }
+            if t.context.is_empty() {
+                t.context = ".".into();
+            }
+            if t.dockerfile.is_empty() {
+                t.dockerfile = "Dockerfile".into();
+            }
+            Some(t)
+        })
+        .collect();
     // Track tag ownership to detect collisions across Bake targets.
     // Keep borrowed tag keys and a target index. Repeating a large target
     // name per tag can turn a small input into a quadratic allocation.
@@ -729,7 +1143,9 @@ pub fn analyze_docker_bake(
         }
     }
 
+    let mut origins = descriptor_origins(path, src);
     for bt in admitted {
+        inputs.insert((path.clone(), bt.name.clone()), bt.args.clone());
         let mut attrs = DetMap::new();
         attrs.insert("context".into(), bt.context.clone());
         attrs.insert("dockerfile".into(), bt.dockerfile.clone());
@@ -792,7 +1208,7 @@ pub fn analyze_docker_bake(
             attribute_origins: DetMap::new(),
             labels: DetMap::new(),
             edges,
-            origin: None,
+            origin: origins.remove(&bt.name),
         });
     }
     unit
@@ -804,27 +1220,447 @@ pub fn analyze_compose(
     path: &RepoPath,
     src: &str,
     workspace_files: &DetMap<RepoPath, String>,
-    _limits: FuelLimits,
+    limits: FuelLimits,
+) -> UnitFacts {
+    analyze_compose_inputs(path, src, workspace_files, limits, &mut DetMap::new())
+}
+
+fn kv_entries(val: &Value) -> Option<serde_json::Map<String, Value>> {
+    match val {
+        Value::Object(map) => Some(map.clone()),
+        Value::Array(items) => {
+            let mut out = serde_json::Map::new();
+            for item in items {
+                let s = item.as_str()?;
+                let (k, v) = s.split_once('=').map_or_else(
+                    || (s.to_string(), Value::Null),
+                    |(k, v)| (k.into(), v.into()),
+                );
+                out.insert(k, v);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn merge_compose(base: &mut Value, overlay: Value) {
+    merge_compose_at(base, overlay, None);
+}
+
+fn merge_compose_at(base: &mut Value, overlay: Value, field_key: Option<&str>) {
+    if matches!(
+        field_key,
+        Some("args" | "additional_contexts" | "environment" | "labels")
+    ) && let (Some(mut left), Some(right)) = (kv_entries(base), kv_entries(&overlay))
+    {
+        for (k, v) in right {
+            left.insert(k, v);
+        }
+        *base = Value::Object(left);
+        return;
+    }
+    if matches!(
+        field_key,
+        Some(
+            "ports"
+                | "expose"
+                | "dns"
+                | "dns_search"
+                | "tmpfs"
+                | "volumes"
+                | "security_opt"
+                | "cap_add"
+                | "cap_drop"
+                | "include"
+        )
+    ) && let (Value::Array(left), Value::Array(right)) = (&mut *base, &overlay)
+    {
+        for item in right {
+            if item.is_string() || item.is_number() || item.is_boolean() {
+                if !left.contains(item) {
+                    left.push(item.clone());
+                }
+            } else {
+                left.push(item.clone());
+            }
+        }
+        return;
+    }
+    if let Value::Object(left) = base
+        && let Value::Object(right) = overlay
+    {
+        for (key, value) in right {
+            let child_key = key.as_str();
+            merge_compose_at(
+                left.entry(key.clone()).or_insert(Value::Null),
+                value,
+                Some(child_key),
+            );
+        }
+    } else {
+        *base = overlay;
+    }
+}
+
+fn parse_compose_include_item(
+    item: &Value,
+    current_dir: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+) -> Option<(Vec<RepoPath>, bool)> {
+    if let Some(s) = item.as_str() {
+        let p = local_dockerfile(current_dir, ".", s).and_then(|r| RepoPath::new(r).ok())?;
+        return workspace_files.contains_key(&p).then_some((vec![p], false));
+    }
+    let obj = item.as_object()?;
+    let mut partial = false;
+    if let Some(env_file) = obj.get("env_file") {
+        // Unsupported external env_file interpolation marks boundary without reading secrets.
+        let s = serde_json::to_string(env_file).unwrap_or_default();
+        if s.contains('$') {
+            partial = true;
+        }
+    }
+    let base_dir_owned;
+    let base_dir = if let Some(pd) = obj.get("project_directory").and_then(Value::as_str) {
+        base_dir_owned = local_dockerfile(current_dir, ".", pd)?;
+        base_dir_owned.as_str()
+    } else {
+        current_dir
+    };
+    let paths_val = obj.get("path")?;
+    let raw_paths: Vec<&str> = if let Some(s) = paths_val.as_str() {
+        vec![s]
+    } else {
+        let arr = paths_val.as_array()?;
+        arr.iter().filter_map(Value::as_str).collect()
+    };
+    if raw_paths.is_empty() {
+        return None;
+    }
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for rp in raw_paths {
+        let child = local_dockerfile(base_dir, ".", rp).and_then(|r| RepoPath::new(r).ok())?;
+        if !workspace_files.contains_key(&child) {
+            return None;
+        }
+        resolved.push(child);
+    }
+    Some((resolved, partial))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_compose_extends(
+    svc_name: &str,
+    file: &RepoPath,
+    svc: &Value,
+    file_services: &DetMap<RepoPath, serde_json::Map<String, Value>>,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    depth: usize,
+    visited: &mut DetSet<(RepoPath, String)>,
+    remaining: &mut usize,
+    partial: &mut bool,
+) -> Option<Value> {
+    let ext = match svc.get("extends") {
+        Some(v) => v,
+        None => return Some(svc.clone()),
+    };
+    if depth > limits.max_expr_depth.min(32) {
+        *partial = true;
+        return None;
+    }
+    let (parent_name, parent_file_opt) = if let Some(s) = ext.as_str() {
+        (s.to_string(), None)
+    } else if let Some(obj) = ext.as_object() {
+        let sname = obj.get("service").and_then(Value::as_str)?.to_string();
+        let pf = obj.get("file").and_then(Value::as_str).map(String::from);
+        (sname, pf)
+    } else {
+        *partial = true;
+        return None;
+    };
+    let parent_file = if let Some(ref rel) = parent_file_opt {
+        let Some(p) = local_dockerfile(file.parent().unwrap_or(""), ".", rel)
+            .and_then(|s| RepoPath::new(s).ok())
+        else {
+            *partial = true;
+            return None;
+        };
+        p
+    } else {
+        file.clone()
+    };
+    let parent_key = (parent_file.clone(), parent_name.clone());
+    if !visited.insert(parent_key.clone()) {
+        *partial = true;
+        return None;
+    }
+    let parent_raw = if let Some(map) = file_services.get(&parent_file) {
+        map.get(&parent_name).cloned()
+    } else if let Some(text) = workspace_files.get(&parent_file) {
+        if text.len() > *remaining {
+            *partial = true;
+            visited.remove(&parent_key);
+            return None;
+        }
+        *remaining -= text.len();
+        serde_saphyr::from_str::<Value>(text)
+            .ok()
+            .and_then(|d| d.get("services")?.as_object()?.get(&parent_name).cloned())
+    } else {
+        None
+    };
+    let Some(parent_raw) = parent_raw else {
+        *partial = true;
+        visited.remove(&parent_key);
+        return None;
+    };
+    let mut resolved_parent = resolve_compose_extends(
+        &parent_name,
+        &parent_file,
+        &parent_raw,
+        file_services,
+        workspace_files,
+        limits,
+        depth + 1,
+        visited,
+        remaining,
+        partial,
+    )?;
+    visited.remove(&parent_key);
+    // Rebase inherited `build.context` from parent file dir when child omits `build.context`.
+    if parent_file != *file
+        && let Some(p_build) = resolved_parent.get_mut("build")
+        && let Some(p_dir) = parent_file.parent()
+        && !p_dir.is_empty()
+    {
+        let p_ctx = if let Some(s) = p_build.as_str() {
+            Some(s.to_string())
+        } else {
+            p_build
+                .as_object()
+                .and_then(|o| o.get("context").and_then(Value::as_str).map(String::from))
+        };
+        if let Some(ctx) = p_ctx
+            && let Some(rebased) = local_dockerfile(p_dir, &ctx, ".")
+                .map(|s| s.strip_suffix("/.").unwrap_or(&s).to_string())
+        {
+            if let Some(obj) = p_build.as_object_mut() {
+                obj.insert("context".into(), Value::String(rebased));
+            } else {
+                let mut m = serde_json::Map::new();
+                m.insert("context".into(), Value::String(rebased));
+                *p_build = Value::Object(m);
+            }
+        }
+    }
+    let mut child = svc.clone();
+    if let Some(obj) = child.as_object_mut() {
+        obj.remove("extends");
+    }
+    merge_compose(&mut resolved_parent, child);
+    let _ = svc_name;
+    Some(resolved_parent)
+}
+
+fn descriptor_origins(path: &RepoPath, src: &str) -> DetMap<String, OriginSpan> {
+    let mut origins = DetMap::new();
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim();
+        let key = trimmed
+            .strip_prefix("target ")
+            .and_then(|s| s.split_once('{').map(|x| x.0))
+            .or_else(|| trimmed.split_once(':').map(|x| x.0));
+        if let Some(key) = key {
+            let key = key.trim().trim_matches(['"', '\'']);
+            origins.entry(key.into()).or_insert_with(|| OriginSpan {
+                template_span: FileSpan {
+                    path: path.clone(),
+                    span: SourceSpan::new(start as u32, offset as u32),
+                },
+                value_origin: None,
+                helper_chain: vec![],
+            });
+        }
+    }
+    origins
+}
+
+pub(crate) fn analyze_compose_inputs(
+    path: &RepoPath,
+    src: &str,
+    workspace_files: &DetMap<RepoPath, String>,
+    limits: FuelLimits,
+    inputs: &mut BuildInputs,
 ) -> UnitFacts {
     let mut unit = empty_docker_unit(path, src, LanguageId::Dockerfile);
-    let base_dir = path.parent().unwrap_or("");
-    let Ok(doc) = serde_saphyr::from_str::<Value>(src) else {
+    let mut queue: Vec<(Vec<RepoPath>, usize)> = vec![(vec![path.clone()], 0usize)];
+    let mut seen = DetSet::new();
+    let mut services: DetMap<String, (Value, RepoPath, Option<OriginSpan>)> = DetMap::new();
+    let mut file_services: DetMap<RepoPath, serde_json::Map<String, Value>> = DetMap::new();
+    let mut remaining = limits.max_workspace_bytes;
+    let mut partial = false;
+    while let Some((file_group, depth)) = queue.pop() {
+        let Some(primary_file) = file_group.first().cloned() else {
+            continue;
+        };
+        if depth > limits.max_expr_depth || seen.len() >= limits.max_iac_variants {
+            partial = true;
+            continue;
+        }
+        let mut merged_doc: Option<Value> = None;
+        let mut origins: DetMap<String, OriginSpan> = DetMap::new();
+        for f in &file_group {
+            let text = if f == path {
+                src
+            } else if let Some(data) = workspace_files.get(f) {
+                data.as_str()
+            } else {
+                partial = true;
+                continue;
+            };
+            if text.len() > remaining || !seen.insert(f.clone()) {
+                partial = true;
+                continue;
+            }
+            remaining -= text.len();
+            let Ok(doc) = serde_saphyr::from_str::<Value>(text) else {
+                unit.boundary_notices.push((
+                    DiagnosticCode::InvalidKubernetesYaml.as_str().into(),
+                    "Cannot parse Compose YAML document".into(),
+                ));
+                continue;
+            };
+            origins.extend(descriptor_origins(f, text));
+            match merged_doc.as_mut() {
+                None => merged_doc = Some(doc),
+                Some(base) => merge_compose(base, doc),
+            }
+        }
+        let Some(mut doc) = merged_doc else {
+            continue;
+        };
+        let file = primary_file;
+        if &file == path {
+            let (stem, ext) = file
+                .file_name()
+                .rsplit_once('.')
+                .unwrap_or(("compose", "yaml"));
+            let overlay = local_dockerfile(
+                file.parent().unwrap_or(""),
+                ".",
+                &format!("{stem}.override.{ext}"),
+            )
+            .and_then(|s| RepoPath::new(s).ok());
+            if let Some(overlay) = overlay
+                && let Some(data) = workspace_files.get(&overlay)
+            {
+                if data.len() > remaining {
+                    partial = true;
+                    continue;
+                }
+                remaining -= data.len();
+                let Ok(patch) = serde_saphyr::from_str::<Value>(data) else {
+                    partial = true;
+                    continue;
+                };
+                merge_compose(&mut doc, patch);
+                origins.extend(descriptor_origins(&overlay, data));
+            }
+        }
+        if let Some(includes) = doc.get("include") {
+            if let Some(items) = includes.as_array() {
+                for item in items {
+                    if queue.len() >= limits.max_iac_variants {
+                        partial = true;
+                        break;
+                    }
+                    if let Some((children, item_partial)) = parse_compose_include_item(
+                        item,
+                        file.parent().unwrap_or(""),
+                        workspace_files,
+                    ) {
+                        partial |= item_partial;
+                        queue.push((children, depth + 1));
+                    } else {
+                        partial = true;
+                    }
+                }
+            } else {
+                partial = true;
+            }
+        }
+        if let Some(map) = doc.get_mut("services").and_then(Value::as_object_mut) {
+            let taken = std::mem::take(map);
+            file_services.insert(file.clone(), taken.clone());
+            for (name, svc) in taken {
+                if services.len() >= limits.max_graph_nodes {
+                    partial = true;
+                    break;
+                }
+                if services.contains_key(&name) {
+                    partial = true;
+                    continue;
+                }
+                let origin = origins.remove(&name);
+                services.insert(name, (svc, file.clone(), origin));
+            }
+        }
+    }
+    let mut resolved_services: DetMap<String, (Value, RepoPath, Option<OriginSpan>)> =
+        DetMap::new();
+    for (name, (svc, file, origin)) in services {
+        let mut visited = DetSet::from([(file.clone(), name.clone())]);
+        if let Some(resolved) = resolve_compose_extends(
+            &name,
+            &file,
+            &svc,
+            &file_services,
+            workspace_files,
+            limits,
+            0,
+            &mut visited,
+            &mut remaining,
+            &mut partial,
+        ) {
+            resolved_services.insert(name, (resolved, file, origin));
+        } else {
+            partial = true;
+        }
+    }
+    let services = resolved_services;
+    if partial {
         unit.boundary_notices.push((
-            DiagnosticCode::InvalidKubernetesYaml.as_str().into(),
-            "Cannot parse Compose YAML document".into(),
+            "fouine.boundary.unresolved_build".into(),
+            "Unsupported, missing, ambiguous or cyclic Compose input".into(),
         ));
-        return unit;
-    };
-    let Some(services) = doc.get("services").and_then(Value::as_object) else {
-        return unit;
-    };
-    for (svc_name, svc) in services {
+    }
+    for (svc_name, (svc, file, origin)) in services {
+        let base_dir = file.parent().unwrap_or("");
         let mut attrs = DetMap::new();
         let mut edges = Vec::new();
         if let Some(img) = svc.get("image").and_then(Value::as_str) {
             attrs.insert("image".into(), img.to_string());
         }
         if let Some(build) = svc.get("build") {
+            inputs.insert(
+                (path.clone(), svc_name.clone()),
+                string_map(build.get("args")),
+            );
+            for (name, target) in string_map(build.get("additional_contexts")) {
+                if let Some(service) = target.strip_prefix("service:") {
+                    edges.push(ResourceEdge {
+                        target_kind: "ComposeService".into(),
+                        target_name: service.into(),
+                        target_namespace: Some(name),
+                        relation: "uses_context".into(),
+                    });
+                }
+            }
             let (ctx, df, target) = if let Some(s) = build.as_str() {
                 (s.to_string(), "Dockerfile".to_string(), None)
             } else if let Some(obj) = build.as_object() {
@@ -884,7 +1720,7 @@ pub fn analyze_compose(
             attribute_origins: DetMap::new(),
             labels: DetMap::new(),
             edges,
-            origin: None,
+            origin,
         });
     }
     unit

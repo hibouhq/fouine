@@ -207,6 +207,14 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum RulesAction {
+    /// Verify the official signed checksums, pack version and engine compatibility offline.
+    VerifyRelease {
+        rpack: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        sigstore_dir: PathBuf,
+    },
     /// Compile YAML rules & taint models into a deterministic `FRPK` `.rpack` bundle.
     Compile {
         dir: PathBuf,
@@ -265,6 +273,9 @@ enum RulesAction {
         trust_policy: Option<PathBuf>,
         #[arg(long)]
         min_snapshot_epoch: Option<u64>,
+        /// Require official keyless proof files under DIR/<version>/ before caching.
+        #[arg(long)]
+        sigstore_dir: Option<PathBuf>,
         #[arg(long, env = "FOUINE_OCI_TOKEN")]
         token: Option<String>,
     },
@@ -291,6 +302,9 @@ enum RulesAction {
         impact: Option<PathBuf>,
         #[arg(long)]
         default_registry: Option<String>,
+        /// Require official keyless proof files under DIR/<version>/ before caching.
+        #[arg(long)]
+        sigstore_dir: Option<PathBuf>,
         #[arg(long, env = "FOUINE_OCI_TOKEN")]
         token: Option<String>,
     },
@@ -388,6 +402,15 @@ enum CacheAction {
 
 #[derive(Subcommand)]
 enum BenchAction {
+    /// Score internal CI evidence against a separately reviewed, pinned holdout.
+    Score {
+        #[arg(long)]
+        labels: PathBuf,
+        #[arg(long)]
+        labels_sha256: String,
+        #[arg(long, required = true)]
+        observations: Vec<PathBuf>,
+    },
     Compare {
         #[arg(long)]
         candidate: PathBuf,
@@ -1010,8 +1033,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 rpack_cache_dir,
                 trust_policy,
                 min_snapshot_epoch,
+                sigstore_dir,
                 token,
             } => {
+                if trust_policy.is_some() && sigstore_dir.is_some() {
+                    return Err(
+                        "select either an official Sigstore proof or a private trust policy".into(),
+                    );
+                }
                 if let Some(policy_path) = trust_policy.as_deref() {
                     cmd_rules_pull_with_policy(
                         &workspace,
@@ -1029,9 +1058,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         config.as_deref(),
                         rpack_cache_dir.as_deref(),
                         oci_ref.as_deref(),
+                        sigstore_dir.as_deref(),
                         token,
                     )?;
                 }
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::VerifyRelease {
+                rpack,
+                version,
+                sigstore_dir,
+            } => {
+                rules_cmd::verify_release(&rpack, &version, &sigstore_dir)?;
                 Ok(ExitCode::SUCCESS)
             }
             RulesAction::Upgrade {
@@ -1045,6 +1083,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 dry_run,
                 impact,
                 default_registry,
+                sigstore_dir,
                 token,
             } => {
                 let level = if patch {
@@ -1063,6 +1102,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     dry_run,
                     impact.as_deref(),
                     default_registry.as_deref(),
+                    sigstore_dir.as_deref(),
                     token,
                 )?;
                 Ok(ExitCode::SUCCESS)
@@ -1230,6 +1270,41 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         },
         Commands::Bench { action } => match action {
+            BenchAction::Score {
+                labels,
+                labels_sha256,
+                observations,
+            } => {
+                use fouine_bench::holdout::{FrozenSuite, Observations};
+                use std::io::Read;
+                fn bounded(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                    let mut data = Vec::new();
+                    const LIMIT: u64 = 32 * 1024 * 1024;
+                    fs::File::open(path)?
+                        .take(LIMIT + 1)
+                        .read_to_end(&mut data)?;
+                    if data.len() as u64 > LIMIT {
+                        return Err("holdout input exceeds 32 MiB".into());
+                    }
+                    Ok(data)
+                }
+                let bytes = bounded(&labels)?;
+                if fouine_cache::sha256_hex(&bytes) != labels_sha256 {
+                    return Err("holdout labels digest mismatch".into());
+                }
+                let suite: FrozenSuite = serde_json::from_slice(&bytes)?;
+                let mut results = Vec::new();
+                for path in observations {
+                    let bytes = bounded(&path)?;
+                    let run: Observations = serde_json::from_slice(&bytes)?;
+                    let tool = run.tool.clone();
+                    let binary = run.binary_sha256.clone();
+                    let score = suite.score(run, &labels_sha256)?;
+                    results.push(serde_json::json!({"tool":tool,"binary_sha256":binary,"labels_sha256":labels_sha256,"observations_sha256":fouine_cache::sha256_hex(&bytes),"score":score}));
+                }
+                println!("{}", serde_json::to_string_pretty(&results)?);
+                Ok(ExitCode::SUCCESS)
+            }
             BenchAction::Compare {
                 candidate,
                 baselines,

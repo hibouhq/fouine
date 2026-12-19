@@ -215,6 +215,9 @@ struct RuntimePack {
     excluded_rule_ids: DetSet<String>,
 }
 
+type LangBucket = (Vec<usize>, OnceLock<prefilter::IndexedPrefilter>);
+type LangBuckets = DetMap<LanguageId, LangBucket>;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CompiledRulePack {
     pub format_version: u32,
@@ -234,6 +237,8 @@ pub struct CompiledRulePack {
     pub taint_model_pack_digest: ContentDigest,
     #[serde(skip)]
     prefilters: OnceLock<DetMap<LanguageId, PrefilterIndex>>,
+    #[serde(skip)]
+    lang_buckets: OnceLock<LangBuckets>,
     #[serde(skip)]
     secret_matcher: OnceLock<SecretMatcher>,
     #[serde(skip)]
@@ -369,6 +374,19 @@ impl CompiledRulePack {
     }
 
     fn from_parts_with_secrets(
+        rules: Vec<CompiledRule>,
+        secret_rules: Vec<CompiledSecretRule>,
+        taint_models: TaintModelSet,
+    ) -> Self {
+        let mut pack = Self::from_parts_unchecked(rules, secret_rules, taint_models);
+        let derived = pack
+            .derive_min_engine_version()
+            .unwrap_or_else(|_| FRPK_V2_ENGINE_FLOOR.into());
+        pack.min_engine_version = derived;
+        pack
+    }
+
+    fn from_parts_unchecked(
         mut rules: Vec<CompiledRule>,
         mut secret_rules: Vec<CompiledSecretRule>,
         taint_models: TaintModelSet,
@@ -392,7 +410,7 @@ impl CompiledRulePack {
             &[&rules_json, &secret_json, &models_json],
         );
 
-        let pack = Self {
+        Self {
             format_version: RPACK_FORMAT,
             min_engine_version: FRPK_V2_ENGINE_FLOOR.into(),
             bundle_version: default_bundle_version(),
@@ -405,20 +423,12 @@ impl CompiledRulePack {
             taint_model_pack_digest,
             excluded_rule_ids: DetSet::new(),
             prefilters: OnceLock::new(),
+            lang_buckets: OnceLock::new(),
             secret_matcher: OnceLock::new(),
             known_ids_cache: OnceLock::new(),
             top_level_regex_cache: OnceLock::new(),
             metadata: OnceLock::new(),
-        };
-        let derived = pack
-            .derive_min_engine_version()
-            .unwrap_or_else(|_| FRPK_V2_ENGINE_FLOOR.into());
-        let mut pack = pack;
-        pack.min_engine_version = derived;
-        let _ = pack.ensure_prefilters();
-        let _ = pack.ensure_secret_matcher();
-        let _ = pack.ensure_top_level_regex_index();
-        pack
+        }
     }
 
     pub fn empty() -> Self {
@@ -1012,8 +1022,7 @@ impl CompiledRulePack {
             }
         }
         drop(ids);
-        let mut pack =
-            Self::from_parts_with_secrets(wire.rules, wire.secret_rules, wire.taint_models);
+        let mut pack = Self::from_parts_unchecked(wire.rules, wire.secret_rules, wire.taint_models);
         let derived_str = pack
             .derive_min_engine_version()
             .map_err(|e| serde_json::Error::custom(e.message))?;
@@ -1105,6 +1114,72 @@ impl CompiledRulePack {
         self.needs_cst_parse_for_path(lang, None, source, disable_prefilter)
     }
 
+    fn ensure_lang_buckets(&self) -> &LangBuckets {
+        self.lang_buckets.get_or_init(|| {
+            let mut map: LangBuckets = DetMap::new();
+            for (idx, r) in self.rules.iter().enumerate() {
+                if r.pattern_expr.is_none() && r.rule_clause.is_none() && r.dynamic_taint.is_none()
+                {
+                    continue;
+                }
+                for &lang in &r.languages {
+                    map.entry(lang)
+                        .or_insert_with(|| (Vec::new(), OnceLock::new()))
+                        .0
+                        .push(idx);
+                }
+            }
+            map
+        })
+    }
+
+    fn candidate_indices_for_path(
+        &self,
+        lang: LanguageId,
+        rel_path: Option<&str>,
+        source: &str,
+        disable_prefilter: bool,
+    ) -> Vec<usize> {
+        let buckets = self.ensure_lang_buckets();
+        if disable_prefilter {
+            let mut out = buckets
+                .get(&lang)
+                .map(|(idxs, _)| idxs.clone())
+                .unwrap_or_default();
+            if lang == LanguageId::C
+                && LanguageId::is_c_header_path(rel_path)
+                && let Some((cpp_idxs, _)) = buckets.get(&LanguageId::Cpp)
+            {
+                out.extend_from_slice(cpp_idxs);
+                out.sort_unstable();
+                out.dedup();
+            }
+            return out;
+        }
+        let query_bucket = |target_lang: LanguageId| -> Vec<usize> {
+            let Some((idxs, lock)) = buckets.get(&target_lang) else {
+                return Vec::new();
+            };
+            let pf = lock.get_or_init(|| {
+                prefilter::IndexedPrefilter::compile_borrowed(
+                    idxs.iter()
+                        .map(|&idx| (idx, self.rules[idx].pattern_expr.as_ref())),
+                )
+            });
+            pf.candidate_indices(source.as_bytes())
+        };
+        let mut out = query_bucket(lang);
+        if lang == LanguageId::C && LanguageId::is_c_header_path(rel_path) {
+            let extra = query_bucket(LanguageId::Cpp);
+            if !extra.is_empty() {
+                out.extend(extra);
+                out.sort_unstable();
+                out.dedup();
+            }
+        }
+        out
+    }
+
     /// Path- and Aho-Corasick-prefiltered check deciding whether `source` at `rel_path` requires
     /// `tree-sitter` CST parsing for any CST or `dynamic_taint` rule.
     pub fn needs_cst_parse_for_path(
@@ -1122,15 +1197,8 @@ impl CompiledRulePack {
                 && LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
                 && rel_path.is_none_or(|p| r.matches_path(p))
         };
-        if disable_prefilter {
-            return self.rules.iter().any(applicable);
-        }
-        let cands = self.candidate_rule_set_for_path(lang, rel_path, source, false);
-        cands.iter().any(|id| {
-            self.rules
-                .binary_search_by(|r| r.id.cmp(id))
-                .is_ok_and(|idx| applicable(&self.rules[idx]))
-        })
+        let cands = self.candidate_indices_for_path(lang, rel_path, source, disable_prefilter);
+        cands.into_iter().any(|idx| applicable(&self.rules[idx]))
     }
 
     fn candidate_rule_set_for_path(
@@ -1195,17 +1263,16 @@ impl CompiledRulePack {
         source: &str,
         disable_prefilter: bool,
     ) -> Vec<CstMatch> {
-        let candidates =
-            self.candidate_rule_set_for_path(lang, rel_path, source, disable_prefilter);
+        let candidates = self.candidate_indices_for_path(lang, rel_path, source, disable_prefilter);
         if candidates.is_empty() {
             return Vec::new();
         }
 
         let mut active_cst: Vec<(RuleId, RuleClause)> = Vec::new();
         let mut active_dt: Vec<&CompiledRule> = Vec::new();
-        for r in &self.rules {
+        for idx in candidates {
+            let r = &self.rules[idx];
             if !LanguageId::rule_matches_unit(&r.languages, lang, rel_path)
-                || !candidates.contains(&r.id)
                 || !rel_path.is_none_or(|p| r.matches_path(p))
             {
                 continue;

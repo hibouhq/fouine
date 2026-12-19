@@ -3,6 +3,10 @@
 Proposed, 2026-12-18. Extends [ADR-018](018-cross-file-effective-iac-build-and-deployment-graph.md)
 and [ADR-012](012-multi-scanner-differential-benchmarking.md).
 
+## Implementation evidence, 2026-12-19
+
+[Capacity measurements and pinned scoring](../../scripts/bench/README.md) cover 30 synthetic repetitions per scale and an offline holdout scorer. Independent labels, approved comparison runs, fixed hardware and large repositories remain release prerequisites for comparative claims.
+
 ## Decision
 
 Aim to outperform the strongest applicable open-source tool on each supported

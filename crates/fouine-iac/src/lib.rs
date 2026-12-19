@@ -3,6 +3,7 @@
 use fouine_core::{ContentDigest, DetMap, DiagnosticCode, FuelLimits, RepoPath};
 use fouine_ir::UnitFacts;
 
+mod build_graph;
 pub mod ci;
 pub mod cloudformation;
 pub mod docker;
@@ -378,6 +379,7 @@ pub fn analyze_iac_workspace(
     }
 
     // 4. Dockerfiles / Containerfiles, Bake, Compose, and apko.
+    let mut builds = docker::BuildInputs::new();
     for (path, src) in files {
         if is_dockerfile_path(path) {
             units.push(docker::analyze_dockerfile_with_limits(
@@ -387,14 +389,27 @@ pub fn analyze_iac_workspace(
                 known_rule_ids,
             ));
         } else if is_docker_bake_path(path) {
-            units.push(docker::analyze_docker_bake(path, src, files, limits));
+            units.push(docker::analyze_docker_bake_inputs(
+                path,
+                src,
+                files,
+                limits,
+                &mut builds,
+            ));
         } else if is_compose_path(path) {
-            units.push(docker::analyze_compose(path, src, files, limits));
+            units.push(docker::analyze_compose_inputs(
+                path,
+                src,
+                files,
+                limits,
+                &mut builds,
+            ));
         } else if is_apko_path(path) {
             units.push(docker::analyze_apko(path, src, limits));
         }
     }
 
+    build_graph::resolve(&mut units, files, builds, limits);
     units.sort_by(|a, b| a.path.cmp(&b.path));
 
     // Enforce workspace-wide graph node and edge budgets deterministically while preserving

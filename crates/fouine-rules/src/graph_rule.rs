@@ -441,6 +441,38 @@ pub fn evaluate_graph_rules_with_limits(
         }
         findings.sort();
         findings.dedup();
+        if language == LanguageId::Dockerfile && findings.len() > 1 {
+            // Collapse findings emitted across multiple identical Bake/Compose build variants
+            // while unioning every contributing dependency path for incremental cache invalidation.
+            let mut merged: Vec<AstFindingCandidate> = Vec::with_capacity(findings.len());
+            for cand in findings.drain(..) {
+                let key_tpl = cand.origin.as_ref().map(|o| &o.template_span);
+                let key_val = cand.origin.as_ref().and_then(|o| o.value_origin.as_ref());
+                if let Some(prev) = merged.iter_mut().find(|p| {
+                    p.rule_id == cand.rule_id
+                        && p.span == cand.span
+                        && p.origin.as_ref().map(|o| &o.template_span) == key_tpl
+                        && p.origin.as_ref().and_then(|o| o.value_origin.as_ref()) == key_val
+                }) {
+                    if let (Some(prev_deps), Some(cand_deps)) =
+                        (prev.dependencies.as_mut(), cand.dependencies)
+                    {
+                        for f in cand_deps.files {
+                            if !prev_deps.files.contains(&f) {
+                                prev_deps.files.push(f);
+                            }
+                        }
+                        prev_deps.files.sort();
+                        if prev_deps.files.len() > 1 {
+                            prev_deps.scope = FindingDependencyKind::Workspace;
+                        }
+                    }
+                } else {
+                    merged.push(cand);
+                }
+            }
+            *findings = merged;
+        }
     }
 }
 
@@ -474,7 +506,10 @@ fn compute_iac_dependencies(
     let is_kustomize = dep_unit.starts_with("kustomize:");
     let is_helm = language == LanguageId::Helm || dep_unit.starts_with("helm:");
 
-    if language == LanguageId::Terraform || is_kustomize {
+    if language == LanguageId::Terraform
+        || is_kustomize
+        || (language == LanguageId::Dockerfile && files.len() > 1)
+    {
         return FindingDependencies {
             scope: FindingDependencyKind::Workspace,
             scope_path: None,

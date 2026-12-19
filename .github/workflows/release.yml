@@ -69,13 +69,20 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             export MACOSX_DEPLOYMENT_TARGET="11.0"
           fi
-          cargo build --locked --release --target "${{ matrix.target }}" -p fouine-cli
+          cargo build --locked --release --features sigstore --target "${{ matrix.target }}" -p fouine-cli
 
       - name: Stage release binary
         shell: bash
         run: |
           mkdir -p dist
           cp "./target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          size="$(wc -c < "dist/${{ matrix.asset }}")"
+          max_bytes=47185920
+          echo "Binary ${{ matrix.asset }} size: ${size} bytes (budget: ${max_bytes} bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$size" -gt "$max_bytes" ]; then
+            echo "error: ${{ matrix.asset }} (${size} bytes) exceeded ${max_bytes}-byte binary size budget" >&2
+            exit 1
+          fi
           if [ "${{ runner.os }}" = "macOS" ]; then
             actual_arch="$(lipo -archs "dist/${{ matrix.asset }}")"
             [ "$actual_arch" = "${{ matrix.macos_arch }}" ] || {

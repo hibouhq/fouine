@@ -203,7 +203,7 @@ Use these lists as starting points for review. Verify permission separately for 
 | CodeQL CLI | GitHub CodeQL terms | Only academic research, demonstration, and analysis of open-source codebases. Use on a codebase that is not open source needs GitHub Advanced Security. |
 | Foxguard (`0security`) | MIT or Apache-2.0, enterprise folder source-available | "production use needs a license key" for the enterprise part. |
 
-Licence file not fetched: Sparse, GCC, Clang, mobsfscan, Sobelow, Kubesec, phpcs-security-audit, Security Code Scan, cdxgen, Qryon. For gosec, Nuclei templates, Flawfinder, PHP_CodeSniffer, Dependency-Track and the SonarQube server, the licence comes from the repository page, not the file.
+Licence file not fetched: Sparse, GCC, Clang, mobsfscan, Sobelow, Kubesec, phpcs-security-audit, Security Code Scan, cdxgen, Qryon. For Nuclei templates, PHP_CodeSniffer, Dependency-Track and the SonarQube server, the licence comes from the repository page, not the file.
 
 ## 4. Rule sets
 
@@ -338,3 +338,13 @@ Licences and data terms:
 - CISA KEV licence: https://www.cisa.gov/sites/default/files/licenses/kev/license.txt
 - MITRE CWE terms: https://cwe.mitre.org/about/termsofuse.html
 - Papers and tools on planted defects: linked in section 7.
+
+
+## Upstream license file audit, 2026-12-19
+
+Only license files were retrieved via the GitHub licenses API. Both tools remain blocked for comparisons pending separate review of the pinned distribution, rules, corpus and use.
+
+| File | License text | SHA-256 of decoded bytes |
+|---|---|---|
+| [gosec LICENSE.txt](https://github.com/securego/gosec/blob/master/LICENSE.txt) | Apache-2.0 | `2be0a81f30d2b73cb3b5182b969175245042158735fcc8af133929212c772e78` |
+| [Flawfinder COPYING](https://github.com/david-a-wheeler/flawfinder/blob/master/COPYING) | GPL v2 text. The [project license declaration](https://github.com/david-a-wheeler/flawfinder#license) specifies version 2 or later. | `dcc100d4161cc0b7177545ab6e47216f84857cda3843847c792a25289852dcaa` |

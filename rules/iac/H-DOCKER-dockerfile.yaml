@@ -8,19 +8,19 @@ rules:
     languages: [dockerfile]
     cwe: [CWE-250]
     severity: WARNING
-    message: "Final Dockerfile runtime stage `{name}` runs as root without dropping privileges via USER (CWE-250)."
+    message: "Selected Dockerfile stage `{name}` runs as root without dropping privileges via USER (CWE-250)."
     match:
       kinds: [DockerStage]
       where:
-        - attr: is_final_stage
+        - attr: is_selected_stage
           op: eq
           value: "true"
-        - attr: base_image
-          op: not_regex
-          value: "^(scratch|.*:nonroot)$"
+        - attr: user_known
+          op: eq
+          value: "true"
         - attr: user
           op: regex
-          value: "^(|root|0|0:.*)$"
+          value: "^(root|0+)(:.*)?$"
   - kind: GraphRule
     id: H-DOCKER-002
     concern: security

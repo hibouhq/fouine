@@ -11,6 +11,7 @@ use fouine_core::{ContentDigest, DetMap, DetSet, RepoPath};
 use fouine_ir::UnitFacts;
 use fouine_rules::normalize_cwe_string;
 
+pub mod holdout;
 pub mod runner;
 pub use runner::{BenchRunMetrics, RunnerSpec, execute_bench_run, render_bench_run_markdown};
 

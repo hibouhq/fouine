@@ -20,6 +20,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 deny = [
     { name = "openssl-sys", reason = "ADR-002/013: static rustls builds forbid OpenSSL dynamic linking" },
+    { name = "rsa", reason = "RUSTSEC-2023-0071: Marvin timing side-channel; verify signatures via aws-lc-rs" },
 ]
 
 [advisories]

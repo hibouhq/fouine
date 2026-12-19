@@ -9,7 +9,7 @@ and [ADR-013](013-licensing-supply-chain-and-roadmap.md) §2.
 
 **Implementation status (2026-12-19)**
 
-The release workflow signs checksums covering both the runtime and a separate zstd fixture archive. The optional Ed25519 publishing path is restricted to third-party owners. Native Sigstore verification in pull and upgrade remains open.
+The release workflow signs checksums covering both the runtime and a separate zstd fixture archive. The optional Ed25519 publishing path is restricted to third-party owners. Release binaries include opt-in offline Sigstore verification for pull and upgrade. Validation on an official tagged release remains open.
 
 The OCI client requires the token realm and upload endpoint to share the
 registry scheme, host and port. Deployments with a separate authentication
@@ -407,8 +407,20 @@ a **stateless local blob cache**, and **one unified `.fouine.yaml` repository co
   2. Consumers pin immutable `@sha256:<digest>` refs in `.fouine.yaml` and Hibou's
      `scancatalog`, verifiable out-of-band via `gh attestation verify` / `cosign verify-blob`
      pinned to workflow identity `hibouhq/fouine/.github/workflows/release-rules.yml@refs/tags/rules/v*`.
-  3. Future native verification inside `fouine rules pull/upgrade` will verify Sigstore /
-     GitHub OIDC bundles directly against that workflow identity (zero key rotation needed).
+  3. Release builds enable the `sigstore` feature. Set `--sigstore-dir DIR` on
+     `rules pull` or `rules upgrade` to require `DIR/VERSION/SHA256SUMS` and
+     `DIR/VERSION/SHA256SUMS.sigstore.json` for each requested download.
+     Each file is limited to 1 MiB. The production trust root ships with the verifier.
+     The issuer must equal `https://token.actions.githubusercontent.com` and the
+     certificate identity must match the exact official workflow URL and version tag.
+     The signed runtime checksum and OCI digest pin are independent checks.
+     This mode requires official SemVer tags and excludes private packs and
+     third-party trust policies. Missing support or proofs fail closed when requested.
+     Without the flag existing pin verification applies.
+  4. `rules verify-release PACK --version VERSION --sigstore-dir DIR` checks the
+     runtime offline. Official publishing also checks every listed artifact, including
+     the test archive, and exercises wrong-tag and altered-checksum rejection.
+     Rehearse rollback separately using [the compatibility matrix](../../scripts/RELEASE-REHEARSAL.md).
 - **Optional Ed25519 retained strictly for third-party / air-gapped packs:** `fouine rules keygen`,
   `--signing-key`, and `.fouine.yaml` `publicKey: "ed25519:<hex>"` remain supported for
   self-hosted or non-GitHub OCI registries (GitLab, Codeberg, Forgejo, Artifactory) where
