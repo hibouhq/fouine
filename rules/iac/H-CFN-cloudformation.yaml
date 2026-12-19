@@ -1,0 +1,45 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-CFN-001
+    concern: security
+    name: public-s3-acl
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: WARNING
+    message: "CloudFormation bucket enables a public ACL. Use private ownership or scope access through a bucket policy."
+    match:
+      kinds: [AWS::S3::Bucket]
+      where:
+        - attr: public_acl_enabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-002
+    concern: security
+    name: unrestricted-ingress
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "CloudFormation security group ingress permits all protocols from the internet. Limit the protocols and source networks."
+    match:
+      kinds: [AWS::EC2::SecurityGroup, AWS::EC2::SecurityGroupIngress]
+      where:
+        - attr: unrestricted_ingress
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-003
+    concern: security
+    name: ebs-encryption-disabled
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "CloudFormation EBS volume explicitly disables encryption. Enable volume encryption."
+    match:
+      kinds: [AWS::EC2::Volume]
+      where:
+        - attr: ebs_encryption_disabled
+          op: eq
+          value: "true"

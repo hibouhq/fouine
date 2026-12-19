@@ -373,6 +373,121 @@ fn substitute_jinja_defaults(
     out
 }
 
+fn disables_ansible_cert_validation(task: &serde_json::Map<String, Value>) -> bool {
+    [
+        "uri",
+        "get_url",
+        "ansible.builtin.uri",
+        "ansible.builtin.get_url",
+        "ansible.legacy.uri",
+        "ansible.legacy.get_url",
+    ]
+    .iter()
+    .any(|module| {
+        let Some(value) = task.get(*module).filter(|v| v.is_object() || v.is_null()) else {
+            return false;
+        };
+        let inline = value.get("validate_certs");
+        let args = task.get("args").and_then(|v| v.get("validate_certs"));
+        match (inline, args) {
+            (Some(a), Some(b)) => a.as_bool() == Some(false) && b.as_bool() == Some(false),
+            (Some(v), None) | (None, Some(v)) => v.as_bool() == Some(false),
+            _ => false,
+        }
+    })
+}
+
+type Spanned<T> = serde_saphyr::Spanned<T>;
+
+fn located_origin(
+    path: &RepoPath,
+    src: &str,
+    location: serde_saphyr::Location,
+) -> Option<OriginSpan> {
+    let span = location.span();
+    let mut start = usize::try_from(span.byte_offset()?).ok()?;
+    if start >= src.len() {
+        return None;
+    }
+    let len = span
+        .byte_len()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0);
+    let mut end = start.saturating_add(len).min(src.len());
+    if src.get(start..end).is_none_or(|s| s.trim().is_empty()) {
+        while start < src.len() && matches!(src.as_bytes()[start], b' ' | b'\t') {
+            start += 1;
+        }
+        if src
+            .as_bytes()
+            .get(start)
+            .is_some_and(|b| matches!(b, b'\r' | b'\n'))
+        {
+            while start < src.len() && src.as_bytes()[start].is_ascii_whitespace() {
+                start += 1;
+            }
+        }
+        if start >= src.len() {
+            return None;
+        }
+        end = src[start..]
+            .find(['\r', '\n'])
+            .map_or(src.len(), |rel| start + rel);
+        while end > start && matches!(src.as_bytes()[end - 1], b' ' | b'\t') {
+            end -= 1;
+        }
+        if src.get(start..end).is_none_or(|s| s.trim().is_empty()) {
+            return None;
+        }
+    }
+    Some(OriginSpan {
+        template_span: FileSpan {
+            path: path.clone(),
+            span: SourceSpan::new(u32::try_from(start).ok()?, u32::try_from(end).ok()?),
+        },
+        value_origin: None,
+        helper_chain: Vec::new(),
+    })
+}
+
+const ANSIBLE_TASK_LISTS: [&str; 7] = [
+    "pre_tasks",
+    "tasks",
+    "post_tasks",
+    "handlers",
+    "block",
+    "rescue",
+    "always",
+];
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct AnsibleLocations {
+    name: Option<Spanned<String>>,
+    pre_tasks: Vec<Spanned<Self>>,
+    tasks: Vec<Spanned<Self>>,
+    post_tasks: Vec<Spanned<Self>>,
+    handlers: Vec<Spanned<Self>>,
+    block: Vec<Spanned<Self>>,
+    rescue: Vec<Spanned<Self>>,
+    always: Vec<Spanned<Self>>,
+}
+
+impl AnsibleLocations {
+    fn children(&self, key: &str) -> &[Spanned<Self>] {
+        match key {
+            "pre_tasks" => &self.pre_tasks,
+            "tasks" => &self.tasks,
+            "post_tasks" => &self.post_tasks,
+            "handlers" => &self.handlers,
+            "block" => &self.block,
+            "rescue" => &self.rescue,
+            "always" => &self.always,
+            _ => &[],
+        }
+    }
+}
+
 /// Analyzes Ansible task/playbook YAML files with role `defaults/main.yml` provenance.
 pub fn analyze_ansible(
     path: &RepoPath,
@@ -394,7 +509,20 @@ pub fn analyze_ansible(
         return facts;
     };
 
-    for (idx, item) in items.iter().enumerate() {
+    let locations = serde_saphyr::from_str::<Vec<Spanned<AnsibleLocations>>>(src).ok();
+    let mut pending = vec![(
+        items.iter().enumerate(),
+        locations.as_deref().unwrap_or(&[]),
+        0,
+    )];
+    while let Some((iter, locations, depth)) = pending.last_mut() {
+        let Some((index, item)) = iter.next() else {
+            pending.pop();
+            continue;
+        };
+        let depth = *depth;
+        let location = locations.get(index);
+        let idx = facts.resources.len();
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -412,6 +540,31 @@ pub fn analyze_ansible(
             .to_string();
         let mut attrs = DetMap::new();
         attrs.insert("source_kind".to_string(), "ansible".to_string());
+        for key in ANSIBLE_TASK_LISTS.into_iter().rev() {
+            if let Some(tasks) = obj
+                .get(key)
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                if depth < limits.max_expr_depth {
+                    let children = location.map_or(&[][..], |at| at.value.children(key));
+                    pending.push((tasks.iter().enumerate(), children, depth + 1));
+                } else if !facts
+                    .boundary_notices
+                    .iter()
+                    .any(|(code, _)| code == "fouine.boundary.ansible_depth")
+                {
+                    facts.boundary_notices.push((
+                        "fouine.boundary.ansible_depth".into(),
+                        "Ansible task nesting limit exceeded".into(),
+                    ));
+                }
+            }
+        }
+        let certs_disabled = disables_ansible_cert_validation(obj);
+        if certs_disabled {
+            attrs.insert("certificate_validation_disabled".into(), "true".into());
+        }
         let mut prov = Vec::new();
         if let Some(become_val) = obj.get("become") {
             let s = match become_val {
@@ -449,7 +602,26 @@ pub fn analyze_ansible(
             attribute_origins: DetMap::new(),
             labels: DetMap::new(),
             edges: Vec::new(),
-            origin: Some(origin_for_needle(path, src, &name)),
+            origin: location
+                .and_then(|at| {
+                    let location = at
+                        .value
+                        .name
+                        .as_ref()
+                        .map_or(at.referenced, |n| n.referenced);
+                    located_origin(path, src, location)
+                })
+                .or_else(|| {
+                    Some(origin_for_needle(
+                        path,
+                        src,
+                        if name == "unnamed-task" {
+                            "tasks"
+                        } else {
+                            &name
+                        },
+                    ))
+                }),
         });
     }
 
@@ -458,39 +630,105 @@ pub fn analyze_ansible(
 
 /// Detects OpenAPI 3.x or Swagger 2.0 API schema documents (YAML or JSON).
 pub fn looks_like_openapi(src: &str) -> bool {
-    if src.contains("apiVersion:") && src.contains("kind:") {
+    if !src.contains("openapi") && !src.contains("swagger") {
         return false;
     }
-    src.contains("openapi: 3.")
-        || src.contains("openapi: \"3.")
-        || src.contains("\"openapi\": \"3.")
-        || src.contains("\"openapi\":\"3.")
-        || src.contains("swagger: \"2.0\"")
-        || src.contains("\"swagger\": \"2.0\"")
+    let marker = |line: &str| {
+        let Some((key, raw_version)) = line.split_once(':') else {
+            return false;
+        };
+        let version = raw_version.trim_start().trim_start_matches(['\'', '"']);
+        match key.trim().trim_matches(['\'', '"']) {
+            "openapi" => version.starts_with("3."),
+            "swagger" => version.starts_with("2.0"),
+            _ => false,
+        }
+    };
+    if src.trim_start().starts_with('{') {
+        // Parse plausible JSON documents to distinguish root keys from nested schemas.
+        return serde_json::from_str::<Value>(src).ok().map_or_else(
+            || {
+                src.match_indices('"').any(|(offset, _)| {
+                    let tail = &src[offset..];
+                    (tail.starts_with("\"openapi\"") || tail.starts_with("\"swagger\""))
+                        && marker(tail)
+                })
+            },
+            |document| openapi_version(&document).is_some(),
+        );
+    }
+    src.lines()
+        .any(|line| line.trim_start() == line && marker(line))
+}
+
+fn openapi_version(doc: &Value) -> Option<&str> {
+    let version = doc
+        .get("openapi")
+        .or_else(|| doc.get("swagger"))?
+        .as_str()?;
+    (version == "2.0" || version.starts_with("3.")).then_some(version)
+}
+
+fn has_http_scheme(schemes: &Value) -> bool {
+    schemes
+        .as_array()
+        .is_some_and(|values| values.iter().any(|v| v.as_str() == Some("http")))
+}
+
+fn declares_plain_http(servers: &Value) -> bool {
+    servers.as_array().is_some_and(|servers| {
+        servers.iter().any(|entry| {
+            entry.get("url").and_then(Value::as_str).is_some_and(|url| {
+                url.get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            })
+        })
+    })
+}
+
+fn allows_anonymous_access(security: Option<&Value>) -> bool {
+    match security {
+        None => true,
+        Some(value) => value.as_array().is_some_and(|requirements| {
+            requirements.is_empty()
+                || requirements
+                    .iter()
+                    .any(|req| req.as_object().is_some_and(serde_json::Map::is_empty))
+        }),
+    }
 }
 
 /// Analyzes OpenAPI 3.x / Swagger 2.0 documents for global security defaults,
 /// unauthenticated operations, and insecure HTTP server schemes.
 pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) -> UnitFacts {
     let mut facts = empty_schema_unit(path, src);
-    let doc: Value = if src.trim_start().starts_with('{') {
-        match serde_json::from_str(src) {
-            Ok(v) => v,
-            Err(_) => return facts,
-        }
+    let parsed = if src.trim_start().starts_with('{') {
+        serde_json::from_str(src).ok()
     } else {
-        match serde_saphyr::from_str(src) {
-            Ok(v) => v,
-            Err(_) => return facts,
-        }
+        serde_saphyr::from_str(src).ok()
     };
-
-    let version = doc
-        .get("openapi")
-        .or_else(|| doc.get("swagger"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+    let Some(doc): Option<Value> = parsed else {
+        facts.boundary_notices.push((
+            DiagnosticCode::InvalidKubernetesYaml.as_str().into(),
+            "Cannot parse OpenAPI document".into(),
+        ));
+        return facts;
+    };
+    let Some(version) = openapi_version(&doc) else {
+        return facts;
+    };
+    let is_swagger = version == "2.0";
+    let version = version.to_owned();
+    #[derive(serde::Deserialize)]
+    struct OperationLocations {
+        paths: DetMap<String, DetMap<String, Spanned<serde::de::IgnoredAny>>>,
+    }
+    let locations = serde_saphyr::from_str::<OperationLocations>(src).ok();
+    let spec_http = if is_swagger {
+        doc.get("schemes").is_some_and(has_http_scheme)
+    } else {
+        doc.get("servers").is_some_and(declares_plain_http)
+    };
     let has_global_security = doc
         .get("security")
         .and_then(Value::as_array)
@@ -539,6 +777,9 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
             let Some(methods) = methods_val.as_object() else {
                 continue;
             };
+            let path_http = methods
+                .get("servers")
+                .map_or(spec_http, declares_plain_http);
             for (method, op) in methods {
                 if !matches!(
                     method.to_ascii_lowercase().as_str(),
@@ -556,12 +797,28 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
                     ));
                     return facts;
                 }
+                if !op.is_object() || op.get("$ref").is_some() {
+                    continue;
+                }
                 let authenticated = match op.get("security").and_then(Value::as_array) {
                     Some(arr) => !arr.is_empty(),
                     None => has_global_security,
                 };
                 let mut op_attrs = DetMap::new();
                 op_attrs.insert("source_kind".to_string(), "openapi".to_string());
+                let http = if is_swagger {
+                    op.get("schemes").map_or(spec_http, has_http_scheme)
+                } else {
+                    op.get("servers").map_or(path_http, declares_plain_http)
+                };
+                if http {
+                    op_attrs.insert("operation_allows_http".into(), "true".into());
+                }
+                if matches!(method.as_str(), "post" | "put" | "patch" | "delete")
+                    && allows_anonymous_access(op.get("security").or_else(|| doc.get("security")))
+                {
+                    op_attrs.insert("operation_allows_anonymous_write".into(), "true".into());
+                }
                 op_attrs.insert("route".to_string(), route.clone());
                 op_attrs.insert("method".to_string(), method.to_ascii_uppercase());
                 op_attrs.insert(
@@ -580,11 +837,108 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
                     attribute_origins: DetMap::new(),
                     labels: DetMap::new(),
                     edges: Vec::new(),
-                    origin: Some(origin_for_needle(path, src, route)),
+                    origin: locations
+                        .as_ref()
+                        .and_then(|index| index.paths.get(route)?.get(method))
+                        .and_then(|op| located_origin(path, src, op.referenced))
+                        .or_else(|| Some(origin_for_needle(path, src, route))),
                 });
             }
         }
     }
 
     facts
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    fn origin_line(src: &str, resource: &ResourceNode) -> usize {
+        let start = resource
+            .origin
+            .as_ref()
+            .unwrap()
+            .template_span
+            .span
+            .start_byte as usize;
+        src[..start].bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    #[test]
+    fn ansible_repeated_task_names_get_distinct_locations() {
+        let src = "- hosts: localhost\n  tasks:\n    - name: Fetch\n      uri: {validate_certs: true}\n    - name: Fetch\n      uri: {validate_certs: false}\n";
+        let path = RepoPath::new("playbooks/example.yml").unwrap();
+        let facts = analyze_ansible(&path, src, &DetMap::new(), FuelLimits::default());
+        let tasks: Vec<_> = facts
+            .resources
+            .iter()
+            .filter(|task| task.name == "Fetch")
+            .collect();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(origin_line(src, tasks[0]), 3);
+        assert_eq!(origin_line(src, tasks[1]), 5);
+    }
+
+    #[test]
+    fn openapi_identifies_versions_and_locates_operations() {
+        let src = "openapi: '3.0.3'\npaths:\n  /catalog:\n    get: {responses: {}}\n    post: {responses: {}}\ncomponents:\n  schemas:\n    Item:\n      properties:\n        apiVersion: {type: string}\n        kind: {type: string}\n";
+        assert!(looks_like_openapi(src));
+        assert!(looks_like_openapi(r#"{"swagger":"2.0","paths":{}}"#));
+        assert!(!looks_like_openapi(r#"{"schema":{"swagger":"2.0"}}"#));
+        let path = RepoPath::new("openapi.yaml").unwrap();
+        let facts = analyze_openapi_schema(&path, src, FuelLimits::default());
+        for (name, line) in [("GET /catalog", 4), ("POST /catalog", 5)] {
+            let resource = facts.resources.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(origin_line(src, resource), line);
+            let span = resource.origin.as_ref().unwrap().template_span.span;
+            assert!(
+                src.get(span.start_byte as usize..span.end_byte as usize)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "empty span for {name}: {span:?}"
+            );
+        }
+        let json_src = r#"{"openapi":"3.0.3","paths":{"/catalog":{"post":{"responses":{}}}}}"#;
+        let json_path = RepoPath::new("openapi.json").unwrap();
+        let json_facts = analyze_openapi_schema(&json_path, json_src, FuelLimits::default());
+        let json_op = json_facts
+            .resources
+            .iter()
+            .find(|r| r.name == "POST /catalog")
+            .unwrap();
+        let json_span = json_op.origin.as_ref().unwrap().template_span.span;
+        assert!(
+            json_src
+                .get(json_span.start_byte as usize..json_span.end_byte as usize)
+                .is_some_and(|s| !s.trim().is_empty()),
+            "empty span for JSON OpenAPI op: {json_span:?}"
+        );
+        let ansible_src = "- hosts: localhost\n  tasks:\n    - uri: {validate_certs: false}\n";
+        let ansible_path = RepoPath::new("playbooks/unnamed.yml").unwrap();
+        let ansible_facts = analyze_ansible(
+            &ansible_path,
+            ansible_src,
+            &DetMap::new(),
+            FuelLimits::default(),
+        );
+        let task = ansible_facts
+            .resources
+            .iter()
+            .find(|r| r.name == "unnamed-task")
+            .unwrap();
+        let task_span = task.origin.as_ref().unwrap().template_span.span;
+        assert!(
+            ansible_src
+                .get(task_span.start_byte as usize..task_span.end_byte as usize)
+                .is_some_and(|s| !s.trim().is_empty()),
+            "empty span for unnamed Ansible task: {task_span:?}"
+        );
+        let invalid = "openapi: '3.0.3'\npaths: [";
+        assert!(looks_like_openapi(invalid));
+        assert!(
+            !analyze_openapi_schema(&path, invalid, FuelLimits::default())
+                .boundary_notices
+                .is_empty()
+        );
+    }
 }

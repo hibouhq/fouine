@@ -76,9 +76,21 @@ imported IDs against the same normalization used during import.
 | H-TF-013 | [quoted-variable-type](../rules/iac/H-TF-terraform.yaml) | maintainability | — | Quoted primitive constraints. |
 | H-TF-014 | [conflicting-module-iteration](../rules/iac/H-TF-terraform.yaml) | reliability | — | [Module iteration conflict](https://opentofu.org/docs/v1.11/language/meta-arguments/count/). No stable external ID recorded. |
 | H-TF-015 | [redundant-output-interpolation](../rules/iac/H-TF-terraform.yaml) | maintainability | TFLint language plugin [`terraform_deprecated_interpolation`](https://github.com/terraform-linters/tflint-ruleset-terraform/blob/main/docs/rules/terraform_deprecated_interpolation.md) | Simple output references only. Plugin documentation only, binary on hold. |
-| H-TF-016 | [aws-sqs-unencrypted](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `sqs_managed_sse_enabled = false`. |
+| H-TF-016 | [aws-sqs-managed-sse-disabled](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `sqs_managed_sse_enabled = false`. |
 | H-TF-017 | [azure-storage-public-blob](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `allow_nested_items_to_be_public = true`. |
 | H-TF-018 | [gcp-sql-public-ip](../rules/iac/H-TF-terraform.yaml) | security | — | Explicit `ipv4_enabled = true` on Cloud SQL instance. |
+
+## Cloud templates, Ansible and OpenAPI
+
+| Fouine ID | Definition | Concern | Overlap |
+|---|---|---|---|
+| H-ANS-001 | [certificate-validation-disabled](../rules/iac/H-ANS-tls.yaml) | security | — |
+| H-ARM-001 | [storage-public-blob-access-allowed](../rules/iac/H-ARM-azure-storage.yaml) | security | — |
+| H-CFN-001 | [public-s3-acl](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-002 | [unrestricted-ingress](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-003 | [ebs-encryption-disabled](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-OAS-001 | [plaintext-http-operation](../rules/iac/H-OAS-api-security.yaml) | security | — |
+| H-OAS-002 | [anonymous-write-operation](../rules/iac/H-OAS-api-security.yaml) | security | — |
 
 ## Code and diagnostics
 
@@ -92,6 +104,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-CPP-004 | [buffer-overflow](../rules/cpp/H-CPP-taint.yaml) | security | — |
 | H-CPP-005 | [double-free](../rules/cpp/H-CPP-security.yaml) | security | — |
 | H-CPP-006 | [unsafe-gets-strcpy](../rules/cpp/H-CPP-security.yaml) | security | — |
+| H-CPP-007 | [insecure-temp-name](../rules/cpp/H-CPP-security.yaml) | security | — |
+| H-CPP-008 | [predictable-security-random](../rules/cpp/H-CPP-security.yaml) | security | — |
+| H-CPP-009 | [tls-peer-verification-disabled](../rules/cpp/H-CPP-security.yaml) | security | — |
 | H-CS-001 | [sql-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-002 | [command-injection](../rules/csharp/H-CS-taint.yaml) | security | — |
 | H-CS-003 | [path-traversal](../rules/csharp/H-CS-taint.yaml) | security | — |
@@ -206,6 +221,9 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-RB-002 | [unsafe-yaml-load](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-003 | [marshal-unsafe-load](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-004 | [open-uri-command-pipe](../rules/ruby/H-RB-security.yaml) | security | — |
+| H-RB-005 | [tls-peer-verification-disabled](../rules/ruby/H-RB-security.yaml) | security | — |
+| H-RB-006 | [string-evaluation](../rules/ruby/H-RB-security.yaml) | security | — |
+| H-RB-007 | [weak-digest-api](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RUST-001 | [sql-injection](../rules/rust/H-RUST-taint.yaml) | security | — |
 | H-RUST-002 | [command-injection](../rules/rust/H-RUST-taint.yaml) | security | — |
 | H-RUST-003 | [path-traversal](../rules/rust/H-RUST-taint.yaml) | security | — |

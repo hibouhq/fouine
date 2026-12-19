@@ -64,6 +64,22 @@ struct DockerInstruction<'a> {
 }
 
 fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
+    // Never materialize credential-like arguments in USER or FROM facts.
+    let sensitive = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        [
+            "PASSWORD",
+            "TOKEN",
+            "SECRET",
+            "PRIVATE_KEY",
+            "API_KEY",
+            "APIKEY",
+            "CREDENTIAL",
+            "PASSWD",
+        ]
+        .iter()
+        .any(|name| key.contains(name))
+    };
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -80,6 +96,9 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
                     .split_once(":-")
                     .or_else(|| expr.split_once('-'))
                     .map_or((expr, None), |(v, d)| (v, Some(d)));
+                if sensitive(var) {
+                    return "$REDACTED".into();
+                }
                 if let Some(val) = scope.get(var) {
                     if val.is_empty()
                         && expr.contains(":-")
@@ -104,6 +123,9 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
             }
             if end > start {
                 let var = &input[start..end];
+                if sensitive(var) {
+                    return "$REDACTED".into();
+                }
                 if let Some(val) = scope.get(var) {
                     out.push_str(val);
                 } else {
@@ -123,141 +145,83 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
     out
 }
 
-/// Replace RHS values on `ARG` and `ENV` instructions with `<redacted>` so literal
-/// credentials never enter `UnitFacts`, `LocalCas` (`iac/*.zst`), or diagnostics.
-fn sanitize_instruction_args(instr: &str, raw: &str) -> String {
+/// Compute facts while the value is borrowed. Never store RHS text in the graph.
+fn instruction_args(
+    instr: &str,
+    raw: &str,
+    escape_is_backslash: bool,
+    mut record: impl FnMut(&str),
+) -> (String, bool) {
+    let escape = if escape_is_backslash { '\\' } else { '`' };
     if !matches!(instr, "ARG" | "ENV") {
-        return raw.to_string();
+        return (raw.to_owned(), false);
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    // Preserve `--mount=type=secret` markers if present.
-    if instr == "ENV" && !trimmed.contains('=') {
-        // Legacy form: `ENV KEY value...`
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let key = parts.next().unwrap_or("");
-        return if parts.next().is_some_and(|rest| !rest.trim().is_empty()) {
-            format!("{key}=<redacted>")
-        } else {
-            key.to_string()
-        };
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let key = &trimmed[start..i];
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && quote == b'"' {
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-            out.push(format!("{key}=<redacted>"));
-        } else {
-            out.push(key.to_string());
+    fn disables_tls(key: &str, value: &str) -> bool {
+        let v = unquote_docker_token(value.trim());
+        match key {
+            "NODE_TLS_REJECT_UNAUTHORIZED" | "PYTHONHTTPSVERIFY" => v == "0",
+            "GIT_SSL_NO_VERIFY" => v == "1" || v.eq_ignore_ascii_case("true"),
+            _ => false,
         }
     }
-    out.join(" ")
-}
-
-/// Returns true if an `ARG`/`ENV` instruction explicitly disables a well-known TLS
-/// verification toggle (`NODE_TLS_REJECT_UNAUTHORIZED=0`, `PYTHONHTTPSVERIFY=0`, or
-/// `GIT_SSL_NO_VERIFY=1/true`) without exposing raw values in `ResourceNode` attributes.
-fn has_disabled_tls_toggle(instr: &str, raw: &str) -> bool {
-    if !matches!(instr, "ARG" | "ENV") {
-        return false;
-    }
-    let is_disabled = |key: &str, val: &str| {
-        let v = unquote_docker_token(val.trim());
-        if key.eq_ignore_ascii_case("NODE_TLS_REJECT_UNAUTHORIZED")
-            || key.eq_ignore_ascii_case("PYTHONHTTPSVERIFY")
+    let mut rest = raw.trim();
+    let mut keys = Vec::new();
+    let mut disabled = false;
+    while !rest.is_empty() {
+        let key_end = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
         {
-            v == "0" || v.eq_ignore_ascii_case("false")
-        } else if key.eq_ignore_ascii_case("GIT_SSL_NO_VERIFY") {
-            v == "1" || v.eq_ignore_ascii_case("true")
-        } else {
-            false
-        }
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if instr == "ENV" && !trimmed.contains('=') {
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let key = parts.next().unwrap_or("");
-        return parts.next().is_some_and(|val| is_disabled(key, val));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
             break;
         }
-        let k_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let key = &trimmed[k_start..i];
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            let v_start = i;
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && quote == b'"' {
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
+        let Some(rhs) = rest[key_end..].strip_prefix('=') else {
+            // In legacy ENV syntax the entire remainder is one value, even with '='.
+            if instr == "ENV" && keys.is_empty() {
+                record(key);
+                disabled = disables_tls(key, &rest[key_end..]);
+                keys.push(format!("{key}=<redacted>"));
+            } else if instr == "ARG" && keys.is_empty() {
+                keys.push(key.to_owned());
+            }
+            break;
+        };
+        let mut quote = None;
+        let mut escaped = false;
+        let mut end = rhs.len();
+        for (i, c) in rhs.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == escape && quote != Some('\'') {
+                escaped = true;
+                continue;
+            }
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() {
+                if matches!(c, '"' | '\'') {
+                    quote = Some(c);
+                } else if c.is_whitespace() {
+                    end = i;
+                    break;
                 }
             }
-            if is_disabled(key, &trimmed[v_start..i]) {
-                return true;
-            }
         }
+        record(key);
+        disabled |= disables_tls(key, &rhs[..end]);
+        keys.push(format!("{key}=<redacted>"));
+        if instr == "ARG" {
+            break;
+        }
+        rest = rhs[end..].trim_start();
     }
-    false
+    (keys.join(" "), disabled)
 }
 
 /// Strip matching surrounding quotes from a Dockerfile scalar token (e.g. `USER "0"`).
@@ -440,67 +404,6 @@ fn collect_dockerfile_instructions(src: &str) -> Vec<DockerInstruction<'_>> {
         });
     }
     out
-}
-
-fn parse_env_keys(raw: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return keys;
-    }
-    if trimmed.contains('=') {
-        let mut rest = trimmed;
-        while !rest.is_empty() {
-            rest = rest.trim_start();
-            let Some(eq_pos) = rest.find('=') else {
-                break;
-            };
-            let key = rest[..eq_pos].trim();
-            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                keys.push(key.to_string());
-            }
-            let after_eq = &rest[eq_pos + 1..];
-            if let Some(q) = after_eq.as_bytes().first().copied()
-                && matches!(q, b'"' | b'\'')
-            {
-                let mut idx = 1usize;
-                let ab = after_eq.as_bytes();
-                let mut esc = false;
-                while idx < ab.len() {
-                    if esc {
-                        esc = false;
-                        idx += 1;
-                        continue;
-                    }
-                    if ab[idx] == b'\\' && q == b'"' {
-                        esc = true;
-                        idx += 1;
-                        continue;
-                    }
-                    if ab[idx] == q {
-                        idx += 1;
-                        break;
-                    }
-                    idx += 1;
-                }
-                rest = &after_eq[idx..];
-            } else {
-                let end = after_eq
-                    .bytes()
-                    .position(|b| b.is_ascii_whitespace())
-                    .unwrap_or(after_eq.len());
-                rest = &after_eq[end..];
-            }
-        }
-    } else if let Some(first) = trimmed.split_whitespace().next()
-        && !first.is_empty()
-        && first
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        keys.push(first.to_string());
-    }
-    keys
 }
 
 /// Detects `python3 -c '...'`, `node -e "..."`, `ruby -e '...'`, `php -r '...'`, or `bash -c '...'`
@@ -951,9 +854,11 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 };
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert("args".into(), sanitize_instruction_args(&instr, &raw));
+                let (safe_args, tls_disabled) =
+                    instruction_args(&instr, &raw, escape_is_backslash, |_| {});
+                attrs.insert("args".into(), safe_args);
                 attrs.insert("stage".into(), stage_label.clone());
-                if has_disabled_tls_toggle(&instr, &raw) {
+                if tls_disabled {
                     attrs.insert("tls_verification_disabled".into(), "true".into());
                 }
                 instr_ordinal += 1;
@@ -1010,7 +915,7 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 };
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert("args".into(), sanitize_instruction_args(&instr, &raw));
+                attrs.insert("args".into(), raw);
                 attrs.insert("stage".into(), stage_label.clone());
                 instr_ordinal += 1;
                 let res_idx = unit.resources.len();
@@ -1038,35 +943,29 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                 }
             }
             _ => {
-                if instr == "ENV"
-                    && let Some(cur) = stages.last_mut()
-                {
-                    let raw_env = rest.join(" ");
-                    for key in parse_env_keys(&raw_env) {
-                        cur.envs.insert(key.clone());
-                        cur.env_spans.insert(key, span);
-                    }
-                }
                 if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
                     truncated = true;
                     continue;
                 }
                 let raw_joined = rest.join(" ");
-                let (stage_label, joined, stage_idx_opt) = if let Some(cur) = stages.last() {
-                    let expanded = if matches!(instr.as_str(), "COPY" | "ADD") {
-                        expand_docker_args(&raw_joined, &cur.args)
-                    } else {
-                        raw_joined.clone()
-                    };
-                    (cur.name.clone(), expanded, Some(stages.len() - 1))
-                } else {
-                    ("0".into(), raw_joined.clone(), None)
-                };
+                let stage_idx_opt = stages.len().checked_sub(1);
+                let stage_label = stages
+                    .last()
+                    .map_or_else(|| "0".to_owned(), |cur| cur.name.clone());
                 let mut attrs = DetMap::new();
                 attrs.insert("instruction".into(), instr.clone());
-                attrs.insert("args".into(), sanitize_instruction_args(&instr, &joined));
+                // Keep COPY/ADD references symbolic. Expanding their operands
+                // would copy build arguments into persistent graph attributes.
+                let (safe_args, tls_disabled) =
+                    instruction_args(&instr, &raw_joined, escape_is_backslash, |key| {
+                        if let Some(cur) = stages.last_mut() {
+                            cur.envs.insert(key.to_owned());
+                            cur.env_spans.insert(key.to_owned(), span);
+                        }
+                    });
+                attrs.insert("args".into(), safe_args);
                 attrs.insert("stage".into(), stage_label.clone());
-                if has_disabled_tls_toggle(&instr, &joined) {
+                if tls_disabled {
                     attrs.insert("tls_verification_disabled".into(), "true".into());
                 }
                 let mut edges = Vec::new();
@@ -1076,6 +975,7 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                     let expanded_from = stages
                         .last()
                         .map(|s| expand_docker_args(from_src, &s.args))
+                        .filter(|name| aliases.contains_key(&name.to_ascii_lowercase()))
                         .unwrap_or_else(|| from_src.to_string());
                     attrs.insert("copy_from".into(), expanded_from.clone());
                     let target_kind = if aliases.contains_key(&expanded_from.to_ascii_lowercase()) {
@@ -2556,4 +2456,58 @@ pub fn analyze_apko(path: &RepoPath, src: &str, _limits: FuelLimits) -> UnitFact
         origin: None,
     });
     unit
+}
+
+#[cfg(test)]
+mod instruction_args_tests {
+    fn instruction_args(instr: &str, raw: &str) -> (String, bool) {
+        super::instruction_args(instr, raw, true, |_| {})
+    }
+    #[test]
+    fn sensitive_arguments_never_expand_into_facts() {
+        let args = super::DetMap::from([("BUILD_TOKEN".into(), "example-value".into())]);
+        for input in ["$BUILD_TOKEN", "${BUILD_TOKEN:-fallback}"] {
+            assert_eq!(super::expand_docker_args(input, &args), "$REDACTED");
+        }
+    }
+    #[test]
+    fn legacy_and_escaped_values_never_become_keys() {
+        for raw in [
+            "PASSWORD example-value mode=normal",
+            "PASSWORD=sample` mode=normal",
+        ] {
+            let mut keys = Vec::new();
+            let (args, _) =
+                super::instruction_args("ENV", raw, false, |key| keys.push(key.to_owned()));
+            assert_eq!(keys, ["PASSWORD"]);
+            assert_eq!(args, "PASSWORD=<redacted>");
+        }
+    }
+    #[test]
+    fn redact_values_and_only_match_explicit_tls_settings() {
+        for input in [
+            "PASSWORD example-value mode=normal",
+            r#"PASSWORD=prefix"private words"suffix"#,
+            r"PASSWORD=private\ words",
+        ] {
+            assert_eq!(
+                instruction_args("ENV", input),
+                ("PASSWORD=<redacted>".to_owned(), false)
+            );
+        }
+        for input in [
+            "node_tls_reject_unauthorized=0",
+            "NODE_TLS_REJECT_UNAUTHORIZED=false",
+            "NOTE NODE_TLS_REJECT_UNAUTHORIZED=0",
+        ] {
+            assert!(!instruction_args("ENV", input).1);
+        }
+        assert!(
+            instruction_args(
+                "ENV",
+                r#"NOTE="some words" NODE_TLS_REJECT_UNAUTHORIZED="0""#
+            )
+            .1
+        );
+    }
 }

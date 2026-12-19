@@ -31,6 +31,26 @@ def hash_corpus_tree(corpus_dir: Path) -> str:
     return h.hexdigest()
 
 
+def require_complete_scan(sarif: dict) -> None:
+    """A missing observation is meaningful only after a complete corpus scan."""
+    runs = sarif.get("runs", [])
+    if len(runs) != 1:
+        raise ValueError("expected exactly one SARIF run")
+    run = runs[0]
+    coverage = run.get("properties", {}).get("hibouCoverage", {})
+    if coverage.get("effectiveScope") != "full" or not coverage.get("totalUnits"):
+        raise ValueError("missing or incomplete full-corpus coverage")
+    if coverage.get("excludedPaths"):
+        raise ValueError("holdout scan excluded paths")
+    invocations = run.get("invocations", [])
+    if len(invocations) != 1 or invocations[0].get("executionSuccessful") is not True:
+        raise ValueError("missing or unsuccessful scan invocation")
+    if invocations[0].get("toolExecutionNotifications"):
+        raise ValueError("resolve scan notifications before scoring the frozen corpus")
+    if not isinstance(run.get("results"), list):
+        raise ValueError("missing SARIF results")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -79,6 +99,15 @@ def main() -> int:
             return proc.returncode or 1
 
         sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+        try:
+            require_complete_scan(sarif)
+            for case in cases:
+                file = (corpus_dir / case["target"]).resolve()
+                if not file.is_relative_to(corpus_dir) or not file.is_file():
+                    raise ValueError(f"missing or invalid holdout target {case['target']}")
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         hits: dict[tuple[str, str], int] = {}
         for run in sarif.get("runs", []):
             for res in run.get("results", []):

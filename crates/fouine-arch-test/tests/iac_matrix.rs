@@ -529,7 +529,139 @@ fn pairs() -> Vec<(String, Files, Files)> {
         pinned_docker("RUN apt-get install -y ca-certificates"),
         pinned_docker("RUN apt-get install -y --no-install-recommends ca-certificates"),
     ));
+    extend_batch_three_pairs(&mut cases);
     cases
+}
+
+fn extend_batch_three_pairs(cases: &mut Vec<(String, Files, Files)>) {
+    let cfn = |kind, props: &str| {
+        one(
+            "template.yaml",
+            format!("Resources:\n  Fixture:\n    Type: {kind}\n    Properties:\n{props}\n"),
+        )
+    };
+    let bucket = |ignore| {
+        cfn(
+            "AWS::S3::Bucket",
+            &format!(
+                "      AccessControl: PublicRead\n      PublicAccessBlockConfiguration: {{BlockPublicAcls: false, IgnorePublicAcls: {ignore}}}\n      OwnershipControls: {{Rules: [{{ObjectOwnership: BucketOwnerPreferred}}]}}"
+            ),
+        )
+    };
+    cases.push(("H-CFN-001".into(), bucket(false), bucket(true)));
+
+    let ingress = |cidr| {
+        cfn(
+            "AWS::EC2::SecurityGroup",
+            &format!(
+                "      GroupDescription: matrix fixture\n      SecurityGroupIngress:\n        - {{IpProtocol: -1, CidrIp: {cidr}}}"
+            ),
+        )
+    };
+    cases.push((
+        "H-CFN-002".into(),
+        ingress("0.0.0.0/0"),
+        ingress("10.0.0.0/8"),
+    ));
+    let volume = |encrypted| cfn("AWS::EC2::Volume", &format!("      Encrypted: {encrypted}"));
+    cases.push(("H-CFN-003".into(), volume(false), volume(true)));
+
+    let storage = |allow| {
+        one(
+            "storage.json",
+            format!(
+                r#"{{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+"resources":[{{"type":"Microsoft.Storage/storageAccounts","name":"matrixfixture","properties":{{"allowBlobPublicAccess":{allow}}}}}]}}"#,
+            ),
+        )
+    };
+    cases.push(("H-ARM-001".into(), storage(true), storage(false)));
+
+    let play = |validate| {
+        one(
+            "playbooks/fetch.yml",
+            format!(
+                "- hosts: localhost\n  tasks:\n    - name: Fetch catalog\n      ansible.builtin.get_url:\n        url: https://example.invalid/catalog\n        dest: /tmp/catalog\n        validate_certs: {validate}\n"
+            ),
+        )
+    };
+    cases.push(("H-ANS-001".into(), play(false), play(true)));
+
+    let server = |scheme| {
+        one(
+            "openapi.yaml",
+            format!(
+                "openapi: 3.0.3\nservers: [{{url: {scheme}://api.example.invalid}}]\npaths:\n  /catalog:\n    get: {{responses: {{}}}}\n"
+            ),
+        )
+    };
+    cases.push(("H-OAS-001".into(), server("http"), server("https")));
+    let operation = |security| {
+        one(
+            "openapi.yaml",
+            format!(
+                "openapi: 3.0.3\nsecurity: [{{apiKey: []}}]\npaths:\n  /catalog:\n    post:\n      security: {security}\n      responses: {{}}\n"
+            ),
+        )
+    };
+    cases.push((
+        "H-OAS-002".into(),
+        operation("[{}]"),
+        operation("[{apiKey: []}]"),
+    ));
+}
+
+#[test]
+fn cloud_and_api_rules_respect_unknowns_and_local_overrides() {
+    assert_case(
+        &one(
+            "template.yaml",
+            r#"Resources:
+  Dormant:
+    Type: AWS::EC2::Volume
+    Condition: "Off"
+    Properties: {Encrypted: false}
+  Unresolved:
+    Type: AWS::EC2::Volume
+    Properties: {Encrypted: {Ref: EncryptionSetting}}
+Conditions:
+  "Off": {"Fn::Equals": ["prod", "test"]}
+"#
+            .into(),
+        ),
+        &[],
+    );
+    assert_case(
+        &one(
+            "openapi.yaml",
+            r#"openapi: 3.0.3
+servers: [{url: http://api.example.invalid}]
+paths:
+  /catalog:
+    servers: [{url: https://api.example.invalid}]
+    post:
+      security: [{apiKey: []}]
+      responses: {}
+"#
+            .into(),
+        ),
+        &[],
+    );
+    assert_case(
+        &one(
+            "openapi.yaml",
+            r#"openapi: 3.0.3
+servers: [{url: https://api.example.invalid}]
+paths:
+  /catalog:
+    get:
+      servers: [{url: http://api.example.invalid}]
+      responses: {}
+"#
+            .into(),
+        ),
+        &["H-OAS-001"],
+    );
 }
 
 #[test]

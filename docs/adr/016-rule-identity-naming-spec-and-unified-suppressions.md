@@ -78,6 +78,11 @@ A rule's `<DOMAIN>` MUST match its declared `languages:` (or pack kind). Adding 
 | **Code (Tier 1)** | `PHP` | `[php]` | `rules/php/H-PHP-*.yaml` |
 | **Code (Tier 1)** | `CPP` | `[cpp]` / `[c]` (subset of C/C++) | `rules/cpp/H-CPP-*.yaml` |
 | **Code (Tier 2)** | `RB` | `[ruby]` | `rules/ruby/H-RB-*.yaml` |
+| **Code** | `SH` | Shell and embedded scripts | `rules/shell/H-SH-*.yaml` |
+| **IaC** | `CFN` | CloudFormation via `[terraform]` | `rules/iac/H-CFN-*.yaml` |
+| **IaC** | `ARM` | Azure Resource Manager via `[terraform]` | `rules/iac/H-ARM-*.yaml` |
+| **IaC** | `ANS` | Ansible via `[kubernetes]` | `rules/iac/H-ANS-*.yaml` |
+| **IaC** | `OAS` | OpenAPI documents via `[kubernetes]` | `rules/iac/H-OAS-*.yaml` |
 | **IaC** | `K8S` | Subset of `[kubernetes, helm]` | `rules/iac/H-K8S-*.yaml` |
 | **IaC** | `TF` | `[terraform]` | `rules/iac/H-TF-*.yaml` |
 | **IaC** | `DOCKER` | Subset of `[dockerfile]` *(plus future `docker_bake`, `docker_compose` cross-file build graphs)* | `rules/iac/H-DOCKER-*.yaml` |
@@ -85,7 +90,7 @@ A rule's `<DOMAIN>` MUST match its declared `languages:` (or pack kind). Adding 
 | **Engine Meta** | `META` | Engine diagnostics (`H-META-001` = `invalid-suppression`) | `rules/meta/H-META-*.yaml` |
 
 **Reserved Domain Codes (Do Not Allocate for Other Purposes):**
-- **Future Fouine Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX` (Elixir), `SH` (Shell/Bash), `PWSH` (PowerShell), `SQL`, `PLSQL` (Oracle PL/SQL), `GROOVY`, `APEX` (Salesforce Apex), `OBJC` (Objective-C), `VB` (VB.NET), `PERL`, `RLANG` (R), `ABAP` (SAP ABAP), `COBOL`, `SOL` (Solidity), `LUA`, `ZIG`, `CLJ` (Clojure), `FS` (F#), `ERL` (Erlang), `HS` (Haskell), `OCAML`, `HTML`, `GQL` (GraphQL), `PROTO` (Protobuf), `GHA` (GitHub Actions), `GLCI` (GitLab CI), `JENKINS` (Jenkinsfile), `ANS` (Ansible), `CFN` (CloudFormation), `ARM` (Azure ARM), `BICEP`, `NGINX`, `GEN` (cross-language generic checks).
+- **Future Fouine Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX` (Elixir), `PWSH` (PowerShell), `SQL`, `PLSQL` (Oracle PL/SQL), `GROOVY`, `APEX` (Salesforce Apex), `OBJC` (Objective-C), `VB` (VB.NET), `PERL`, `RLANG` (R), `ABAP` (SAP ABAP), `COBOL`, `SOL` (Solidity), `LUA`, `ZIG`, `CLJ` (Clojure), `FS` (F#), `ERL` (Erlang), `HS` (Haskell), `OCAML`, `HTML`, `GQL` (GraphQL), `PROTO` (Protobuf), `GHA` (GitHub Actions), `GLCI` (GitLab CI), `JENKINS` (Jenkinsfile), `BICEP`, `NGINX`, `GEN` (cross-language generic checks).
 - **Future Hibou Platform Domains:** `DEP` (SCA/dependencies), `LIC` (license policy), `POSTURE` (repository/CI posture), `IMG` (container image policy), `MAL` (package/supply-chain malware), `API` (API/OpenAPI security), `AI` (LLM/agent/MCP config security).
 
 *(Language-specific rules spanning multiple languages MUST be authored as separate per-domain rules, or under `GEN` when genuinely language-agnostic — never mix `[go, java]` under `H-GO-*` or `H-JAVA-*`. `META` rules such as `H-META-001` and future `GEN` rules are permitted to span all supported languages.)*
@@ -137,7 +142,7 @@ Rule authors MUST reuse canonical slugs from this hierarchy before inventing new
    - Python CWE-502: `unsafe-yaml-load`, `pickle-loads`
    - TypeScript CWE-79: `reflected-xss` (taint), `react-unsafe-html`, `document-write-xss`
    - Rust/Python/TS CWE-78: `command-injection` (taint), `shell-command-invocation` / `subprocess-shell-true` / `child-process-shell-true` (unsafe API/flag audit)
-3. **IaC rules (`K8S`, `TF`, `DOCKER`)** use `<resource-or-setting>-<risk>`:
+3. **IaC rules (`K8S`, `TF`, `DOCKER`, `CFN`, `ARM`, `ANS`, `OAS`)** use `<resource-or-setting>-<risk>`:
    - `privileged-container`, `run-as-root`, `writable-root-filesystem`, `mutable-latest-image-tag`, `host-network-enabled`, `s3-public-acl`, `security-group-open-ingress`, `root-user`, `unpinned-base-image`.
 4. **Secret rules (`SEC`)** use `<provider>-<credential-type>` (plus `-1`, `-2` when a provider has multiple distinct token formats):
    - `hibou-pat`, `aws-access-key`, `github-pat`, `stripe-secret-key`, `abuseipdb-api-key-1`.

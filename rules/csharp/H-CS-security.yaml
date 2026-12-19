@@ -36,17 +36,17 @@ rules:
     concern: security
     name: xxe-dtd-processing-parse
     languages: [csharp]
-    severity: ERROR
-    message: XML reader enables DtdProcessing.Parse, exposing applications to XXE attacks (CWE-611).
+    severity: WARNING
+    message: DTD parsing is enabled. Prohibit DTDs or ensure the XML resolver blocks external resources (CWE-611).
     metadata:
       cwe: CWE-611
-    pattern: DtdProcessing.Parse
+    pattern: DtdProcessing = DtdProcessing.Parse
   - id: H-CS-012
     concern: security
     name: process-use-shell-execute
     languages: [csharp]
     severity: WARNING
-    message: ProcessStartInfo enables UseShellExecute = true, expanding shell injection surface (CWE-78).
+    message: Shell execution is enabled. Check that the selected file and arguments are trusted (CWE-78).
     metadata:
       cwe: CWE-78
     pattern: UseShellExecute = true

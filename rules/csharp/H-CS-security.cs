@@ -35,6 +35,8 @@ class SecurityCases {
             // ruleid: H-CS-011
             DtdProcessing = DtdProcessing.Parse
         };
+        // ok: H-CS-011
+        bool parsesDtd = settings.DtdProcessing == DtdProcessing.Parse;
         var safeSettings = new XmlReaderSettings {
             // ok: H-CS-011
             DtdProcessing = DtdProcessing.Prohibit

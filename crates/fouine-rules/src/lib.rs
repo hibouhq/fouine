@@ -66,6 +66,7 @@ pub const FRPK_V2_ENGINE_FLOOR: &str = "0.1.0";
 pub const TF_COMPANION_ENGINE_FLOOR: &str = "0.3.0";
 pub const CST_ADVANCED_OPS_ENGINE_FLOOR: &str = "0.3.0";
 pub const DYNAMIC_TAINT_ENGINE_FLOOR: &str = "0.3.0";
+pub const CONFIG_FACTS_ENGINE_FLOOR: &str = "0.4.0";
 pub const SHELL_ENGINE_FLOOR: &str = "0.4.0";
 
 fn validate_engine_floor(raw: &str) -> Result<semver::Version, String> {
@@ -452,6 +453,19 @@ impl CompiledRulePack {
                                 floor: &mut String|
          -> Result<(), RuleCompileError> {
             for p in preds {
+                if matches!(
+                    p.attr.as_str(),
+                    "public_acl_enabled"
+                        | "unrestricted_ingress"
+                        | "ebs_encryption_disabled"
+                        | "public_blob_access_allowed"
+                        | "certificate_validation_disabled"
+                        | "operation_allows_http"
+                        | "operation_allows_anonymous_write"
+                        | "tls_verification_disabled"
+                ) {
+                    *floor = max_engine_version(floor, CONFIG_FACTS_ENGINE_FLOOR);
+                }
                 if matches!(p.op, AttrOp::Regex | AttrOp::NotRegex) {
                     reject_backtracking_regex(&p.value).map_err(|msg| RuleCompileError {
                         code: DiagnosticCode::RuleUnsupportedOp,

@@ -457,6 +457,68 @@ fn resolve_relative_repo_path(base: &RepoPath, rel: &str) -> Option<RepoPath> {
     RepoPath::new(parts.join("/")).ok()
 }
 
+fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, String>) {
+    for flag in [
+        "public_acl_enabled",
+        "unrestricted_ingress",
+        "ebs_encryption_disabled",
+    ] {
+        attrs.remove(flag);
+    }
+    if attrs.get("condition_active").is_some_and(|s| s == "false") {
+        return;
+    }
+    let internet_wide = |rule: &Value| {
+        let all_protocols = rule
+            .get("IpProtocol")
+            .is_some_and(|value| value.as_i64() == Some(-1) || value.as_str() == Some("-1"));
+        all_protocols
+            && (rule.get("CidrIp").and_then(Value::as_str) == Some("0.0.0.0/0")
+                || rule.get("CidrIpv6").and_then(Value::as_str) == Some("::/0"))
+    };
+    let flag = match kind {
+        "AWS::S3::Bucket"
+            if matches!(
+                props.get("AccessControl").and_then(Value::as_str),
+                Some("PublicRead" | "PublicReadWrite")
+            ) && props
+                .pointer("/PublicAccessBlockConfiguration/BlockPublicAcls")
+                .and_then(Value::as_bool)
+                == Some(false)
+                && props
+                    .pointer("/PublicAccessBlockConfiguration/IgnorePublicAcls")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                && props
+                    .pointer("/OwnershipControls/Rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rules| {
+                        rules.len() == 1
+                            && matches!(
+                                rules[0].get("ObjectOwnership").and_then(Value::as_str),
+                                Some("BucketOwnerPreferred" | "ObjectWriter")
+                            )
+                    }) =>
+        {
+            "public_acl_enabled"
+        }
+        "AWS::EC2::SecurityGroupIngress" if internet_wide(props) => "unrestricted_ingress",
+        "AWS::EC2::SecurityGroup"
+            if props
+                .get("SecurityGroupIngress")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.iter().any(internet_wide)) =>
+        {
+            "unrestricted_ingress"
+        }
+        "AWS::EC2::Volume" if props.get("Encrypted").and_then(Value::as_bool) == Some(false) => {
+            "ebs_encryption_disabled"
+        }
+        _ => return,
+    };
+    attrs.insert(flag.into(), "true".into());
+}
+
 /// Analyzes an AWS CloudFormation or SAM template offline with parameter default
 /// propagation, condition evaluation, intrinsic substitution, and nested stack edges.
 pub fn analyze_cloudformation(
@@ -567,18 +629,6 @@ pub fn analyze_cloudformation_with_rules(
         );
         attrs.insert("cfn_type".to_string(), cfn_type.to_string());
 
-        if let Some(cond_name) = res.get("Condition").and_then(Value::as_str) {
-            attrs.insert("condition_name".to_string(), cond_name.to_string());
-            match conditions.get(cond_name) {
-                Some(active) => {
-                    attrs.insert("condition_active".to_string(), active.to_string());
-                }
-                None => {
-                    attrs.insert("condition_active".to_string(), "unknown".to_string());
-                }
-            }
-        }
-
         let mut unknowns = Vec::new();
         let mut edges = Vec::new();
         if let Some(props) = res.get("Properties") {
@@ -622,6 +672,21 @@ pub fn analyze_cloudformation_with_rules(
                     ));
                 }
             }
+        }
+        if let Some(cond_name) = res.get("Condition").and_then(Value::as_str) {
+            attrs.insert("condition_name".to_string(), cond_name.to_string());
+            match conditions.get(cond_name) {
+                Some(active) => {
+                    attrs.insert("condition_active".to_string(), active.to_string());
+                }
+                None => {
+                    attrs.insert("condition_active".to_string(), "unknown".to_string());
+                }
+            }
+        }
+
+        if let Some(props) = res.get("Properties") {
+            add_cfn_security_facts(cfn_type, props, &mut attrs);
         }
         if !unknowns.is_empty() {
             unknowns.sort();
@@ -794,8 +859,40 @@ pub fn analyze_arm_template_with_rules(
             unknowns,
             saw_expr,
         };
+        let storage_type = "Microsoft.Storage/storageAccounts";
+        let kind = if res_type.eq_ignore_ascii_case(storage_type) {
+            storage_type
+        } else {
+            res_type
+        };
         if let Some(props) = res.get("properties") {
             flatten_arm_props("", props, 0, &mut walk_ctx);
+            walk_ctx.attrs.remove("public_blob_access_allowed");
+            if kind == storage_type
+                && props.get("allowBlobPublicAccess").and_then(Value::as_bool) == Some(true)
+            {
+                match res.get("condition") {
+                    None | Some(Value::Bool(true)) => {
+                        walk_ctx
+                            .attrs
+                            .insert("public_blob_access_allowed".into(), "true".into());
+                    }
+                    Some(Value::Bool(false)) => {}
+                    Some(_) => {
+                        if !facts
+                            .boundary_notices
+                            .iter()
+                            .any(|(code, _)| code == "fouine.boundary.arm_condition")
+                        {
+                            facts.boundary_notices.push((
+                                "fouine.boundary.arm_condition".into(),
+                                "Cannot resolve deployment condition for an ARM storage account"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let mut attrs = walk_ctx.attrs;
         let mut unknowns = walk_ctx.unknowns;
@@ -811,7 +908,7 @@ pub fn analyze_arm_template_with_rules(
 
         facts.resources.push(ResourceNode {
             id: format!("arm:{}:{idx}:{res_type}", path.as_str()),
-            kind: res_type.to_string(),
+            kind: kind.to_string(),
             name: resolved_name,
             namespace: None,
             deployment_unit: path.parent().map(ToString::to_string),
@@ -964,4 +1061,33 @@ pub fn analyze_bicep_with_rules(
     }
 
     facts
+}
+
+#[cfg(test)]
+mod arm_storage_tests {
+    use super::*;
+
+    #[test]
+    fn arm_storage_normalizes_kind_and_respects_deployment_condition() {
+        let path = RepoPath::new("storage.json").unwrap();
+        for (condition, allowed, unresolved) in [
+            ("", true, false),
+            (r#""condition":true,"#, true, false),
+            (r#""condition":false,"#, false, false),
+            (r#""condition":"[parameters('deploy')]", "#, false, true),
+        ] {
+            let src = format!(
+                r#"{{"resources":[{{{condition}"name":"example","type":"microsoft.storage/StorageAccounts","properties":{{"allowBlobPublicAccess":true}}}}]}}"#
+            );
+            let facts = analyze_arm_template(&path, &src, FuelLimits::default());
+            assert_eq!(facts.resources[0].kind, "Microsoft.Storage/storageAccounts");
+            assert_eq!(
+                facts.resources[0]
+                    .attributes
+                    .contains_key("public_blob_access_allowed"),
+                allowed
+            );
+            assert_eq!(!facts.boundary_notices.is_empty(), unresolved);
+        }
+    }
 }

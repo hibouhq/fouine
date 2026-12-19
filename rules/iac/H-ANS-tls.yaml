@@ -1,0 +1,17 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-ANS-001
+    concern: security
+    name: certificate-validation-disabled
+    languages: [kubernetes]
+    cwe: [CWE-295]
+    severity: ERROR
+    message: "Ansible HTTP task disables certificate verification. Configure a trusted CA and enable verification."
+    match:
+      kinds: [AnsibleTask]
+      where:
+        - attr: certificate_validation_disabled
+          op: eq
+          value: "true"

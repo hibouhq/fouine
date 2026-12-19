@@ -353,55 +353,177 @@ fn check_non_shell_gha_expressions(
     }
 }
 
-fn contains_ident_word(hay: &str, ident: &str) -> bool {
-    let ib = ident.as_bytes();
-    let hb = hay.as_bytes();
-    let mut off = 0usize;
-    while let Some(rel) = hay[off..].find(ident) {
-        let start = off + rel;
-        let end = start + ib.len();
-        let left_ok =
-            start == 0 || !(hb[start - 1].is_ascii_alphanumeric() || hb[start - 1] == b'_');
-        let right_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        off = end;
-    }
-    false
+fn is_simple_identifier(ident: &str) -> bool {
+    let mut bytes = ident.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn find_direct_tainted_env_access(
-    line: &str,
+type HostTaint = (String, String, Option<FileSpan>);
+
+/// Tokenizes the supported single-line expressions without interpreting string contents.
+fn polyglot_tokens<'a>(
+    line: &'a str,
+    lang: LanguageId,
+    open: &mut Option<&'static str>,
+) -> Vec<&'a str> {
+    let mut tokens = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        if let Some(delimiter) = *open {
+            let Some(end) = rest.find(delimiter) else {
+                break;
+            };
+            *open = None;
+            rest = rest[end + delimiter.len()..].trim_start();
+            continue;
+        }
+        let first = rest.as_bytes()[0];
+        if (lang == LanguageId::Python && first == b'#')
+            || (lang == LanguageId::TypeScript && rest.starts_with("//"))
+        {
+            break;
+        }
+        let block = match lang {
+            LanguageId::Python if rest.starts_with("\"\"\"") => Some(("\"\"\"", "\"\"\"")),
+            LanguageId::Python if rest.starts_with("'''") => Some(("'''", "'''")),
+            LanguageId::TypeScript if rest.starts_with("/*") => Some(("/*", "*/")),
+            _ => None,
+        };
+        if let Some((start, end)) = block {
+            if let Some(offset) = rest[start.len()..].find(end) {
+                let length = start.len() + offset + end.len();
+                if lang == LanguageId::Python {
+                    tokens.push(&rest[..length]);
+                }
+                rest = rest[length..].trim_start();
+                continue;
+            }
+            *open = Some(end);
+            break;
+        }
+        let length = if matches!(first, b'\'' | b'"' | b'`') {
+            let mut escaped = false;
+            let end = rest.bytes().enumerate().skip(1).find_map(|(i, b)| {
+                let ends = !escaped && b == first;
+                escaped = !escaped && b == b'\\';
+                ends.then_some(i + 1)
+            });
+            if end.is_none() && lang == LanguageId::TypeScript && first == b'`' {
+                *open = Some("`");
+                break;
+            }
+            end.unwrap_or(rest.len())
+        } else if first.is_ascii_alphanumeric() || matches!(first, b'_' | b'$' | b'.') {
+            rest.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'))
+                .count()
+        } else {
+            rest.chars().next().expect("nonempty expression").len_utf8()
+        };
+        tokens.push(&rest[..length]);
+        rest = rest[length..].trim_start();
+    }
+    tokens
+}
+
+fn tainted_tokens(
+    tokens: &[&str],
     lang: LanguageId,
     tainted_env: &DetMap<String, (String, Option<FileSpan>)>,
-) -> Option<(String, String, Option<FileSpan>)> {
-    for (key, (reason, origin)) in tainted_env {
-        let matched = match lang {
-            LanguageId::Python => {
-                line.contains(&format!("os.environ[\"{key}\"]"))
-                    || line.contains(&format!("os.environ['{key}']"))
-                    || line.contains(&format!("os.environ.get(\"{key}\""))
-                    || line.contains(&format!("os.environ.get('{key}'"))
-                    || line.contains(&format!("os.getenv(\"{key}\""))
-                    || line.contains(&format!("os.getenv('{key}'"))
+    tainted_locals: &DetMap<String, HostTaint>,
+) -> Option<HostTaint> {
+    for (i, &token) in tokens.iter().enumerate() {
+        let bracket_key = tokens.get(i + 1..i + 3).and_then(|next| {
+            let access = match lang {
+                LanguageId::Python => {
+                    (token == "os.environ" && next[0] == "[")
+                        || (matches!(token, "os.environ.get" | "os.getenv") && next[0] == "(")
+                }
+                LanguageId::TypeScript => token == "process.env" && next[0] == "[",
+                _ => false,
+            };
+            let value = next[1];
+            if access
+                && value.len() >= 2
+                && matches!(value.as_bytes()[0], b'\'' | b'"')
+                && value.as_bytes()[0] == value.as_bytes()[value.len() - 1]
+            {
+                Some(&value[1..value.len() - 1])
+            } else {
+                None
             }
-            LanguageId::TypeScript => {
-                line.contains(&format!("process.env[\"{key}\"]"))
-                    || line.contains(&format!("process.env['{key}']"))
-                    || (line.contains("process.env.")
-                        && contains_ident_word(
-                            line.split_once("process.env.").map_or("", |(_, r)| r),
-                            key,
-                        ))
-            }
-            _ => false,
-        };
-        if matched {
+        });
+        let env_key = bracket_key.or_else(|| {
+            (lang == LanguageId::TypeScript)
+                .then(|| token.strip_prefix("process.env."))
+                .flatten()
+                .and_then(|key| key.split('.').next())
+        });
+        if let Some((key, (reason, origin))) =
+            env_key.and_then(|key| tainted_env.get_key_value(key))
+        {
             return Some((key.clone(), reason.clone(), origin.clone()));
+        }
+        if let Some(hit) = tainted_locals.get(token) {
+            return Some(hit.clone());
         }
     }
     None
+}
+
+fn tainted_expression(
+    tokens: &[&str],
+    lang: LanguageId,
+    tainted_env: &DetMap<String, (String, Option<FileSpan>)>,
+    tainted_locals: &DetMap<String, HostTaint>,
+) -> Option<HostTaint> {
+    tainted_tokens(tokens, lang, tainted_env, tainted_locals).or_else(|| {
+        for (i, &token) in tokens.iter().enumerate() {
+            let javascript = lang == LanguageId::TypeScript && token.starts_with('\x60');
+            let python = lang == LanguageId::Python
+                && i > 0
+                && matches!(tokens[i - 1], "f" | "F")
+                && token.starts_with(['\'', '"']);
+            if !javascript && !python {
+                continue;
+            }
+
+            // Inspect simple interpolations once. Escaped JS markers and doubled
+            // Python braces are literal text.
+            let mut cursor = 0;
+            let bytes = token.as_bytes();
+            while cursor < bytes.len() {
+                let start = match bytes[cursor..] {
+                    [b'\\', _, ..] if javascript => {
+                        cursor += 2;
+                        continue;
+                    }
+                    [b'{', b'{', ..] if python => {
+                        cursor += 2;
+                        continue;
+                    }
+                    [b'$', b'{', ..] if javascript => cursor + 2,
+                    [b'{', ..] if python => cursor + 1,
+                    _ => {
+                        cursor += 1;
+                        continue;
+                    }
+                };
+                let Some(end) = token[start..].find('}').map(|offset| start + offset) else {
+                    break;
+                };
+                let inner = polyglot_tokens(&token[start..end], lang, &mut None);
+                if let Some(hit) = tainted_tokens(&inner, lang, tainted_env, tainted_locals) {
+                    return Some(hit);
+                }
+                cursor = end + 1;
+            }
+        }
+        None
+    })
 }
 
 fn parse_simple_assignment_lhs(line: &str, lang: LanguageId) -> Option<(&str, &str)> {
@@ -433,53 +555,86 @@ fn parse_simple_assignment_lhs(line: &str, lang: LanguageId) -> Option<(&str, &s
     None
 }
 
-fn is_polyglot_sink_line(line: &str, lang: LanguageId) -> Option<&'static str> {
-    let trimmed = line.trim();
-    match lang {
-        LanguageId::Python => {
-            if trimmed.contains("os.system(") {
-                Some("os.system")
-            } else if trimmed.contains("os.popen(") {
-                Some("os.popen")
-            } else if trimmed.contains("eval(") {
-                Some("eval")
-            } else if trimmed.contains("exec(") {
-                Some("exec")
-            } else if (trimmed.contains("subprocess.run(")
-                || trimmed.contains("subprocess.Popen(")
-                || trimmed.contains("subprocess.call(")
-                || trimmed.contains("subprocess.check_output(")
-                || trimmed.contains("subprocess.check_call("))
-                && trimmed.contains("shell=True")
-            {
-                Some("subprocess(shell=True)")
-            } else {
-                None
+fn polyglot_sink_arguments<'a>(
+    tokens: &'a [&'a str],
+    lang: LanguageId,
+    mut check: impl FnMut(&[&str]) -> Option<HostTaint>,
+) -> Result<Option<(&'a str, HostTaint)>, ()> {
+    let mut budget = tokens.len().saturating_mul(2);
+    for (index, pair) in tokens.windows(2).enumerate() {
+        if pair[1] != "(" {
+            continue;
+        }
+        let sink = pair[0];
+        let (direct, shell_option) = match lang {
+            LanguageId::Python => (
+                matches!(sink, "os.system" | "os.popen" | "eval" | "exec"),
+                matches!(
+                    sink,
+                    "subprocess.run"
+                        | "subprocess.Popen"
+                        | "subprocess.call"
+                        | "subprocess.check_output"
+                        | "subprocess.check_call"
+                )
+                .then_some(["shell", "=", "True"]),
+            ),
+            LanguageId::TypeScript => (
+                matches!(
+                    sink,
+                    "execSync"
+                        | "exec"
+                        | "eval"
+                        | "Function"
+                        | "child_process.execSync"
+                        | "child_process.exec"
+                ),
+                matches!(
+                    sink,
+                    "spawn" | "spawnSync" | "child_process.spawn" | "child_process.spawnSync"
+                )
+                .then_some(["shell", ":", "true"]),
+            ),
+            _ => (false, None),
+        };
+        if !direct && shell_option.is_none() {
+            continue;
+        }
+        let tail = &tokens[index + 2..];
+        let mut depth = 0usize;
+        let mut first_end = None;
+        let mut second_end = None;
+        for (i, &token) in tail.iter().enumerate() {
+            budget = budget.checked_sub(1).ok_or(())?;
+            match token {
+                ")" if depth == 0 => {
+                    let end = if sink == "Function" {
+                        i
+                    } else if lang == LanguageId::TypeScript && shell_option.is_some() {
+                        // The three-argument spawn form sends both command and argv
+                        // through the shell. Its options object comes afterward.
+                        second_end.unwrap_or_else(|| first_end.unwrap_or(i))
+                    } else {
+                        first_end.unwrap_or(i)
+                    };
+                    if (direct
+                        || shell_option
+                            .is_some_and(|opt| tail[end..i].windows(3).any(|w| w == opt)))
+                        && let Some(hit) = check(&tail[..end])
+                    {
+                        return Ok(Some((sink, hit)));
+                    }
+                    break;
+                }
+                "," if depth == 0 && first_end.is_none() => first_end = Some(i),
+                "," if depth == 0 && second_end.is_none() => second_end = Some(i),
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                _ => {}
             }
         }
-        LanguageId::TypeScript => {
-            if trimmed.contains("execSync(") {
-                Some("execSync")
-            } else if trimmed.contains("exec(")
-                && !trimmed.contains("execFile(")
-                && !trimmed.contains("execFileSync(")
-            {
-                Some("exec")
-            } else if trimmed.contains("eval(") {
-                Some("eval")
-            } else if trimmed.contains("new Function(") {
-                Some("new Function")
-            } else if (trimmed.contains("spawn(") || trimmed.contains("spawnSync("))
-                && trimmed.contains("shell:")
-                && trimmed.contains("true")
-            {
-                Some("spawn(shell:true)")
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
+    Ok(None)
 }
 
 fn check_polyglot_host_env_taint(
@@ -488,15 +643,12 @@ fn check_polyglot_host_env_taint(
     raw_script: &str,
     tainted_env: &DetMap<String, (String, Option<FileSpan>)>,
     out_nodes: &mut Vec<ResourceNode>,
-) {
+) -> bool {
     if tainted_env.is_empty() || !matches!(ctx.lang, LanguageId::Python | LanguageId::TypeScript) {
-        return;
+        return false;
     }
-    let comment_prefix = if ctx.lang == LanguageId::Python {
-        "#"
-    } else {
-        "//"
-    };
+    let mut open = None;
+    let mut ts_block_depth = 0usize;
     let mut tainted_locals: DetMap<String, (String, String, Option<FileSpan>)> = DetMap::new();
     let mut voff = 0usize;
     let body_script = if raw_script.trim_start().starts_with("#!")
@@ -507,17 +659,37 @@ fn check_polyglot_host_env_taint(
         raw_script
     };
 
+    let mut budget_exhausted = false;
     for line in body_script.split('\n') {
+        if out_nodes.len() >= ctx.max_nodes && !line.trim().is_empty() {
+            return true;
+        }
         let trimmed = line.trim_start();
-        if !trimmed.is_empty() && !trimmed.starts_with(comment_prefix) {
-            let direct = find_direct_tainted_env_access(line, ctx.lang, tainted_env);
-
+        let was_open = open.is_some();
+        let tokens = polyglot_tokens(trimmed, ctx.lang, &mut open);
+        if !tokens.is_empty() {
+            let top_level = line == trimmed && ts_block_depth == 0;
+            if ctx.lang == LanguageId::TypeScript {
+                for token in &tokens {
+                    match *token {
+                        "{" => ts_block_depth += 1,
+                        "}" => ts_block_depth = ts_block_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
             // Track local variable bindings from tainted host env or prior tainted locals.
-            if let Some((lhs, rhs)) = parse_simple_assignment_lhs(line, ctx.lang) {
+            if !was_open
+                && open.is_none()
+                && tokens
+                    .first()
+                    .is_some_and(|token| trimmed.starts_with(*token))
+                && let Some((lhs, rhs)) = parse_simple_assignment_lhs(line, ctx.lang)
+            {
                 if ctx.lang == LanguageId::TypeScript
                     && lhs.starts_with('{')
                     && lhs.ends_with('}')
-                    && rhs.contains("process.env")
+                    && matches!(rhs.trim_end_matches(';').trim(), "process.env")
                 {
                     for part in lhs[1..lhs.len() - 1].split(',') {
                         let tok = part.trim();
@@ -525,92 +697,93 @@ fn check_polyglot_host_env_taint(
                             .split_once(':')
                             .map_or((tok, tok), |(k, v)| (k.trim(), v.trim()));
                         let local_name = local_name.split('=').next().unwrap_or(local_name).trim();
-                        if let Some((reason, origin)) = tainted_env.get(env_key) {
+                        if is_simple_identifier(local_name)
+                            && let Some((reason, origin)) = tainted_env.get(env_key)
+                        {
                             tainted_locals.insert(
                                 local_name.to_string(),
                                 (env_key.to_string(), reason.clone(), origin.clone()),
                             );
                         }
                     }
-                } else if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !lhs.is_empty()
-                {
-                    if let Some((key, reason, origin)) = &direct {
-                        tainted_locals.insert(
-                            lhs.to_string(),
-                            (key.clone(), reason.clone(), origin.clone()),
-                        );
-                    } else if let Some((key, reason, origin)) = tainted_locals
-                        .iter()
-                        .find(|(vname, _)| contains_ident_word(rhs, vname))
-                        .map(|(_, info)| info.clone())
+                } else if is_simple_identifier(lhs) {
+                    let rhs = polyglot_tokens(rhs, ctx.lang, &mut None);
+                    if let Some(hit) =
+                        tainted_expression(&rhs, ctx.lang, tainted_env, &tainted_locals)
                     {
-                        tainted_locals.insert(lhs.to_string(), (key, reason, origin));
+                        tainted_locals.insert(lhs.to_string(), hit);
+                    } else if top_level
+                        && let [value] | [value, ";"] = rhs.as_slice()
+                        && (value.len() >= 2
+                            && matches!(value.as_bytes()[0], b'\'' | b'"')
+                            && value.as_bytes()[0] == value.as_bytes()[value.len() - 1])
+                    {
+                        tainted_locals.remove(lhs);
                     }
                 }
             }
 
-            // Check dangerous execution sinks on this line.
-            if let Some(sink) = is_polyglot_sink_line(line, ctx.lang) {
-                let hit = direct.or_else(|| {
-                    tainted_locals
-                        .iter()
-                        .find(|(vname, _)| contains_ident_word(line, vname))
-                        .map(|(_, info)| info.clone())
+            // Inspect the command argument only and preserve the original source for its span.
+            let hit = polyglot_sink_arguments(&tokens, ctx.lang, |args| {
+                tainted_expression(args, ctx.lang, tainted_env, &tainted_locals)
+            });
+            budget_exhausted |= hit.is_err();
+            if let Ok(Some((sink, (key, reason, origin)))) = hit {
+                let lead = line.len() - trimmed.len();
+                let vspan = SourceSpan::new((voff + lead) as u32, (voff + line.len()) as u32);
+                let host_span = snippet.map_span(vspan);
+                let lang_name = if ctx.lang == LanguageId::Python {
+                    "Python"
+                } else {
+                    "JavaScript/TypeScript"
+                };
+                let mut attrs = DetMap::new();
+                attrs.insert("issue".into(), "host_tainted_command".into());
+                attrs.insert("variable".into(), key.clone());
+                attrs.insert(
+                    "reason".into(),
+                    format!(
+                        "Tainted host env `{key}` ({reason}) flows into {lang_name} sink `{sink}`"
+                    ),
+                );
+                out_nodes.push(ResourceNode {
+                    id: format!(
+                        "shell:host_tainted_command:polyglot:{key}:{}",
+                        host_span.start_byte
+                    ),
+                    kind: "ShellIssue".into(),
+                    name: key,
+                    namespace: None,
+                    deployment_unit: Some(ctx.path.as_str().to_string()),
+                    attributes: attrs,
+                    attribute_origins: DetMap::new(),
+                    labels: DetMap::new(),
+                    edges: Vec::new(),
+                    origin: Some(OriginSpan {
+                        template_span: FileSpan {
+                            path: ctx.path.clone(),
+                            span: host_span,
+                        },
+                        value_origin: origin.map(Box::new),
+                        helper_chain: Vec::new(),
+                    }),
                 });
-                if let Some((key, reason, origin)) = hit
-                    && out_nodes.len() < ctx.max_nodes
-                {
-                    let lead = line.len() - trimmed.len();
-                    let vspan = SourceSpan::new((voff + lead) as u32, (voff + line.len()) as u32);
-                    let host_span = snippet.map_span(vspan);
-                    let lang_name = if ctx.lang == LanguageId::Python {
-                        "Python"
-                    } else {
-                        "JavaScript/TypeScript"
-                    };
-                    let mut attrs = DetMap::new();
-                    attrs.insert("issue".into(), "host_tainted_command".into());
-                    attrs.insert("variable".into(), key.clone());
-                    attrs.insert(
-                        "reason".into(),
-                        format!(
-                            "Tainted host env `{key}` ({reason}) flows into {lang_name} sink `{sink}`"
-                        ),
-                    );
-                    out_nodes.push(ResourceNode {
-                        id: format!(
-                            "shell:host_tainted_command:polyglot:{key}:{}",
-                            host_span.start_byte
-                        ),
-                        kind: "ShellIssue".into(),
-                        name: key,
-                        namespace: None,
-                        deployment_unit: Some(ctx.path.as_str().to_string()),
-                        attributes: attrs,
-                        attribute_origins: DetMap::new(),
-                        labels: DetMap::new(),
-                        edges: Vec::new(),
-                        origin: Some(OriginSpan {
-                            template_span: FileSpan {
-                                path: ctx.path.clone(),
-                                span: host_span,
-                            },
-                            value_origin: origin.map(Box::new),
-                            helper_chain: Vec::new(),
-                        }),
-                    });
-                }
             }
         }
         voff += line.len() + 1;
     }
+    budget_exhausted
 }
 
 fn is_unpinned_gha_action(uses: &str) -> bool {
     let trimmed = uses.trim();
-    if trimmed.is_empty() || trimmed.starts_with("./") || trimmed.starts_with("docker://") {
+    if trimmed.is_empty() || trimmed.starts_with("./") {
         return false;
+    }
+    if let Some(image) = trimmed.strip_prefix("docker://") {
+        return !image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+            !name.is_empty() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        });
     }
     let Some((_, ref_str)) = trimmed.rsplit_once('@') else {
         return true;
@@ -659,13 +832,6 @@ fn evaluate_permissions(val: Option<&Value>) -> (bool, bool) {
     match val {
         None => (false, false),
         Some(Value::String(s)) => (true, s == "write-all"),
-        Some(Value::Object(map)) => {
-            let broad_write = map.iter().any(|(k, v)| {
-                matches!(k.as_str(), "contents" | "id-token" | "packages" | "actions")
-                    && v.as_str() == Some("write")
-            });
-            (true, broad_write)
-        }
         Some(_) => (true, false),
     }
 }
@@ -721,6 +887,7 @@ pub fn analyze_github_actions_with_snippets(
 
     let line_idx = YamlLineIndex::new(src);
     let mut scan_cursor = 0usize;
+    let mut polyglot_budget_exhausted = false;
 
     // Note: YAML 1.1 parsers may parse `on:` as boolean key `"true"`.
     let on_val = doc.get("on").or_else(|| doc.get("true"));
@@ -869,7 +1036,10 @@ pub fn analyze_github_actions_with_snippets(
             let mut uses_cache = false;
             let mut checks_out_pr_head = false;
             let mut runs_script_after_checkout = false;
-            let mut has_unpinned_action = false;
+            let mut has_unpinned_action = job_val
+                .get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(is_unpinned_gha_action);
             let mut job_github_env_exports: DetSet<String> = DetSet::new();
             let mut job_dynamic_github_env = false;
 
@@ -920,7 +1090,13 @@ pub fn analyze_github_actions_with_snippets(
                     defined_env.extend(job_github_env_exports.iter().cloned());
 
                     let mut tainted_env = wf_tainted_env.clone();
+                    tainted_env.retain(|key, _| {
+                        !job_env_keys.contains(key) && !step_env_keys.contains(key)
+                    });
                     for (k, v) in &job_tainted_env {
+                        if step_env_keys.contains(k) {
+                            continue;
+                        }
                         tainted_env.insert(k.clone(), v.clone());
                     }
                     for (k, v) in &step_tainted_env {
@@ -1050,7 +1226,7 @@ pub fn analyze_github_actions_with_snippets(
                                 run_script,
                                 &mut facts.resources,
                             );
-                            check_polyglot_host_env_taint(
+                            polyglot_budget_exhausted |= check_polyglot_host_env_taint(
                                 &expr_ctx,
                                 &snippet,
                                 run_script,
@@ -1127,6 +1303,12 @@ pub fn analyze_github_actions_with_snippets(
         origin: Some(origin_for_needle(path, src, path.file_name())),
     });
 
+    if polyglot_budget_exhausted {
+        facts.boundary_notices.push((
+            DiagnosticCode::ResourceBudgetExceeded.as_str().to_string(),
+            "GitHub Actions embedded command taint analysis exceeded its budget".to_string(),
+        ));
+    }
     (facts, snippets)
 }
 

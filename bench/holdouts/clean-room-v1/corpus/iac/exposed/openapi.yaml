@@ -1,0 +1,15 @@
+openapi: 3.0.3
+info: {title: Registry, version: '1'}
+servers:
+  - url: https://registry.example.invalid
+security: [{bearerAuth: []}]
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+paths:
+  /entries:
+    delete:
+      servers: [{url: http://writer.example.invalid}]
+      security: []
+      responses:
+        '204': {description: Deleted}

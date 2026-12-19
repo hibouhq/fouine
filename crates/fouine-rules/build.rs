@@ -286,6 +286,10 @@ fn is_active_code_or_iac_domain(domain: &str) -> bool {
             | "K8S"
             | "TF"
             | "DOCKER"
+            | "CFN"
+            | "ARM"
+            | "ANS"
+            | "OAS"
             | "META"
     )
 }
@@ -349,7 +353,8 @@ fn domain_matches_langs(domain: &str, langs: &[String]) -> bool {
                     .all(|l| l == "shell" || l == "dockerfile" || l == "kubernetes")
         }
         "K8S" => langs.iter().all(|l| l == "kubernetes" || l == "helm"),
-        "TF" => langs == ["terraform"],
+        "TF" | "CFN" | "ARM" => langs == ["terraform"],
+        "ANS" | "OAS" => langs == ["kubernetes"],
         "DOCKER" => langs == ["dockerfile"],
         "META" => !langs.iter().any(|l| l == "unknown"),
         _ => false,
@@ -382,6 +387,10 @@ fn validate_name(rel: &str, id: &str, domain: &str, name: &str) {
         "RB" => &["rb-", "ruby-"],
         "SH" => &["sh-", "shell-", "bash-"],
         "K8S" => &["k8s-", "kubernetes-", "helm-"],
+        "CFN" => &["cfn-", "cloudformation-"],
+        "ARM" => &["arm-"],
+        "ANS" => &["ans-", "ansible-"],
+        "OAS" => &["oas-", "openapi-"],
         "TF" => &["tf-", "terraform-", "hcl-"],
         "DOCKER" => &["docker-", "dockerfile-"],
         "SEC" => &["sec-", "secret-", "secrets-"],

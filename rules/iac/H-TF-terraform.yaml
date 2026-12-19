@@ -232,11 +232,11 @@ rules:
   - kind: GraphRule
     id: H-TF-016
     concern: security
-    name: aws-sqs-unencrypted
+    name: aws-sqs-managed-sse-disabled
     languages: [terraform]
     cwe: [CWE-311]
     severity: WARNING
-    message: "Terraform SQS queue `{id}` disables server-side encryption (CWE-311)."
+    message: "Terraform SQS queue `{id}` disables SQS-managed encryption. Verify that a KMS key protects the queue (CWE-311)."
     match:
       kinds: [aws_sqs_queue]
       where:

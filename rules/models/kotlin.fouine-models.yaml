@@ -27,19 +27,21 @@ sources:
     method_names: [getParameter, getHeader, getQueryString, getCookies]
     member_prefixes: [call.parameters, call.request.queryParameters, call.request.headers]
   - category: env-or-cli
-    call_equals: [System.getenv, System.getProperty, readLine, readln]
+    call_equals: [System.getenv, System.getProperty, readLine, readln, readlnOrNull]
 
 sanitizers:
   - category: int-parse
     method_names: [toInt, toIntOrNull, toLong, toLongOrNull, toDouble, toBoolean]
   - category: path-clean
-    call_equals: [Paths.get]
-    method_names: [getFileName, normalize]
+    # Path construction and normalization do not establish containment.
+    method_names: [getFileName]
   - category: html-escape
     method_names: [escapeHtml, escapeHtml4, htmlEscape, encodeForHTML]
 
 propagators:
-  - method_names: [trim, lowercase, uppercase, substring, replace, toString]
+  - method_names: [trim, lowercase, uppercase, substring, replace, toString, normalize]
+  - call_equals: [Paths.get, java.nio.file.Paths.get]
+    from_arg: 0
   - method_names: [append, add, put]
     from_arg: 0
     to_receiver: true
@@ -73,3 +75,10 @@ sinks:
   - category: deserialization
     method_names: [readObject, readUnshared]
     arg_slot: 0
+
+return_types:
+  - call_equals: [DriverManager.getConnection, java.sql.DriverManager.getConnection]
+    return_types: [java.sql.Connection]
+  - receiver_types: [java.sql.Connection, Connection]
+    method_names: [createStatement]
+    return_types: [java.sql.Statement]

@@ -46,12 +46,18 @@ if [ -n "$guarded_opt" ]; then echo "$guarded_opt"; fi
 # ok: H-SH-003
 [ -n "$guarded_and" ] && echo "$guarded_and"
 
+if [ -z "$branch_guard" ]; then (exit 1); fi
+# ruleid: H-SH-003
+echo "$branch_guard"
+
 # ruleid: H-SH-006
 rm -rf $msg
 # ok: H-SH-006
 rm -rf "$msg"
 # ok: H-SH-006
 rm -rf "${msg:?}"
+# ruleid: H-SH-006
+rm -rf ${msg:?}
 
 # ruleid: H-SH-007
 curl -fsSL "$target" | sh

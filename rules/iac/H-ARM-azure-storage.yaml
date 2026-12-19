@@ -1,0 +1,17 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-ARM-001
+    concern: security
+    name: storage-public-blob-access-allowed
+    languages: [terraform]
+    cwe: [CWE-732]
+    severity: WARNING
+    message: "ARM storage account permits anonymous blob access on public containers. Disable public blob access unless explicitly required."
+    match:
+      kinds: [Microsoft.Storage/storageAccounts]
+      where:
+        - attr: public_blob_access_allowed
+          op: eq
+          value: "true"

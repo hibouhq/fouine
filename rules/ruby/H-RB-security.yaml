@@ -13,19 +13,23 @@ rules:
     name: unsafe-yaml-load
     languages: [ruby]
     severity: ERROR
-    message: YAML.load() deserializes arbitrary Ruby objects; use YAML.safe_load() instead (CWE-502).
+    message: This YAML loader can deserialize arbitrary objects on some Psych versions or configurations. Use YAML.safe_load with an explicit allowlist (CWE-502).
     metadata:
       cwe: CWE-502
-    pattern: YAML.load(...)
+    pattern-either:
+      - pattern: YAML.load(...)
+      - pattern: YAML.unsafe_load(...)
   - id: H-RB-003
     concern: security
     name: marshal-unsafe-load
     languages: [ruby]
     severity: ERROR
-    message: Marshal.load() executes arbitrary object deserialization gadgets (CWE-502).
+    message: Ruby Marshal deserialization can instantiate arbitrary Ruby objects. Use a data-only format for untrusted input (CWE-502).
     metadata:
       cwe: CWE-502
-    pattern: Marshal.load(...)
+    pattern-either:
+      - pattern: Marshal.load(...)
+      - pattern: Marshal.restore(...)
   - id: H-RB-004
     concern: security
     name: open-uri-command-pipe
@@ -35,3 +39,46 @@ rules:
     metadata:
       cwe: CWE-78
     pattern: Kernel.open(...)
+  - id: H-RB-005
+    concern: security
+    name: tls-peer-verification-disabled
+    languages: [ruby]
+    severity: WARNING
+    message: TLS peer verification is disabled. Set verify_mode to OpenSSL::SSL::VERIFY_PEER and configure trusted certificates (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: $CONTEXT.verify_mode = OpenSSL::SSL::VERIFY_NONE
+  - id: H-RB-006
+    concern: security
+    name: string-evaluation
+    languages: [ruby]
+    severity: WARNING
+    message: Ruby string evaluation can execute supplied code. Use a block or an explicit dispatch table instead (CWE-94).
+    metadata:
+      cwe: CWE-94
+    pattern-either:
+      - pattern: $OBJECT.instance_eval($CODE, ...)
+      - pattern: $OBJECT.class_eval($CODE, ...)
+      - pattern: $OBJECT.module_eval($CODE, ...)
+      - pattern: instance_eval($CODE, ...)
+      - pattern: class_eval($CODE, ...)
+      - pattern: module_eval($CODE, ...)
+  - id: H-RB-007
+    concern: security
+    name: weak-digest-api
+    languages: [ruby]
+    severity: WARNING
+    message: MD5 and SHA-1 lack adequate collision resistance for security checks. Use SHA-256 or a suitable authenticated construction (CWE-328).
+    metadata:
+      cwe: CWE-328
+    pattern-either:
+      - patterns:
+          - pattern: Digest::MD5.$METHOD(...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(new|digest|hexdigest|base64digest|file)$'
+      - patterns:
+          - pattern: Digest::SHA1.$METHOD(...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(new|digest|hexdigest|base64digest|file)$'

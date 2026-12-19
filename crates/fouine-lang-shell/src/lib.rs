@@ -515,30 +515,10 @@ fn collect_arithmetic_assigned_vars(root: Node<'_>, src: &str, out: &mut DetSet<
 }
 
 fn is_exit_or_return_block(root: Node<'_>, src: &str) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "command"
-            && let (Some(name), _) = command_name_and_args(node, src)
-        {
-            let base = name.rsplit('/').next().unwrap_or(name);
-            if matches!(base, "exit" | "return") {
-                return true;
-            }
-        }
-        // Only look at top-level commands inside the branch, not inside nested sub-ifs.
-        if matches!(
-            node.kind(),
-            "if_statement" | "for_statement" | "while_statement" | "case_statement"
-        ) {
-            continue;
-        }
-        for i in (0..node.child_count()).rev() {
-            if let Some(ch) = node.child(i) {
-                stack.push(ch);
-            }
-        }
-    }
-    false
+    // A nested exit in a pipeline, subshell, function or conditional list
+    // does not prove that the branch terminates the current shell.
+    root.kind() == "command"
+        && matches!(command_name_and_args(root, src).0, Some("exit" | "return"))
 }
 
 /// Extracts `(var_name, is_non_empty_guard)` from a condition like `[ -n "$x" ]`, `[[ -v x ]]`,
@@ -714,22 +694,6 @@ fn is_destructive_flag(base: &str, args: &[Node<'_>], src: &str) -> bool {
         if base == "chmod" && matches!(tok, "777" | "0777" | "a+rwx") {
             return true;
         }
-    }
-    false
-}
-
-fn expansion_has_non_empty_abort(node: Node<'_>, src: &str) -> bool {
-    if node.kind() != "expansion" {
-        return false;
-    }
-    let txt = node_text(node, src);
-    if let Some(inner) = txt.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        let ident_end = inner
-            .bytes()
-            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-            .unwrap_or(inner.len());
-        let rest = &inner[ident_end..];
-        return rest.starts_with(":?") || rest.starts_with('?');
     }
     false
 }
@@ -1425,7 +1389,6 @@ pub fn try_analyze_shell_with_context(
                     }
                     if matches!(cur.kind(), "simple_expansion" | "expansion")
                         && !is_quoted_or_double_bracket(cur)
-                        && !expansion_has_non_empty_abort(cur, &masked)
                         && let Some(var) = expansion_var_name(cur, &masked)
                     {
                         emitter.push(

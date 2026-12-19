@@ -14,23 +14,24 @@ sources:
       - $_FILES
     method_names: [input, query, post, header, cookie, getContent]
   - category: env-or-cli
-    call_equals: [getenv]
+    call_equals: [getenv, readline]
     member_prefixes: [$_ENV, $argv]
 
 sanitizers:
   - category: int-parse
-    call_equals: [intval, floatval, filter_var]
+    # filter_var defaults to FILTER_UNSAFE_RAW and depends on its filter argument.
+    call_equals: [intval, floatval]
   - category: path-clean
-    call_equals: [basename, realpath]
+    call_equals: [basename]
   - category: html-escape
-    call_equals: [htmlspecialchars, htmlentities, strip_tags, e]
+    call_equals: [htmlspecialchars, htmlentities]
   - category: cmd-allowlist
     call_equals: [escapeshellarg, escapeshellcmd]
   - category: url-allowlist
     call_equals: [urlencode, rawurlencode]
 
 propagators:
-  - call_equals: [trim, ltrim, rtrim, strtolower, strtoupper, substr, str_replace, sprintf]
+  - call_equals: [trim, ltrim, rtrim, strtolower, strtoupper, substr, str_replace, sprintf, filter_var, realpath, strip_tags]
     from_arg: 0
 
 sinks:

@@ -17,9 +17,12 @@ sources:
     call_equals: [std::getline, scanf, std::scanf]
     out_arg: 1
   - category: env-or-cli
-    call_equals: [fgets, gets]
+    call_equals: [fgets, std::fgets, gets]
     out_arg: 0
     also_taint_return: true
+  - category: env-or-cli
+    call_equals: [fread, std::fread]
+    out_arg: 0
   - category: http-input
     call_equals: [recv, recvfrom, read, pread]
     out_arg: 1

@@ -35,10 +35,51 @@ rules:
     name: unsafe-gets-strcpy
     languages: [c, cpp]
     severity: ERROR
-    message: Unbounded C string/input function (gets/strcpy/sprintf) risks buffer overflow (CWE-120).
+    message: This C library call cannot enforce destination capacity. Use a size-aware API and check its result (CWE-120).
     metadata:
       cwe: CWE-120
     pattern-either:
       - pattern: gets($BUF)
       - pattern: strcpy($DST, $SRC)
       - pattern: sprintf($DST, ...)
+      - pattern: vsprintf($DST, $FORMAT, $ARGS)
+      - pattern: strcat($DST, $SRC)
+  - id: H-CPP-007
+    concern: security
+    name: insecure-temp-name
+    languages: [c, cpp]
+    severity: WARNING
+    message: This function returns a temporary path without opening it exclusively. Use mkstemp or another API that creates and opens the file atomically (CWE-377).
+    metadata:
+      cwe: CWE-377
+    pattern-either:
+      - pattern: mktemp($TEMPLATE)
+      - pattern: tmpnam($BUFFER)
+      - pattern: std::tmpnam($BUFFER)
+      - pattern: tempnam($DIR, $PREFIX)
+  - id: H-CPP-008
+    concern: security
+    name: predictable-security-random
+    languages: [c, cpp]
+    severity: WARNING
+    message: A name associated with security-sensitive data receives rand() output. Generate tokens and secrets from a cryptographically secure random source (CWE-338).
+    metadata:
+      cwe: CWE-338
+    patterns:
+      - pattern-either:
+          - pattern: $TARGET = rand()
+          - pattern: $TARGET = std::rand()
+      - metavariable-regex:
+          metavariable: $TARGET
+          regex: '(?i)^(session_?token|access_?token|refresh_?token|auth_?token|csrf_?token|nonce|otp|password|secret|api_?key)$'
+  - id: H-CPP-009
+    concern: security
+    name: tls-peer-verification-disabled
+    languages: [c, cpp]
+    severity: WARNING
+    message: This OpenSSL call selects SSL_VERIFY_NONE. Require SSL_VERIFY_PEER and configure trusted certificates (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: SSL_CTX_set_verify($CONTEXT, SSL_VERIFY_NONE, $CALLBACK)
+      - pattern: SSL_set_verify($CONNECTION, SSL_VERIFY_NONE, $CALLBACK)

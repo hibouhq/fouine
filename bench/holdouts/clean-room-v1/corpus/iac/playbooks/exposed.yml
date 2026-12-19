@@ -1,0 +1,6 @@
+- hosts: localhost
+  tasks:
+    - name: Read status
+      ansible.builtin.uri:
+        url: https://status.example.invalid/
+        validate_certs: false

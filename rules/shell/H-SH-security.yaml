@@ -126,7 +126,7 @@ rules:
     languages: [shell, kubernetes]
     cwe: [CWE-829]
     severity: ERROR
-    message: "GitHub Actions job `{name}` checks out untrusted pull request head under privileged trigger and executes code (CWE-829)."
+    message: "GitHub Actions job `{name}` checks out untrusted pull request head under a privileged trigger before running a script (CWE-829)."
     match:
       kinds: [GitHubWorkflowJob]
       where:
@@ -160,7 +160,7 @@ rules:
     languages: [shell, kubernetes]
     cwe: [CWE-829]
     severity: WARNING
-    message: "GitHub Actions job `{name}` references a third-party action without a full 40-character commit SHA pin (CWE-829)."
+    message: "GitHub Actions job `{name}` uses a mutable reference. Pin actions and reusable workflows to a full commit SHA and images to a digest (CWE-829)."
     match:
       kinds: [GitHubWorkflowJob]
       where:

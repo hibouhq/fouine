@@ -7,10 +7,18 @@ rules:
     message: PHP unserialize() without allowed_classes restriction enables object injection (CWE-502).
     metadata:
       cwe: CWE-502
-    patterns:
+    pattern-either:
       - pattern: unserialize($DATA)
-      - pattern-not: unserialize($DATA, ["allowed_classes" => false])
-      - pattern-not: unserialize($DATA, ['allowed_classes' => false])
+      - pattern: unserialize($DATA, [])
+      - pattern: unserialize($DATA, array())
+      - patterns:
+          - pattern-either:
+              - pattern: unserialize($DATA, [$KEY => true])
+              - pattern: unserialize($DATA, [..., $KEY => true, ...])
+              - pattern: unserialize($DATA, array(..., $KEY => true, ...))
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: '^"?\s*allowed_classes\s*"?$'
   - id: H-PHP-008
     concern: security
     name: curl-ssl-verify-false
@@ -38,12 +46,13 @@ rules:
     name: extract-variable-overwrite
     languages: [php]
     severity: WARNING
-    message: Calling extract() without EXTR_SKIP can overwrite local variables (CWE-621).
+    message: Calling extract() in overwrite mode can overwrite local variables (CWE-621).
     metadata:
       cwe: CWE-621
-    patterns:
+    pattern-either:
       - pattern: extract($X)
-      - pattern-not: extract($X, EXTR_SKIP)
+      - pattern: extract($X, EXTR_OVERWRITE)
+      - pattern: extract($X, 0)
   - id: H-PHP-011
     concern: security
     name: dynamic-eval

@@ -24,3 +24,44 @@ def unsafe_open(target)
   # ruleid: H-RB-004
   Kernel.open(target)
 end
+
+def explicitly_unsafe_yaml(raw)
+  # ruleid: H-RB-002
+  YAML.unsafe_load(raw)
+end
+
+def marshal_restore_alias(blob)
+  # ruleid: H-RB-003
+  Marshal.restore(blob)
+  # ok: H-RB-003
+  Marshal.dump(blob)
+end
+
+def verify_peer(context)
+  # ruleid: H-RB-005
+  context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+  # ok: H-RB-005
+  context.verify_mode = OpenSSL::SSL::VERIFY_PEER
+end
+
+def evaluate_in_context(object, expression)
+  # ruleid: H-RB-006
+  object.instance_eval(expression)
+  # ruleid: H-RB-006
+  object.class_eval(expression, "rules.rb")
+  # ruleid: H-RB-006
+  object.module_eval(expression)
+  # ruleid: H-RB-006
+  instance_eval(expression)
+  # ok: H-RB-006
+  object.instance_eval { value }
+end
+
+def content_fingerprints(blob)
+  # ruleid: H-RB-007
+  Digest::MD5.hexdigest(blob)
+  # ruleid: H-RB-007
+  Digest::SHA1.digest(blob)
+  # ok: H-RB-007
+  Digest::SHA256.hexdigest(blob)
+end

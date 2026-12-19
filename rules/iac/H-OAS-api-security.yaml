@@ -1,0 +1,31 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-OAS-001
+    concern: security
+    name: plaintext-http-operation
+    languages: [kubernetes]
+    cwe: [CWE-319]
+    severity: WARNING
+    message: "OpenAPI operation advertises plaintext HTTP. Specify HTTPS for network endpoints."
+    match:
+      kinds: [OpenApiOperation]
+      where:
+        - attr: operation_allows_http
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-OAS-002
+    concern: security
+    name: anonymous-write-operation
+    languages: [kubernetes]
+    cwe: [CWE-306]
+    severity: WARNING
+    message: "OpenAPI write operation permits anonymous requests. Declare the required authentication or review public access."
+    match:
+      kinds: [OpenApiOperation]
+      where:
+        - attr: operation_allows_anonymous_write
+          op: eq
+          value: "true"

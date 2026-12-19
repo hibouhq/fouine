@@ -1,0 +1,23 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  Downloads:
+    Type: AWS::S3::Bucket
+    Properties:
+      AccessControl: Private
+      OwnershipControls:
+        Rules: [{ObjectOwnership: ObjectWriter}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+  Network:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: sg-example
+      IpProtocol: '-1'
+      CidrIpv6: 'fd00::/8'
+  Archive:
+    Type: AWS::EC2::Volume
+    Properties:
+      AvailabilityZone: us-east-1a
+      Size: 16
+      Encrypted: true

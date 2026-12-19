@@ -1,0 +1,12 @@
+apiVersion: fouine.hibou.dev/v1
+kind: TaintModelPack
+name: ruby-core
+languages: [ruby]
+
+# The Ruby frontend currently provides CST matching. Model concrete return types
+# for metavariable-type. File.open and IO.open can also return a block result.
+return_types:
+  - call_equals: [File.new]
+    return_types: [File]
+  - call_equals: [IO.new]
+    return_types: [IO]
