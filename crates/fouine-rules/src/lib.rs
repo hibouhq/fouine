@@ -3456,9 +3456,26 @@ pub fn evaluate_optional_rego(
     if !config.enabled || policies.is_empty() {
         return Ok(Vec::new());
     }
+    let empty_sources = DetMap::new();
+    evaluate_optional_rego_with_sources(config, policies, units, &empty_sources)
+}
+
+/// Evaluates optional offline Rego policy rules against `UnitFacts.resources`,
+/// mapping `OriginSpan` byte ranges to exact 1-based line/column regions via
+/// `LineIndex` whenever the corresponding source file is supplied in `sources`.
+pub fn evaluate_optional_rego_with_sources(
+    config: &RegoPolicyConfig,
+    policies: &[RegoPolicyRule],
+    units: &[UnitFacts],
+    sources: &DetMap<fouine_core::RepoPath, String>,
+) -> Result<Vec<fouine_taint::Finding>, DiagnosticCode> {
+    if !config.enabled || policies.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut fuel_used = 0u64;
     let mut findings = Vec::new();
+    let mut line_indices: DetMap<fouine_core::RepoPath, fouine_core::LineIndex> = DetMap::new();
 
     for unit in units {
         for res in &unit.resources {
@@ -3474,21 +3491,52 @@ pub fn evaluate_optional_rego(
                 if actual.map(String::as_str) == Some(policy.expected_value.as_str()) {
                     continue;
                 }
+                let mut finding_path = unit.path.clone();
+                let mut has_exact_region = false;
+                let region = res
+                    .origin
+                    .as_ref()
+                    .and_then(|o| {
+                        let span_path = if sources.contains_key(&o.template_span.path) {
+                            &o.template_span.path
+                        } else {
+                            &unit.path
+                        };
+                        if let Some(src) = sources.get(span_path) {
+                            let idx = line_indices
+                                .entry(span_path.clone())
+                                .or_insert_with(|| fouine_core::LineIndex::new(src.as_bytes()));
+                            let reg = idx.region(
+                                o.template_span.span.start_byte as usize,
+                                o.template_span.span.end_byte as usize,
+                            )?;
+                            finding_path = span_path.clone();
+                            has_exact_region = true;
+                            Some(reg)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(fouine_core::SpanRegion {
+                        start_line: 1,
+                        start_column: 1,
+                        end_line: 1,
+                        end_column: 1,
+                    });
                 let suppression = unit
                     .suppressions
                     .iter()
-                    .find(|s| s.rule_ids.iter().any(|rid| rid == &policy.rule_id))
+                    .find(|s| {
+                        s.rule_ids.iter().any(|rid| rid == &policy.rule_id)
+                            && (!has_exact_region
+                                || s.target_line == 0
+                                || (s.target_line >= region.start_line
+                                    && s.target_line <= region.end_line)
+                                || s.directive_line == region.start_line.saturating_sub(1))
+                    })
                     .map(|s| fouine_taint::InSourceSuppression::in_source(s.justification.clone()));
-                // Without raw source text in UnitFacts, emit a valid 1-based anchor
-                // instead of placing raw byte offsets into line-1 columns.
-                let region = fouine_core::SpanRegion {
-                    start_line: 1,
-                    start_column: 1,
-                    end_line: 1,
-                    end_column: 1,
-                };
                 let fp = fouine_taint::compute_match_based_id(
-                    &unit.path,
+                    &finding_path,
                     policy.rule_id.as_str(),
                     &res.id,
                     &policy.required_attr,
@@ -3501,7 +3549,7 @@ pub fn evaluate_optional_rego(
                     cwe_ids: Vec::new(),
                     severity: policy.severity,
                     message: policy.message.clone(),
-                    path: unit.path.clone(),
+                    path: finding_path,
                     region,
                     match_based_id: fp,
                     flow_hash: None,

@@ -186,15 +186,52 @@ pub fn validate_local_crds(units: &mut [UnitFacts], workspace_files: &DetMap<Rep
     }
 }
 
+fn is_yaml_block_scalar_header(raw_rhs: &str) -> bool {
+    let trimmed = raw_rhs.trim();
+    let header = match trimmed.find('#') {
+        Some(idx) if idx > 0 && trimmed.as_bytes()[idx - 1].is_ascii_whitespace() => {
+            trimmed[..idx].trim_end()
+        }
+        Some(0) => return false,
+        _ => trimmed,
+    };
+    let mut chars = header.chars();
+    let Some(style) = chars.next() else {
+        return false;
+    };
+    if style != '|' && style != '>' {
+        return false;
+    }
+    let mut seen_chomp = false;
+    let mut seen_indent = false;
+    for ch in chars {
+        match ch {
+            '+' | '-' if !seen_chomp => seen_chomp = true,
+            '1'..='9' if !seen_indent => seen_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Detects YAML 1.1 ambiguous unquoted booleans (`yes`, `no`, `on`, `off`, `y`, `n`)
-/// and duplicate mapping keys within the same indentation scope.
+/// and duplicate mapping keys within the same indentation scope, skipping lines
+/// inside multiline block scalars (`|`, `>`, `|-`, `>-`, `|2-`, `>-2`, trailing `# comments`).
 pub fn detect_yaml_ambiguities(src: &str) -> Vec<(u32, String)> {
     let mut issues = Vec::new();
     let mut scope_keys: Vec<(usize, DetMap<String, u32>)> = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
 
     for (idx, line) in src.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(hdr_indent) = block_scalar_indent {
+            if trimmed.is_empty() || indent > hdr_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -202,7 +239,6 @@ pub fn detect_yaml_ambiguities(src: &str) -> Vec<(u32, String)> {
             scope_keys.clear();
             continue;
         }
-        let indent = line.len() - line.trim_start().len();
         let (effective_indent, effective_text) =
             if let Some(after_dash) = trimmed.strip_prefix("- ") {
                 // New sequence item resets nested mapping keys at deeper indentation,
@@ -253,6 +289,10 @@ pub fn detect_yaml_ambiguities(src: &str) -> Vec<(u32, String)> {
             }
         }
 
+        if is_yaml_block_scalar_header(raw_val) {
+            block_scalar_indent = Some(effective_indent);
+            continue;
+        }
         let val = raw_val.split('#').next().unwrap_or("").trim();
         if matches!(
             val.to_ascii_lowercase().as_str(),

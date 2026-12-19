@@ -123,10 +123,49 @@ pub fn looks_like_cloudformation(src: &str) -> bool {
 /// Normalizes CloudFormation short YAML tags (`!Ref`, `!Sub`, `!GetAtt`, `!Equals`, `!Not`, `!And`, `!Or`)
 /// into their canonical JSON intrinsic forms (`{"Ref": ...}`, `{"Fn::Sub": ...}`, etc.) so `serde_saphyr`
 /// preserves them as inspectable values.
+fn is_yaml_block_scalar_header(raw_rhs: &str) -> bool {
+    let trimmed = raw_rhs.trim();
+    // Strip trailing YAML comment only when separated by whitespace (`| # note`, `|-2 # comment`).
+    let header = match trimmed.find('#') {
+        Some(idx) if idx > 0 && trimmed.as_bytes()[idx - 1].is_ascii_whitespace() => {
+            trimmed[..idx].trim_end()
+        }
+        Some(0) => return false,
+        _ => trimmed,
+    };
+    let mut chars = header.chars();
+    let Some(style) = chars.next() else {
+        return false;
+    };
+    if style != '|' && style != '>' {
+        return false;
+    }
+    let mut seen_chomp = false;
+    let mut seen_indent = false;
+    for ch in chars {
+        match ch {
+            '+' | '-' if !seen_chomp => seen_chomp = true,
+            '1'..='9' if !seen_indent => seen_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn normalize_cfn_yaml_tags(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + 64);
+    let mut block_scalar_indent: Option<usize> = None;
     for line in src.lines() {
         let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if let Some(hdr_indent) = block_scalar_indent {
+            if trimmed.is_empty() || indent > hdr_indent {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            block_scalar_indent = None;
+        }
         if trimmed.starts_with('#') {
             out.push_str(line);
             out.push('\n');
@@ -134,6 +173,12 @@ fn normalize_cfn_yaml_tags(src: &str) -> String {
         }
         if let Some((lhs, rhs)) = line.split_once(':') {
             let rhs_trim = rhs.trim();
+            if is_yaml_block_scalar_header(rhs_trim) {
+                block_scalar_indent = Some(indent);
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
             if let Some(rest) = rhs_trim.strip_prefix("!Ref ") {
                 let target = escape_cfn_dq(rest.trim().trim_matches('"').trim_matches('\''));
                 out.push_str(&format!("{lhs}: {{ Ref: \"{target}\" }}\n"));

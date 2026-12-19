@@ -223,6 +223,9 @@ enum RulesAction {
     /// Verify `// ruleid:` and `// ok:` annotated rule fixtures.
     Verify {
         dir: PathBuf,
+        /// Optional compiled FRPK v2 `.rpack` bundle to verify against `dir` without YAML sources.
+        #[arg(long)]
+        rpack: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         min_assertions: usize,
     },
@@ -875,39 +878,57 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             RulesAction::Verify {
                 dir,
+                rpack,
                 min_assertions,
             } => {
-                let yaml_files = collect_yaml_rules(&dir)?;
-                let refs: Vec<(&str, &str)> = yaml_files
-                    .iter()
-                    .map(|(n, s)| (n.as_str(), s.as_str()))
-                    .collect();
-                let mut pack = CompiledRulePack::embedded_default();
-                let retired = load_retired_ids_from_dir(&dir)?;
-                let mut required_rule_ids = Vec::new();
-                if !refs.is_empty() {
-                    let custom = CompiledRulePack::compile_yaml_documents(&refs)?;
-                    required_rule_ids = custom
+                let (pack, required_rule_ids, known_ids) = if let Some(rpack_path) = rpack {
+                    let bytes = fouine_cache::oci::read_rpack(&rpack_path)?;
+                    let loaded = CompiledRulePack::from_bytes_for_engine(
+                        &bytes,
+                        fouine_core::ENGINE_VERSION,
+                    )?;
+                    let required: Vec<String> = loaded
                         .rules
                         .iter()
                         .map(|r| r.id.as_str().to_string())
                         .filter(|id| id != "H-META-001")
                         .collect();
-                    pack = pack.merge_rules(&custom);
-                    if dir.file_name().and_then(|s| s.to_str()) == Some("rules") {
-                        fouine_rules::validate_pack_namespaces_with_retired(
-                            &custom,
-                            None,
-                            retired.as_ref(),
-                        )?;
+                    let known = loaded.known_rule_ids();
+                    (loaded, required, known)
+                } else {
+                    let yaml_files = collect_yaml_rules(&dir)?;
+                    let refs: Vec<(&str, &str)> = yaml_files
+                        .iter()
+                        .map(|(n, s)| (n.as_str(), s.as_str()))
+                        .collect();
+                    let mut pack = CompiledRulePack::embedded_default();
+                    let retired = load_retired_ids_from_dir(&dir)?;
+                    let mut required_rule_ids = Vec::new();
+                    if !refs.is_empty() {
+                        let custom = CompiledRulePack::compile_yaml_documents(&refs)?;
+                        required_rule_ids = custom
+                            .rules
+                            .iter()
+                            .map(|r| r.id.as_str().to_string())
+                            .filter(|id| id != "H-META-001")
+                            .collect();
+                        pack = pack.merge_rules(&custom);
+                        if dir.file_name().and_then(|s| s.to_str()) == Some("rules") {
+                            fouine_rules::validate_pack_namespaces_with_retired(
+                                &custom,
+                                None,
+                                retired.as_ref(),
+                            )?;
+                        }
                     }
-                }
-                let mut known_ids = pack.known_rule_ids();
-                if let Some(ref retired_set) = retired {
-                    for rid in retired_set {
-                        known_ids.remove(rid);
+                    let mut known_ids = pack.known_rule_ids();
+                    if let Some(ref retired_set) = retired {
+                        for rid in retired_set {
+                            known_ids.remove(rid);
+                        }
                     }
-                }
+                    (pack, required_rule_ids, known_ids)
+                };
                 let fixtures = load_workspace_files(&dir)?;
                 let out = scan_workspace_in_memory(&fixtures, &pack, &ScanConfig::default());
                 let hits: DetSet<(RepoPath, String, u32)> = out

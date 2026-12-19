@@ -748,3 +748,231 @@ jobs:
         .unwrap();
     assert_eq!(safe_job.attributes["untrusted_expr_in_run"], "false");
 }
+
+#[test]
+fn parser_hardening_and_rego_line_index_spans() {
+    // 1. CloudFormation multiline block scalar containing `!Ref` prose must not be corrupted.
+    let cfn_path = RepoPath::new("infra/block.yaml").unwrap();
+    let cfn_src = r#"
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Fn:
+    Type: AWS::Serverless::Function
+    Properties:
+      InlineCode: |
+        # note: !Ref is mentioned here as prose
+        def handler(e, c):
+          return "ok"
+"#;
+    let cfn_files = DetMap::from([(cfn_path.clone(), cfn_src.to_string())]);
+    let cfn_unit = analyze_cloudformation(&cfn_path, cfn_src, &cfn_files, FuelLimits::default());
+    let fn_res = cfn_unit
+        .resources
+        .iter()
+        .find(|r| r.name == "Fn")
+        .expect("Fn resource");
+    let code = fn_res
+        .attributes
+        .get("InlineCode")
+        .expect("InlineCode preserved");
+    assert!(code.contains("!Ref is mentioned here as prose"));
+
+    // 2. CloudFormation Fn::Sub expansion cap keeps unknown instead of looping/expanding.
+    let big_sub_tpl = format!(
+        "AWSTemplateFormatVersion: \"2010-09-09\"\nResources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      BucketName: !Sub \"{}\"\n",
+        "${Missing}".repeat(70)
+    );
+    let big_sub_files = DetMap::from([(cfn_path.clone(), big_sub_tpl.clone())]);
+    let big_sub_unit = analyze_cloudformation(
+        &cfn_path,
+        &big_sub_tpl,
+        &big_sub_files,
+        FuelLimits::default(),
+    );
+    assert!(
+        big_sub_unit.resources[0]
+            .attributes
+            .get("unknown_attributes")
+            .is_some_and(|u| u.contains("Fn::Sub(limit)"))
+    );
+
+    // 3. Docker Bake HCL quoted `#` string is preserved.
+    let bake_path = RepoPath::new("docker-bake.hcl").unwrap();
+    let bake_src = r#"
+target "app" {
+  tags = ["ghcr.io/org/app#v1"]
+  dockerfile = "Dockerfile"
+}
+"#;
+    let bake_files = DetMap::from([(bake_path.clone(), bake_src.to_string())]);
+    let bake_unit =
+        fouine_iac::analyze_docker_bake(&bake_path, bake_src, &bake_files, FuelLimits::default());
+    assert_eq!(
+        bake_unit.resources[0]
+            .attributes
+            .get("tags")
+            .map(String::as_str),
+        Some("ghcr.io/org/app#v1")
+    );
+
+    // 4. detect_yaml_ambiguities ignores `flag: yes` inside a `run: |` block scalar.
+    let block_ambig = detect_yaml_ambiguities(
+        "steps:\n  - run: |\n      flag: yes\n      flag: no\n  name: ok\n",
+    );
+    assert!(
+        block_ambig.is_empty(),
+        "expected block scalar prose ignored, got {:?}",
+        block_ambig
+    );
+
+    // 5. evaluate_optional_rego_with_sources reports exact 1-based multiline spans via LineIndex.
+    let bicep_path = RepoPath::new("infra/span.bicep").unwrap();
+    let bicep_src = "\n\n\nresource stg 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n  location: 'westeurope'\n}\n";
+    let sources = DetMap::from([(bicep_path.clone(), bicep_src.to_string())]);
+    let units = analyze_iac_workspace(&sources, FuelLimits::default(), None);
+    let policy = RegoPolicyRule {
+        rule_id: RuleId::new("org/REGO-SPAN-001"),
+        concern: Concern::Security,
+        severity: FindingSeverity::Error,
+        package: "storage".into(),
+        resource_kind: "Microsoft.Storage/storageAccounts".into(),
+        required_attr: "location".into(),
+        expected_value: "northeurope".into(),
+        message: "Must use northeurope".into(),
+    };
+    let findings = fouine_rules::evaluate_optional_rego_with_sources(
+        &RegoPolicyConfig {
+            enabled: true,
+            fuel_limit: 100,
+        },
+        std::slice::from_ref(&policy),
+        &units,
+        &sources,
+    )
+    .expect("rego with sources");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].region.start_line, 4);
+    assert_eq!(findings[0].region.end_line, 6);
+}
+
+#[test]
+fn review_fixes_block_scalar_comments_hcl_slash_and_rego_line_suppressions() {
+    // 1. CloudFormation block scalar with indentation indicator + trailing comment (`|2- # handler`).
+    let cfn_path = RepoPath::new("infra/block_comment.yaml").unwrap();
+    let cfn_src = r#"
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Fn:
+    Type: AWS::Serverless::Function
+    Properties:
+      InlineCode: |2- # handler
+        # note: !Ref must stay literal prose
+        def handler(e, c):
+          return "ok"
+"#;
+    let cfn_files = DetMap::from([(cfn_path.clone(), cfn_src.to_string())]);
+    let cfn_unit = analyze_cloudformation(&cfn_path, cfn_src, &cfn_files, FuelLimits::default());
+    let fn_res = cfn_unit
+        .resources
+        .iter()
+        .find(|r| r.name == "Fn")
+        .expect("Fn resource");
+    assert!(
+        fn_res
+            .attributes
+            .get("InlineCode")
+            .is_some_and(|c| c.contains("!Ref must stay literal prose"))
+    );
+
+    // 2. detect_yaml_ambiguities skips block scalar with `|2- # comment` and `>-2`.
+    let ambig = detect_yaml_ambiguities(
+        "steps:\n  - run: |2- # shell\n      flag: yes\n      flag: no\n  - echo: >-2\n      on: off\n  name: ok\n",
+    );
+    assert!(
+        ambig.is_empty(),
+        "expected block scalar headers with indent/comment skipped, got {:?}",
+        ambig
+    );
+
+    // 3. Docker Bake HCL strips `//` comments outside quotes while preserving URL and `#` inside quotes.
+    let bake_path = RepoPath::new("docker-bake.hcl").unwrap();
+    let bake_src = r#"
+target "app" {
+  tags = ["https://registry.example.com/org/app#v1"] // trailing comment with # ignored
+  dockerfile = "Dockerfile" // another comment
+}
+"#;
+    let bake_files = DetMap::from([(bake_path.clone(), bake_src.to_string())]);
+    let bake_unit =
+        fouine_iac::analyze_docker_bake(&bake_path, bake_src, &bake_files, FuelLimits::default());
+    assert_eq!(
+        bake_unit.resources[0]
+            .attributes
+            .get("tags")
+            .map(String::as_str),
+        Some("https://registry.example.com/org/app#v1")
+    );
+    assert_eq!(
+        bake_unit.resources[0]
+            .attributes
+            .get("dockerfile")
+            .map(String::as_str),
+        Some("Dockerfile")
+    );
+
+    // 4. evaluate_optional_rego_with_sources scopes suppressions to the resource line range.
+    let bicep_path = RepoPath::new("infra/two_storage.bicep").unwrap();
+    let bicep_src = concat!(
+        "// fouine-disable-next-line org/REGO-SPAN-002 -- approved exception\n",
+        "resource stgOne 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n",
+        "  location: 'westeurope'\n",
+        "}\n",
+        "\n",
+        "resource stgTwo 'Microsoft.Storage/storageAccounts@2023-01-01' = {\n",
+        "  location: 'westeurope'\n",
+        "}\n",
+    );
+    let sources = DetMap::from([(bicep_path.clone(), bicep_src.to_string())]);
+    let mut units = analyze_iac_workspace(&sources, FuelLimits::default(), None);
+    units[0].suppressions.push(fouine_core::SuppressionRecord {
+        directive_line: 1,
+        target_line: 2,
+        kind: fouine_core::SuppressionKind::FouineDisable,
+        rule_ids: vec![RuleId::new("org/REGO-SPAN-002")],
+        justification: "approved exception".into(),
+    });
+    let policy = RegoPolicyRule {
+        rule_id: RuleId::new("org/REGO-SPAN-002"),
+        concern: Concern::Security,
+        severity: FindingSeverity::Error,
+        package: "storage".into(),
+        resource_kind: "Microsoft.Storage/storageAccounts".into(),
+        required_attr: "location".into(),
+        expected_value: "northeurope".into(),
+        message: "Must use northeurope".into(),
+    };
+    let findings = fouine_rules::evaluate_optional_rego_with_sources(
+        &RegoPolicyConfig {
+            enabled: true,
+            fuel_limit: 100,
+        },
+        std::slice::from_ref(&policy),
+        &units,
+        &sources,
+    )
+    .expect("rego findings");
+    assert_eq!(findings.len(), 2);
+    let f1 = findings
+        .iter()
+        .find(|f| f.region.start_line == 2)
+        .expect("first resource");
+    let f2 = findings
+        .iter()
+        .find(|f| f.region.start_line == 6)
+        .expect("second resource");
+    assert!(f1.suppression.is_some(), "resource 1 must be suppressed");
+    assert!(
+        f2.suppression.is_none(),
+        "suppression on resource 1 must not leak to resource 2"
+    );
+}

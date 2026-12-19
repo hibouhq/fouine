@@ -471,6 +471,33 @@ fn join_repo_path(base_dir: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn strip_hcl_comment_preserving_quotes(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if b == b'#' && !in_quotes {
+            return &line[..i];
+        }
+        if b == b'/' && !in_quotes && bytes.get(i + 1) == Some(&b'/') {
+            return &line[..i];
+        }
+    }
+    line
+}
+
 fn parse_hcl_string_list(raw: &str) -> Vec<String> {
     let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
     inner
@@ -576,7 +603,7 @@ pub fn analyze_docker_bake(
         let mut in_matrix = false;
         let mut in_contexts = false;
         for line in src.lines() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
+            let trimmed = strip_hcl_comment_preserving_quotes(line).trim();
             if trimmed.is_empty() {
                 continue;
             }
