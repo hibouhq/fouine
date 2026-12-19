@@ -1293,6 +1293,13 @@ impl CompiledRulePack {
         !idx.by_lang.is_empty() || !idx.any_lang.entries.is_empty()
     }
 
+    /// Number of lazily compiled top-level regex automata initialized so far.
+    pub fn compiled_regex_count(&self) -> usize {
+        self.top_level_regex_cache.get().map_or(0, |idx| {
+            idx.compiled.iter().filter(|c| c.get().is_some()).count()
+        })
+    }
+
     /// Evaluates standalone top-level `pattern-regex` rules (rules with `regex_pattern.is_some()`
     /// and no CST `rule_clause` / `dynamic_taint`) directly on `source` without `tree-sitter`.
     pub fn match_top_level_regex_rules(

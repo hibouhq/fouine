@@ -575,6 +575,18 @@ pub struct StatEntry {
     pub content_hash: [u8; 32],
 }
 
+/// Result of enforcing a local CAS disk budget via [`LocalCas::evict_to_max_bytes`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub struct CacheEvictionStats {
+    pub evicted_files: usize,
+    pub evicted_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+fn is_temp_cache_name(name: &str) -> bool {
+    name.starts_with(".tmp-") || name.contains(".tmp-")
+}
+
 /// Content-addressed local packfile store + typed UnitFacts/Summary/CST/IaC/Snapshot cache (`ADR-006`).
 #[derive(Debug)]
 pub struct LocalCas {
@@ -1249,6 +1261,256 @@ impl LocalCas {
             }
         }
         Ok((pack_count, total_bytes))
+    }
+
+    /// Computes total on-disk bytes for non-temporary cache artifacts managed by `LocalCas`.
+    pub fn total_cache_bytes(&self) -> Result<u64, CacheError> {
+        fn sum_dir(dir: &Path, total: &mut u64) -> Result<(), CacheError> {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(CacheError::Io(err)),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CacheError::Io(err)),
+                };
+                let path = entry.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if is_temp_cache_name(name) {
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CacheError::Io(err)),
+                };
+                if meta.file_type().is_dir() {
+                    sum_dir(&path, total)?;
+                } else if meta.file_type().is_file() {
+                    *total = total.saturating_add(meta.len());
+                }
+            }
+            Ok(())
+        }
+
+        let mut total = 0u64;
+        for sub in [
+            "packs",
+            "snapshots",
+            "iac",
+            "cst",
+            "units",
+            "summaries",
+            "manifests",
+        ] {
+            sum_dir(&self.root.join(sub), &mut total)?;
+        }
+        let stat_index = self.root.join("stat_index.zst");
+        match fs::symlink_metadata(&stat_index) {
+            Ok(meta) if meta.file_type().is_file() => {
+                total = total.saturating_add(meta.len());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CacheError::Io(err)),
+        }
+        Ok(total)
+    }
+
+    /// Evicts oldest non-temporary cached artifacts until `total_cache_bytes() <= max_bytes`
+    /// or no evictable files remain. Unpinned artifacts are always evicted before `.fpack`
+    /// files referenced by `units/latest.ptr`, `summaries/latest.ptr`, or `manifests/`.
+    pub fn evict_to_max_bytes(&self, max_bytes: u64) -> Result<CacheEvictionStats, CacheError> {
+        let initial_bytes = self.total_cache_bytes()?;
+        if initial_bytes <= max_bytes {
+            return Ok(CacheEvictionStats {
+                evicted_files: 0,
+                evicted_bytes: 0,
+                remaining_bytes: initial_bytes,
+            });
+        }
+
+        let mut unit_pinned = fouine_core::DetSet::new();
+        for (pack_hex, _) in self.read_unit_pack_refs() {
+            if let Ok(digest) = ContentDigest::from_hex(&pack_hex) {
+                unit_pinned.insert(digest);
+            }
+        }
+        let mut summary_pinned = fouine_core::DetSet::new();
+        for (pack_hex, _) in self.read_summary_pack_refs() {
+            if let Ok(digest) = ContentDigest::from_hex(&pack_hex) {
+                summary_pinned.insert(digest);
+            }
+        }
+        let mut pinned = unit_pinned.clone();
+        pinned.extend(summary_pinned.iter().copied());
+        if let Ok(entries) = fs::read_dir(self.root.join("manifests")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&path)
+                    && let Ok(manifest) = serde_json::from_slice::<CacheManifest>(&bytes)
+                {
+                    for (pack_hex, _) in manifest.unit_pack_refs {
+                        if let Ok(d) = ContentDigest::from_hex(&pack_hex) {
+                            pinned.insert(d);
+                        }
+                    }
+                    for (pack_hex, _) in manifest.summary_pack_refs {
+                        if let Ok(d) = ContentDigest::from_hex(&pack_hex) {
+                            pinned.insert(d);
+                        }
+                    }
+                    if let Some((pack_hex, _)) = manifest.summary_pack_ref
+                        && let Ok(d) = ContentDigest::from_hex(&pack_hex)
+                    {
+                        pinned.insert(d);
+                    }
+                }
+            }
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct Candidate {
+            is_pinned: bool,
+            modified: std::time::SystemTime,
+            path: PathBuf,
+            len: u64,
+            pack_digest: Option<ContentDigest>,
+        }
+
+        let mut candidates = Vec::new();
+        for (sub, ext, check_pinned) in [
+            ("packs", "fpack", true),
+            ("snapshots", "zst", false),
+            ("iac", "zst", false),
+        ] {
+            let dir = self.root.join(sub);
+            let buckets = match fs::read_dir(&dir) {
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(CacheError::Io(err)),
+            };
+            for bucket in buckets {
+                let bucket = match bucket {
+                    Ok(b) => b,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CacheError::Io(err)),
+                };
+                let bpath = bucket.path();
+                if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let files = match fs::read_dir(&bpath) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CacheError::Io(err)),
+                };
+                for file in files {
+                    let file = match file {
+                        Ok(f) => f,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(CacheError::Io(err)),
+                    };
+                    let path = file.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if is_temp_cache_name(name)
+                        || path.extension().and_then(|e| e.to_str()) != Some(ext)
+                    {
+                        continue;
+                    }
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(m) if m.file_type().is_file() => m,
+                        Ok(_) => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(CacheError::Io(err)),
+                    };
+                    let digest = if check_pinned {
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(|stem| ContentDigest::from_hex(stem).ok())
+                    } else {
+                        None
+                    };
+                    let is_pinned = digest.is_some_and(|d| pinned.contains(&d));
+                    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    candidates.push(Candidate {
+                        is_pinned,
+                        modified,
+                        path,
+                        len: meta.len(),
+                        pack_digest: digest,
+                    });
+                }
+            }
+        }
+
+        // Unpinned before pinned, oldest modified first, deterministic path tie-break.
+        candidates.sort_by(|a, b| {
+            a.is_pinned
+                .cmp(&b.is_pinned)
+                .then_with(|| a.modified.cmp(&b.modified))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let mut remaining = initial_bytes;
+        let mut evicted_files = 0usize;
+        let mut evicted_bytes = 0u64;
+        let mut evicted_unit_ptr = false;
+        let mut evicted_summary_ptr = false;
+
+        for cand in candidates {
+            if remaining <= max_bytes {
+                break;
+            }
+            match fs::remove_file(&cand.path) {
+                Ok(()) => {
+                    evicted_files += 1;
+                    evicted_bytes = evicted_bytes.saturating_add(cand.len);
+                    remaining = remaining.saturating_sub(cand.len);
+                    if let Some(d) = cand.pack_digest {
+                        if unit_pinned.contains(&d) {
+                            evicted_unit_ptr = true;
+                        }
+                        if summary_pinned.contains(&d) {
+                            evicted_summary_ptr = true;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    remaining = remaining.saturating_sub(cand.len);
+                }
+                Err(err) => return Err(CacheError::Io(err)),
+            }
+        }
+
+        if evicted_unit_ptr {
+            let ptr = self.root.join("units/latest.ptr");
+            if let Ok(meta) = fs::symlink_metadata(&ptr) {
+                remaining = remaining.saturating_sub(meta.len());
+            }
+            let _ = fs::remove_file(&ptr);
+            self.unit_hydrated.store(false, Ordering::Release);
+        }
+        if evicted_summary_ptr {
+            let ptr = self.root.join("summaries/latest.ptr");
+            if let Ok(meta) = fs::symlink_metadata(&ptr) {
+                remaining = remaining.saturating_sub(meta.len());
+            }
+            let _ = fs::remove_file(&ptr);
+            self.summary_hydrated.store(false, Ordering::Release);
+        }
+
+        Ok(CacheEvictionStats {
+            evicted_files,
+            evicted_bytes,
+            remaining_bytes: remaining,
+        })
     }
 
     /// Garbage-collects unreferenced `.fpack` files (`fouine cache gc`).

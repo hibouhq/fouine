@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use fouine_core::{DetMap, DetSet, RepoPath};
+use fouine_core::{ContentDigest, DetMap, DetSet, RepoPath};
 use fouine_ir::UnitFacts;
 use fouine_rules::normalize_cwe_string;
 
@@ -787,4 +787,280 @@ pub fn evaluate_holdout_suite(cases: &[(HoldoutCase, HoldoutOutcome)]) -> Holdou
         .collect();
     let overall = finalize_metrics("overall".into(), tot);
     HoldoutScorecard { families, overall }
+}
+
+/// Inputs for verifying identical runtime `.rpack` digests with vs without isolated test
+/// fixtures and checking the 5% parity and 10% release p95/RSS regression budgets
+/// (`ADR-019 §6`, `ADR-021 §4`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeParityBudgetInput {
+    pub runtime_digest_without_tests: ContentDigest,
+    pub runtime_digest_with_tests: ContentDigest,
+    pub median_ns_without_tests: u64,
+    pub median_ns_with_tests: u64,
+    pub baseline_p95_ns: Option<u64>,
+    pub candidate_p95_ns: Option<u64>,
+    pub baseline_peak_rss_bytes: Option<u64>,
+    pub candidate_peak_rss_bytes: Option<u64>,
+}
+
+/// Result of [`evaluate_runtime_parity_and_budget`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeParityBudgetReport {
+    pub digests_identical: bool,
+    pub runtime_delta_pct: f64,
+    pub p95_delta_pct: Option<f64>,
+    pub rss_delta_pct: Option<f64>,
+    pub within_parity_budget: bool,
+    pub investigate_release_regression: bool,
+    pub diagnostics: Vec<String>,
+}
+
+fn relative_regression_pct(baseline: u64, candidate: u64) -> f64 {
+    let base = baseline.max(1) as f64;
+    ((candidate as f64 - baseline as f64) / base) * 100.0
+}
+
+/// Compares runtime `.rpack` digests compiled/packaged with and without isolated test
+/// fixtures against the 5% runtime parity regression budget and the 10% release p95/RSS
+/// investigation threshold.
+pub fn evaluate_runtime_parity_and_budget(
+    input: &RuntimeParityBudgetInput,
+) -> RuntimeParityBudgetReport {
+    const PARITY_BUDGET_PCT: f64 = 5.0;
+    const RELEASE_INVESTIGATION_PCT: f64 = 10.0;
+
+    let digests_identical = input.runtime_digest_without_tests == input.runtime_digest_with_tests;
+    let runtime_delta_pct =
+        relative_regression_pct(input.median_ns_without_tests, input.median_ns_with_tests);
+    let p95_delta_pct = input
+        .baseline_p95_ns
+        .zip(input.candidate_p95_ns)
+        .map(|(b, c)| relative_regression_pct(b, c));
+    let rss_delta_pct = input
+        .baseline_peak_rss_bytes
+        .zip(input.candidate_peak_rss_bytes)
+        .map(|(b, c)| relative_regression_pct(b, c));
+
+    let mut diagnostics = Vec::new();
+    if !digests_identical {
+        diagnostics.push(format!(
+            "runtime digest mismatch: without_tests={} vs with_tests={}",
+            input.runtime_digest_without_tests.to_hex(),
+            input.runtime_digest_with_tests.to_hex()
+        ));
+    }
+    let within_parity_budget = digests_identical && runtime_delta_pct <= PARITY_BUDGET_PCT;
+    if runtime_delta_pct > PARITY_BUDGET_PCT {
+        diagnostics.push(format!(
+            "runtime parity delta {runtime_delta_pct:.2}% exceeds {PARITY_BUDGET_PCT:.1}% budget"
+        ));
+    }
+
+    let mut investigate_release_regression = false;
+    if let Some(p95) = p95_delta_pct
+        && p95 > RELEASE_INVESTIGATION_PCT
+    {
+        investigate_release_regression = true;
+        diagnostics.push(format!(
+            "release p95 latency regression {p95:.2}% exceeds {RELEASE_INVESTIGATION_PCT:.1}% investigation threshold"
+        ));
+    }
+    if let Some(rss) = rss_delta_pct
+        && rss > RELEASE_INVESTIGATION_PCT
+    {
+        investigate_release_regression = true;
+        diagnostics.push(format!(
+            "release peak RSS regression {rss:.2}% exceeds {RELEASE_INVESTIGATION_PCT:.1}% investigation threshold"
+        ));
+    }
+
+    RuntimeParityBudgetReport {
+        digests_identical,
+        runtime_delta_pct,
+        p95_delta_pct,
+        rss_delta_pct,
+        within_parity_budget,
+        investigate_release_regression,
+        diagnostics,
+    }
+}
+
+/// Per-rule provenance record audited under `ADR-013` / `ADR-021 §2`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuleProvenanceRecord {
+    pub rule_id: String,
+    pub source_file: String,
+    pub license: String,
+    pub origin: String,
+    pub attribution_ref: Option<String>,
+}
+
+/// Benchmark corpus provenance record audited under `ADR-021 §2`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CorpusProvenanceRecord {
+    pub corpus_id: String,
+    pub license: String,
+    pub source_revision: String,
+    pub archive_sha256: String,
+    pub clean_room_or_redacted_secrets: bool,
+}
+
+/// Summary returned by [`audit_provenance_manifest`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProvenanceAuditSummary {
+    pub rules_audited: usize,
+    pub corpora_audited: usize,
+    pub tool_approvals_audited: usize,
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Audits per-rule, benchmark corpus, and comparison tool-version provenance records.
+/// Fails closed on forbidden/copyleft rule origins, missing attribution/digests, or
+/// unapproved/on-hold comparison tools (including `tflint`, `gosec`, and `flawfinder`).
+pub fn audit_provenance_manifest(
+    expected_rule_ids: &DetSet<String>,
+    rules: &[RuleProvenanceRecord],
+    corpora: &[CorpusProvenanceRecord],
+    tools: &[ComparisonApprovalRecord],
+) -> Result<ProvenanceAuditSummary, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut seen_rules = DetSet::new();
+    const FORBIDDEN_RULE_ORIGINS: &[&str] = &[
+        "semgrep-rules",
+        "opengrep-rules",
+        "hadolint",
+        "shellcheck",
+        "cppcheck",
+        "spotbugs",
+        "findsecbugs",
+        "trufflehog",
+        "busl-1.1",
+        "ssalv1",
+        "commons-clause",
+        "gpl-",
+        "agpl-",
+        "lgpl-",
+    ];
+
+    for rec in rules {
+        if rec.rule_id.trim().is_empty() {
+            errors.push("rule provenance record has empty rule_id".into());
+            continue;
+        }
+        if !seen_rules.insert(rec.rule_id.clone()) {
+            errors.push(format!(
+                "duplicate rule provenance record `{}`",
+                rec.rule_id
+            ));
+        }
+        if rec.source_file.trim().is_empty() {
+            errors.push(format!("rule `{}` missing source_file", rec.rule_id));
+        }
+        if rec.license.trim().is_empty() {
+            errors.push(format!("rule `{}` missing license", rec.rule_id));
+        }
+        if rec.origin.trim().is_empty() {
+            errors.push(format!("rule `{}` missing origin", rec.rule_id));
+        }
+        let lic_l = rec.license.to_ascii_lowercase();
+        let origin_l = rec.origin.to_ascii_lowercase();
+        for forbidden in FORBIDDEN_RULE_ORIGINS {
+            if lic_l.contains(forbidden) || origin_l.contains(forbidden) {
+                errors.push(format!(
+                    "rule `{}` rejected restricted/copyleft provenance `{forbidden}`",
+                    rec.rule_id
+                ));
+            }
+        }
+        if !origin_l.contains("first-party")
+            && !origin_l.contains("clean-room")
+            && rec
+                .attribution_ref
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty())
+        {
+            errors.push(format!(
+                "rule `{}` with external origin `{}` requires attribution_ref",
+                rec.rule_id, rec.origin
+            ));
+        }
+    }
+
+    for expected in expected_rule_ids {
+        if !seen_rules.contains(expected) {
+            errors.push(format!("missing provenance record for rule `{expected}`"));
+        }
+    }
+    for seen in &seen_rules {
+        if !expected_rule_ids.contains(seen) {
+            errors.push(format!(
+                "unexpected provenance record for unknown rule `{seen}`"
+            ));
+        }
+    }
+
+    let mut seen_corpora = DetSet::new();
+    for corp in corpora {
+        if corp.corpus_id.trim().is_empty() {
+            errors.push("corpus provenance record has empty corpus_id".into());
+            continue;
+        }
+        if !seen_corpora.insert(corp.corpus_id.clone()) {
+            errors.push(format!(
+                "duplicate corpus provenance record `{}`",
+                corp.corpus_id
+            ));
+        }
+        if corp.license.trim().is_empty() {
+            errors.push(format!("corpus `{}` missing license", corp.corpus_id));
+        }
+        if corp.source_revision.trim().is_empty() {
+            errors.push(format!(
+                "corpus `{}` missing source_revision",
+                corp.corpus_id
+            ));
+        }
+        if !is_valid_sha256_hex(&corp.archive_sha256) {
+            errors.push(format!(
+                "corpus `{}` archive_sha256 must be a 64-char hex SHA-256 digest",
+                corp.corpus_id
+            ));
+        }
+        if !corp.clean_room_or_redacted_secrets {
+            errors.push(format!(
+                "corpus `{}` must confirm clean_room_or_redacted_secrets",
+                corp.corpus_id
+            ));
+        }
+        let lic_l = corp.license.to_ascii_lowercase();
+        for forbidden in ["busl-1.1", "ssalv1", "proprietary", "unknown"] {
+            if lic_l.contains(forbidden) {
+                errors.push(format!(
+                    "corpus `{}` rejected restricted/unverified license `{forbidden}`",
+                    corp.corpus_id
+                ));
+            }
+        }
+    }
+
+    for tool in tools {
+        if let Err(err) = tool.validate() {
+            errors.push(format!("tool `{}`: {err}", tool.tool));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(ProvenanceAuditSummary {
+            rules_audited: rules.len(),
+            corpora_audited: corpora.len(),
+            tool_approvals_audited: tools.len(),
+        })
+    } else {
+        Err(errors)
+    }
 }

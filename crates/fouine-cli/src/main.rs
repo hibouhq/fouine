@@ -605,6 +605,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 partial_scope: false,
                 target_paths: Vec::new(),
                 extra_notifications: resolved.extra_notifications,
+                max_cache_bytes: None,
             };
 
             let out = if sub_targets.is_empty() {

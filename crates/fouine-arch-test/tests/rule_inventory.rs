@@ -178,3 +178,111 @@ fn provenance_notices_and_unapproved_comparison_guards() {
         );
     }
 }
+
+#[test]
+fn full_catalog_provenance_audit_enforces_clean_room_and_tool_approvals() {
+    let pack = CompiledRulePack::embedded_default();
+    let inventory = include_str!("../../../docs/rule-inventory.md");
+    let mut source_by_id = DetMap::new();
+    for row in inventory.lines().filter(|row| row.starts_with("| H-")) {
+        let cells: Vec<_> = row.split('|').map(str::trim).collect();
+        let id = cells[1];
+        if let Some((_, path_part)) = cells[2].split_once("](../rules/") {
+            let path = path_part.trim_end_matches(')');
+            source_by_id.insert(id, path);
+        }
+    }
+
+    let mut expected_ids = DetSet::new();
+    let mut records = Vec::new();
+    for rule in &pack.rules {
+        let id = rule.id.as_str().to_string();
+        let src = source_by_id
+            .get(id.as_str())
+            .copied()
+            .unwrap_or("rules/unknown");
+        expected_ids.insert(id.clone());
+        records.push(fouine_bench::RuleProvenanceRecord {
+            rule_id: id,
+            source_file: src.into(),
+            license: "Apache-2.0".into(),
+            origin: "first-party".into(),
+            attribution_ref: None,
+        });
+    }
+    for rule in &pack.secret_rules {
+        let id = rule.id.clone();
+        let src = source_by_id
+            .get(id.as_str())
+            .copied()
+            .unwrap_or("rules/secrets");
+        expected_ids.insert(id.clone());
+        records.push(fouine_bench::RuleProvenanceRecord {
+            rule_id: id,
+            source_file: src.into(),
+            license: "Apache-2.0".into(),
+            origin: "attributed-external-permissive".into(),
+            attribution_ref: Some("THIRD_PARTY_NOTICES.md".into()),
+        });
+    }
+
+    let corpora = vec![fouine_bench::CorpusProvenanceRecord {
+        corpus_id: "fouine-clean-room-fixtures".into(),
+        license: "Apache-2.0".into(),
+        source_revision: "local-workspace".into(),
+        archive_sha256: "b".repeat(64),
+        clean_room_or_redacted_secrets: true,
+    }];
+    let tools = vec![fouine_bench::ComparisonApprovalRecord {
+        tool: "kingfisher".into(),
+        version: "2.22.0".into(),
+        binary_sha256: "c".repeat(64),
+        engine_license: "Apache-2.0".into(),
+        checks_or_rules_license: "Apache-2.0".into(),
+        corpus_license: "Apache-2.0".into(),
+        reviewer: "sec-review".into(),
+        permitted_channels: vec!["internal-ci".into()],
+    }];
+
+    let summary =
+        fouine_bench::audit_provenance_manifest(&expected_ids, &records, &corpora, &tools)
+            .expect("complete catalog provenance audit must pass");
+    assert_eq!(summary.rules_audited, expected_ids.len());
+    assert_eq!(summary.corpora_audited, 1);
+    assert_eq!(summary.tool_approvals_audited, 1);
+
+    // Fail closed on on-hold tools (gosec, flawfinder, tflint).
+    for blocked in ["gosec", "flawfinder", "tflint"] {
+        let mut bad_tools = tools.clone();
+        bad_tools[0].tool = blocked.into();
+        let errs =
+            fouine_bench::audit_provenance_manifest(&expected_ids, &records, &corpora, &bad_tools)
+                .expect_err("blocked tool must fail provenance audit");
+        assert!(errs.iter().any(|e| e.contains(blocked)));
+    }
+
+    // Fail closed on copyleft/proprietary rule origins.
+    for bad_origin in ["hadolint", "semgrep-rules"] {
+        let mut bad_records = records.clone();
+        bad_records[0].origin = bad_origin.into();
+        let errs =
+            fouine_bench::audit_provenance_manifest(&expected_ids, &bad_records, &corpora, &tools)
+                .expect_err("restricted rule origin must fail provenance audit");
+        assert!(errs.iter().any(|e| e.contains(bad_origin)));
+    }
+
+    // Fail closed on missing external attribution and unredacted corpora.
+    let mut unattr = records.clone();
+    unattr[0].origin = "external-mit".into();
+    unattr[0].attribution_ref = None;
+    assert!(
+        fouine_bench::audit_provenance_manifest(&expected_ids, &unattr, &corpora, &tools).is_err()
+    );
+
+    let mut unredacted = corpora;
+    unredacted[0].clean_room_or_redacted_secrets = false;
+    assert!(
+        fouine_bench::audit_provenance_manifest(&expected_ids, &records, &unredacted, &tools)
+            .is_err()
+    );
+}

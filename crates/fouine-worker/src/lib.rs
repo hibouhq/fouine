@@ -52,6 +52,7 @@ pub struct ScanConfig {
     pub partial_scope: bool,
     pub target_paths: Vec<String>,
     pub extra_notifications: Vec<ScanNotification>,
+    pub max_cache_bytes: Option<u64>,
 }
 
 impl Default for ScanConfig {
@@ -75,6 +76,7 @@ impl Default for ScanConfig {
             partial_scope: false,
             target_paths: Vec::new(),
             extra_notifications: Vec::new(),
+            max_cache_bytes: None,
         }
     }
 }
@@ -1557,6 +1559,9 @@ fn scan_disk_with_fast_path(
     }
     let out = scan_workspace_in_memory(&files, pack, &settings);
     if !cacheable {
+        if let Some(max_bytes) = config.max_cache_bytes {
+            let _ = cas.evict_to_max_bytes(max_bytes);
+        }
         return Ok(out);
     }
     let snap = CachedWorkspaceScan {
@@ -1573,6 +1578,9 @@ fn scan_disk_with_fast_path(
     }
     if stat_dirty {
         let _ = cas.save_stat_cache(&stat_cache);
+    }
+    if let Some(max_bytes) = config.max_cache_bytes {
+        let _ = cas.evict_to_max_bytes(max_bytes);
     }
     Ok(out)
 }
