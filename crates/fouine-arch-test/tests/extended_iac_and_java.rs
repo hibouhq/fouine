@@ -1732,3 +1732,132 @@ fn review_fixes_multiline_run_shebang_utf8_lsp_and_redaction() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn branch_local_shell_guards_polyglot_env_taint_and_new_shell_rules() {
+    let pack = CompiledRulePack::embedded_default();
+    let mut files = DetMap::new();
+
+    // Branch-local guards: safe inside guarded branches, still flagged outside / in else.
+    files.insert(
+        RepoPath::new("guards.sh").unwrap(),
+        concat!(
+            "#!/usr/bin/env bash\n",
+            "if [ -n \"$opt_a\" ]; then\n",
+            "  echo \"$opt_a\"\n",
+            "fi\n",
+            "if [ -z \"$opt_b\" ]; then\n",
+            "  exit 1\n",
+            "fi\n",
+            "echo \"$opt_b\"\n",
+            "[ -n \"$opt_c\" ] && echo \"$opt_c\"\n",
+            "if [ -n \"$opt_d\" ]; then\n",
+            "  echo ok\n",
+            "else\n",
+            "  echo \"$opt_d\"\n",
+            "fi\n",
+        )
+        .into(),
+    );
+
+    // Cross-layer GHA `env:` -> embedded Python and JS/TS taint + `pull_request_target` checkout.
+    files.insert(
+        RepoPath::new(".github/workflows/polyglot.yml").unwrap(),
+        concat!(
+            "name: polyglot\n",
+            "on: pull_request_target\n",
+            "jobs:\n",
+            "  py_bad:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    env:\n",
+            "      PR_TITLE: ${{ github.event.pull_request.title }}\n",
+            "    steps:\n",
+            "      - uses: actions/checkout@v4\n",
+            "        with:\n",
+            "          ref: ${{ github.event.pull_request.head.sha }}\n",
+            "      - shell: python\n",
+            "        run: |\n",
+            "          import os\n",
+            "          t = os.environ[\"PR_TITLE\"]\n",
+            "          os.system(f\"echo {t}\")\n",
+            "  js_bad:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    env:\n",
+            "      PR_BODY: ${{ github.event.pull_request.body }}\n",
+            "    steps:\n",
+            "      - shell: node\n",
+            "        run: |\n",
+            "          const { execSync } = require('child_process');\n",
+            "          const { PR_BODY } = process.env;\n",
+            "          execSync(`echo ${PR_BODY}`);\n",
+            "  safe_poly:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    env:\n",
+            "      PR_TITLE: ${{ github.event.pull_request.title }}\n",
+            "    steps:\n",
+            "      - shell: python\n",
+            "        run: |\n",
+            "          import os, subprocess\n",
+            "          t = os.environ.get(\"PR_TITLE\", \"\")\n",
+            "          subprocess.run([\"echo\", t])\n",
+            "      - shell: node\n",
+            "        run: |\n",
+            "          console.log(process.env.PR_TITLE);\n",
+        )
+        .into(),
+    );
+
+    let out = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+
+    let guard_undefs: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.path.as_str() == "guards.sh" && f.rule_id.as_str() == "H-SH-003")
+        .collect();
+    assert_eq!(
+        guard_undefs.len(),
+        1,
+        "only unguarded else branch opt_d should trigger H-SH-003: {guard_undefs:?}"
+    );
+    assert_eq!(guard_undefs[0].region.start_line, 13);
+
+    let wf_taint: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| {
+            f.path.as_str() == ".github/workflows/polyglot.yml" && f.rule_id.as_str() == "H-SH-002"
+        })
+        .collect();
+    assert_eq!(
+        wf_taint.len(),
+        2,
+        "expected H-SH-002 for Python os.system and Node execSync only: {wf_taint:?}"
+    );
+    assert!(
+        wf_taint
+            .iter()
+            .any(|f| f.region.start_line == 16
+                && f.code_flow.iter().any(|s| s.region.start_line == 7)),
+        "expected Python sink line 16 with YAML env origin line 7: {wf_taint:?}"
+    );
+    assert!(
+        wf_taint
+            .iter()
+            .any(|f| f.region.start_line == 26
+                && f.code_flow.iter().any(|s| s.region.start_line == 20)),
+        "expected JS sink line 26 with YAML env origin line 20: {wf_taint:?}"
+    );
+
+    let checkout_hits: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| {
+            f.path.as_str() == ".github/workflows/polyglot.yml" && f.rule_id.as_str() == "H-SH-010"
+        })
+        .collect();
+    assert_eq!(
+        checkout_hits.len(),
+        1,
+        "expected H-SH-010: {checkout_hits:?}"
+    );
+}

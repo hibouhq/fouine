@@ -1,0 +1,45 @@
+[
+  {"family": "java", "target": "java/SecurityHoldout.java", "rule_id": "H-JAVA-024", "label": "positive", "critical": false},
+  {"family": "java", "target": "java/SecurityHoldout.java", "rule_id": "H-JAVA-025", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/SecurityHoldout.java", "rule_id": "H-JAVA-026", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/SecurityHoldout.java", "rule_id": "H-JAVA-027", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/SafeHoldout.java", "rule_id": "H-JAVA-024", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/SafeHoldout.java", "rule_id": "H-JAVA-025", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/SafeHoldout.java", "rule_id": "H-JAVA-026", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/SafeHoldout.java", "rule_id": "H-JAVA-027", "label": "safe", "critical": false},
+
+  {"family": "cpp", "target": "cpp/DoubleFree.c", "rule_id": "H-CPP-005", "label": "positive", "critical": true},
+  {"family": "cpp", "target": "cpp/SafeFree.c", "rule_id": "H-CPP-005", "label": "safe", "critical": false},
+
+  {"family": "typescript", "target": "ts/DomXss.ts", "rule_id": "H-TS-022", "label": "positive", "critical": false},
+  {"family": "typescript", "target": "ts/SafeDom.ts", "rule_id": "H-TS-022", "label": "safe", "critical": false},
+
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-001", "label": "positive", "critical": true},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-003", "label": "positive", "critical": false},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-005", "label": "positive", "critical": false},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-006", "label": "positive", "critical": true},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-007", "label": "positive", "critical": true},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-008", "label": "positive", "critical": false},
+  {"family": "shell", "target": "shell/deploy.sh", "rule_id": "H-SH-009", "label": "positive", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-001", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-003", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-005", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-006", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-007", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-008", "label": "safe", "critical": false},
+  {"family": "shell", "target": "shell/safe_deploy.sh", "rule_id": "H-SH-009", "label": "safe", "critical": false},
+
+  {"family": "shell", "target": "shell/posix.dash", "rule_id": "H-SH-004", "label": "positive", "critical": false},
+  {"family": "shell", "target": "shell/safe_posix.dash", "rule_id": "H-SH-004", "label": "safe", "critical": false},
+
+  {"family": "dockerfile", "target": "iac/Dockerfile", "rule_id": "H-DOCKER-002", "label": "positive", "critical": false},
+  {"family": "dockerfile", "target": "iac/Dockerfile", "rule_id": "H-SH-003", "label": "positive", "critical": false},
+  {"family": "dockerfile", "target": "iac/Dockerfile.safe", "rule_id": "H-DOCKER-001", "label": "safe", "critical": false},
+  {"family": "dockerfile", "target": "iac/Dockerfile.safe", "rule_id": "H-DOCKER-002", "label": "safe", "critical": false},
+  {"family": "dockerfile", "target": "iac/Dockerfile.safe", "rule_id": "H-SH-003", "label": "safe", "critical": false},
+
+  {"family": "github_actions", "target": "iac/.github/workflows/ci.yml", "rule_id": "H-SH-002", "label": "positive", "critical": true},
+  {"family": "github_actions", "target": "iac/.github/workflows/ci.yml", "rule_id": "H-SH-010", "label": "positive", "critical": true},
+  {"family": "github_actions", "target": "iac/.github/workflows/safe.yml", "rule_id": "H-SH-002", "label": "safe", "critical": false},
+  {"family": "github_actions", "target": "iac/.github/workflows/safe.yml", "rule_id": "H-SH-010", "label": "safe", "critical": false}
+]

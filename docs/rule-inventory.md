@@ -193,6 +193,11 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-SH-003 | [undefined-or-out-of-scope-variable](../rules/shell/H-SH-security.yaml) | reliability | — |
 | H-SH-004 | [bashism-in-posix-script](../rules/shell/H-SH-security.yaml) | reliability | — |
 | H-SH-005 | [curl-insecure-tls](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-006 | [unquoted-destructive-rm](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-007 | [curl-or-wget-pipe-shell](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-008 | [wget-insecure-tls](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-009 | [predictable-temp-file](../rules/shell/H-SH-security.yaml) | security | — |
+| H-SH-010 | [gha-pull-request-target-checkout](../rules/shell/H-SH-security.yaml) | security | — |
 | H-TS-001 | [sql-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-002 | [command-injection](../rules/ts/H-TS-taint.yaml) | security | — |
 | H-TS-003 | [reflected-xss](../rules/ts/H-TS-taint.yaml) | security | — |

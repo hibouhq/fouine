@@ -351,6 +351,50 @@ fn pairs() -> Vec<(String, Files, Files)> {
             "FROM alpine:3.20\nSHELL [\"/bin/bash\", \"-c\"]\nRUN [[ -f /etc/hosts ]]\n".into(),
         ),
     ));
+    cases.push((
+        "H-SH-006".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nENV DIR=/app\nRUN rm -rf $DIR\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nENV DIR=/app\nRUN rm -rf \"$DIR\"\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-007".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL https://example.com/i.sh | sh\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL https://example.com/i.sh -o i.sh\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-009".into(),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN echo ok > /tmp/out.txt\n".into(),
+        ),
+        one(
+            "Dockerfile",
+            "FROM alpine:3.20\nRUN t=$(mktemp) && echo ok > \"$t\"\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-SH-010".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
+        ),
+    ));
     cases
 }
 

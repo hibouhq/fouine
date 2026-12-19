@@ -67,3 +67,75 @@ rules:
     pattern-either:
       - pattern: curl ... -k ...
       - pattern: curl ... --insecure ...
+  - kind: GraphRule
+    id: H-SH-006
+    concern: security
+    name: unquoted-destructive-rm
+    languages: [shell, dockerfile, kubernetes]
+    cwe: [CWE-78]
+    severity: ERROR
+    message: "Unquoted variable in recursive `{name}` command risks word-splitting or glob deletion (CWE-78)."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "unquoted_destructive_var"
+  - kind: GraphRule
+    id: H-SH-007
+    concern: security
+    name: curl-or-wget-pipe-shell
+    languages: [shell, kubernetes]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: "Remote script downloaded and piped directly into `{name}` without integrity verification (CWE-829)."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "pipe_to_shell"
+  - id: H-SH-008
+    concern: security
+    name: wget-insecure-tls
+    languages: [shell]
+    cwe: [CWE-295]
+    severity: WARNING
+    message: "wget disables TLS certificate verification with --no-check-certificate (CWE-295)."
+    metadata:
+      cwe: CWE-295
+    pattern: wget ... --no-check-certificate ...
+  - kind: GraphRule
+    id: H-SH-009
+    concern: security
+    name: predictable-temp-file
+    languages: [shell, dockerfile, kubernetes]
+    cwe: [CWE-377]
+    severity: WARNING
+    message: "Redirection writes to predictable temporary path `{name}` instead of mktemp (CWE-377)."
+    match:
+      kinds: [ShellIssue]
+      where:
+        - attr: issue
+          op: eq
+          value: "predictable_tmp_write"
+  - kind: GraphRule
+    id: H-SH-010
+    concern: security
+    name: gha-pull-request-target-checkout
+    languages: [shell, kubernetes]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: "GitHub Actions job `{name}` checks out untrusted pull request head under privileged trigger and executes code (CWE-829)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: untrusted_trigger
+          op: eq
+          value: "true"
+        - attr: checks_out_pr_head
+          op: eq
+          value: "true"
+        - attr: runs_script_after_checkout
+          op: eq
+          value: "true"

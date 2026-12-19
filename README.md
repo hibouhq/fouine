@@ -9,20 +9,17 @@
 
 `fouine` scans application source code, infrastructure manifests, and hardcoded credentials in a single static binary, tracing multi-file taint flows and cross-resource misconfigurations without requiring a project build. Built for the [Hibou](https://github.com/hibouhq/hibou) ecosystem, it works standalone from any terminal or editor and integrates natively with `hibou scan`, `hibou lsp`, and Hibou quality gates.
 
-> [!NOTE]
-> **Full 4-layer Rust workspace implemented (`ADR-001`–`ADR-017`).** All 23 crates across L1–L4 (`fouine-core`, `fouine-ir`, `fouine-taint`, `fouine-rules`, `fouine-lang-{java,go,rust,ts,python,csharp,kotlin,php,cpp,ruby}`, `fouine-iac`, `fouine-cache`, `fouine-scheduler`, `fouine-sarif`, `fouine-worker`, `fouine-lsp`, `fouine-bench`, `fouine-cli`, `fouine-arch-test`) and automated Verification Gates 1–7 (`16/16` suites) are active and verified with zero `unsafe` code.
-
 [Highlights](#highlights) · [Supported Targets](#supported-targets) · [Usage](#usage) · [Suppressions & CWEs](#suppressions--cwes) · [Shared Cache](#shared-cache) · [Documentation](#documentation)
 
 ---
 
 ## Highlights
 
-- **Code, Infrastructure & Secrets in one pass** — Cross-file `FlowIR` taint analysis across **10 languages** (**Java, Go, Rust, JS/TS, Python, C#, Kotlin, PHP, C, C++**), AST pattern checks for **Ruby**, cross-resource graph analysis for **Helm** (tracing `values.yaml` overrides directly into `templates/*.yaml`), **Kubernetes / Kustomize**, **Terraform / OpenTofu**, and **Dockerfile**, plus streaming Aho-Corasick + regex + entropy secret detection.
-- **CI-warmed cache, sub-second warm scans & `< 2 ms` live IDE edits** — CI builds a compact content-addressed summary pack (`~3–6 MB` even on a 2M-LOC Java monorepo; verified `~3.3 s` cold / `~148 ms` warm on `hibou`'s ~410k LOC). Pre-push CLI runs, PR pipelines, and `fouine lsp` hydrate from cache and re-evaluate **only** the functions or resources affected by your edit.
-- **Bit-for-bit deterministic under strict CPU/RAM caps** — No serial per-language stages and no multi-GB JVM heap spikes. `fouine` auto-detects container `cgroup` limits (`--jobs`, `--max-memory`) and spills to disk under pressure — guaranteeing `512M -j 1` and `16G -j 16` emit **identical SARIF**.
-- **First-class CWEs & unified rule IDs across Code and IaC** — Every SAST and IaC security rule pairs a canonical `H-<DOMAIN>-<NNN>` ID and kebab-case `name` slug with validated **MITRE CWE IDs** (`CWE-89`, `CWE-250`, …) across CLI, IDE hovers, and SARIF 2.1.0, powering unified `cwe:` queries, OWASP/Top-25 rollups, and gates in Hibou.
-- **OpenGrep / Semgrep YAML rule compatibility** — Compiles the declarative ~95% core of OpenGrep/Semgrep YAML rules (AST + taint mode) ahead of time into a single-pass matcher, alongside an **`Apache-2.0`** first-party [`fouine-rules`](rules/) catalog and embedded framework `TaintModelPack`s.
+- **Code, Shell, Infrastructure & Secrets in one pass** — Cross-file `FlowIR` taint analysis across **10 languages** (**Java, Go, Rust, JS/TS, Python, C#, Kotlin, PHP, C, C++**) covering SQLi, command injection, SSRF, XSS, deserialization, XXE, SSTI, path traversal, and weak crypto (with external `return_types:` models and `metavariable-type`), AST pattern checks for **Ruby**, standalone **Shell** (`sh`, `bash`, `dash`, `ash`, `zsh`, `ksh`, and extensionless `#!` scripts) with branch-local variable guards, **polyglot embedded script extraction** (Dockerfile `RUN`/`COPY <<EOF`/`python3 -c`/`node -e`, GitHub Actions `run:`, GitLab CI `script:`) with cross-layer host→script taint and undefined-variable analysis, effective-configuration graphs for **Helm** (ordered values, Flux/Argo CD), **Kubernetes / Kustomize** (local CRDs), **Terraform / OpenTofu** (HCL2 & Plan JSON), **Dockerfile / Bake / Compose / apko**, **GitHub Actions** (`pull_request_target` checkouts, reusable workflows), **GitLab CI**, **CloudFormation / SAM**, **Azure ARM / Bicep**, **Ansible**, and **OpenAPI / Swagger**, plus streaming local secret detection (**780+ built-in rules and growing** across SAST, IaC, Shell, declarative graph, and secrets — actively expanding toward 4,000+ rules; exact catalog counts are tracked in [`docs/rule-inventory.md`](docs/rule-inventory.md)).
+- **CI-warmed cache, sub-second warm scans & `< 1 ms` live IDE edits** — CI builds a compact content-addressed summary pack (`~3–6 MB` even on a 2M-LOC Java monorepo; verified `~3.3 s` cold / `~148 ms` warm on `hibou`'s ~410k LOC). Linear-time `FlatAtomAutomaton` prefiltering keeps 1k–20k rule scaling linear with `< 1 ms` median LSP edit latency (`0.78 ms` at 20k synthetic rules). Pre-push CLI runs, PR pipelines, and `fouine lsp` hydrate from cache and re-evaluate **only** the functions or resources affected by your edit.
+- **Bit-for-bit deterministic under strict CPU/RAM caps** — No serial per-language stages and no multi-GB JVM heap spikes. `fouine` auto-detects container `cgroup` limits (`--jobs`, `--max-memory`) and spills to disk under pressure — guaranteeing `512M -j 1` and `16G -j 16` emit **identical SARIF**. Incomplete scans never silently report clean.
+- **Typed finding concerns, CWEs & unified rule IDs** — Every rule carries exactly one primary concern (`security`, `reliability`, `performance`, or `maintainability`) plus optional secondary `tags:`, a canonical `H-<DOMAIN>-<NNN>` ID, and kebab-case `name`. Security rules carry validated **MITRE CWE IDs** (`CWE-89`, `CWE-250`, …) across CLI, IDE hovers, and SARIF 2.1.0, powering unified `concern:`/`tag:`/`cwe:` queries and gates in Hibou.
+- **FRPK v2 signed rulepacks & OpenGrep / Semgrep compatibility** — Compiles the declarative core of OpenGrep/Semgrep YAML rules (AST + taint mode) ahead of time into self-verifying FRPK v2 `.rpack` bundles alongside an **`Apache-2.0`** first-party [`fouine-rules`](rules/) catalog, with optional offline keyless **Sigstore** verification (`--features sigstore`) for official releases and Ed25519 signing for third-party/org packs.
 
 ---
 
@@ -30,10 +27,11 @@
 
 | Domain | Targets | What `fouine` Analyzes |
 |---|---|---|
-| **Code SAST (Cross-file)** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)**, **Python**, **C#**, **Kotlin**, **PHP**, **C**, **C++** | AST patterns, receiver-first ANF `FlowIR`, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, and embedded YAML framework `TaintModelPack`s (`rules/models/`) |
+| **Code SAST (Cross-file)** | **Java**, **Go**, **Rust**, **JavaScript / TypeScript (`js`/`jsx`/`ts`/`tsx`)**, **Python**, **C#**, **Kotlin**, **PHP**, **C**, **C++** | AST patterns, receiver-first ANF `FlowIR`, flow-sensitive CFG taint, cross-file / cross-package taint summaries, interface/trait dispatch, Java package/import resolution, external `return_types:` models + `metavariable-type`, and embedded YAML framework `TaintModelPack`s (`rules/models/`) |
 | **Code SAST (AST)** | **Ruby** | Tree-sitter CST `SearchRule` pattern checks and inline suppressions |
-| **Infra / IaC** | **Helm charts**, **Kubernetes / Kustomize**, **Terraform / OpenTofu (HCL2)**, **Dockerfile / Containerfile** | Span-preserving Helm template rendering (`values*.yaml` ↔ `templates/*.yaml`), K8s workload ↔ `ServiceAccount` ↔ RBAC ↔ `NetworkPolicy` graphs, cross-module Terraform variable/output flow, multi-stage Dockerfiles |
-| **Secrets & Meta** | **Secrets (`SEC`)**, **Engine Meta (`META`)** | Streaming Aho-Corasick + regex + entropy detectors (`H-SEC-*`) with path/value noise filters; `H-META-001` (`invalid-suppression`) directive validation |
+| **Shell & Polyglot Scripts (`SH`)** | **sh**, **bash**, **dash**, **ash**, **zsh**, **ksh**, extensionless `#!` scripts, plus embedded Dockerfile/GHA/GitLab CI blocks | `tree-sitter-bash` CST checks (`H-SH-001`–`H-SH-010`), strict POSIX bashism detection, branch-local variable guards (`if [ -n/-v/-z ]`, `&&`/`|| exit`), unquoted destructive `rm`/`chmod`, `curl`/`wget` TLS & pipe-to-shell, predictable `/tmp` writes, and cross-layer host→script taint & undefined-variable flow into shell, Python (`os.environ`/`os.getenv`), and JS/TS (`process.env`) |
+| **Infra / IaC & CI** | **Helm / Flux / Argo CD**, **Kubernetes / Kustomize**, **Terraform / OpenTofu (HCL2 & Plan JSON)**, **Dockerfile / Containerfile / Bake / Compose / apko**, **GitHub Actions**, **GitLab CI**, **CloudFormation / SAM**, **Azure ARM / Bicep**, **Ansible**, **OpenAPI / Swagger**, **local CRDs** | Cross-file effective-configuration graphs, ordered Helm overrides, multi-stage Docker/Bake/Compose build DAGs, reusable GHA workflows (`pull_request_target` checkouts & `env:`→script taint), cycle-guarded GitLab CI includes, Terraform module/companion/plan JSON analysis (`after_sensitive` redaction, `after_unknown` preservation), and local CRD/YAML 1.1/OpenAPI checks |
+| **Secrets & Meta** | **Secrets (`SEC`)**, **Engine Meta (`META`)** | Streaming Aho-Corasick + regex + entropy detectors (`H-SEC-001`–`H-SEC-602`) with path/value noise filters; `H-META-001` (`invalid-suppression`) directive validation |
 
 ---
 
@@ -114,8 +112,15 @@ fouine scan --rules-version 1.2.3 .
 fouine rules compile ./my-rules -o acme.rpack
 fouine rules push artifactory.corp.internal/sec-oci/acme-rules:0.4.1 acme.rpack
 
+# Scaffold a new external rulepack or search the signed metadata catalog offline
+fouine rules init ./my-rules
+fouine rules search sql-injection
+
 # Run annotated rule tests (// ruleid: ... and // ok: ...)
 fouine rules verify ./my-rules
+
+# Score a pinned clean-room holdout suite offline
+fouine bench score --labels labels.json --labels-sha256 <sha256> --observations obs.json
 ```
 
 ### Compare with other open-source scanners (`fouine bench`)
@@ -176,7 +181,8 @@ Offline and air-gapped environments can also point `fouine` at a local `file://`
 
 | Document | Description |
 |---|---|
-| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **17 Architecture Decision Records** (`ADR-001`–`ADR-017`), including external-rule parity & decoupled `.rpack` updates ([ADR-014](docs/adr/014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)), frontend lowering & SAST parity ([ADR-015](docs/adr/015-frontend-lowering-precision-and-enterprise-sast-parity.md)), unified rule identity & suppressions ([ADR-016](docs/adr/016-rule-identity-naming-spec-and-unified-suppressions.md)), optional `regorus` OPA/Rego evaluation ([ADR-017](docs/adr/017-optional-regorus-opa-rego-policy-engine.md)), verification gates ([ADR-011](docs/adr/011-verification-fuzzing-and-soundness-proofs.md)), and the `M0`–`M5` roadmap ([ADR-013](docs/adr/013-licensing-supply-chain-and-roadmap.md)) |
+| [`docs/adr/README.md`](docs/adr/README.md) | Index of all **22 Architecture Decision Records** (`ADR-001`–`ADR-022`), including external-rule parity & decoupled `.rpack` updates ([ADR-014](docs/adr/014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md)), frontend lowering ([ADR-015](docs/adr/015-frontend-lowering-precision-and-enterprise-sast-parity.md)), unified rule identity & suppressions ([ADR-016](docs/adr/016-rule-identity-naming-spec-and-unified-suppressions.md)), optional `regorus` Rego runner ([ADR-017](docs/adr/017-optional-regorus-opa-rego-policy-engine.md)), effective IaC/build graphs ([ADR-018](docs/adr/018-cross-file-effective-iac-build-and-deployment-graph.md)), self-verifying FRPK v2 packs ([ADR-019](docs/adr/019-self-verifying-rulepacks-and-engine-compatibility.md)), finding concerns ([ADR-020](docs/adr/020-finding-concerns.md)), misconfiguration coverage ([ADR-021](docs/adr/021-misconfiguration-coverage-and-validation.md)), and shell/polyglot embedded script evaluation ([ADR-022](docs/adr/022-bash-and-embedded-shell-evaluation.md)) |
+| [`docs/rule-inventory.md`](docs/rule-inventory.md) | Full built-in rule catalog inventory mapped by Fouine ID, source file, concern, and reviewed upstream IDs |
 | [`docs/LANDSCAPE.md`](docs/LANDSCAPE.md) | Technical comparison of existing SAST & IaC engines, reused Rust crates, and naming record |
 | [`docs/LIMITS.md`](docs/LIMITS.md) | Static-analysis boundaries, measurable verification budgets (`V1`–`V16`), and explicit non-goals |
 | [`rules/`](rules/README.md) | First-party `fouine-rules` layout, CWE requirements, and rule authoring guide |

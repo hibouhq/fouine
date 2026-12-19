@@ -722,3 +722,90 @@ fn isolated_workspace_positive_safe_and_unknown_variants() {
     );
     assert!(!gl_unk[0].boundary_notices.is_empty());
 }
+
+#[test]
+fn clean_room_holdout_v1_scores_100_percent_precision_and_recall() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.join("../..");
+    let holdout_dir = root.join("bench/holdouts/clean-room-v1");
+    let corpus_dir = holdout_dir.join("corpus");
+    let cases_json = std::fs::read_to_string(holdout_dir.join("cases.json")).unwrap();
+    let cases: Vec<serde_json::Value> = serde_json::from_str(&cases_json).unwrap();
+
+    let pack = CompiledRulePack::embedded_default();
+    let out = fouine_worker::scan_targets(&corpus_dir, &[], &pack, &ScanConfig::default())
+        .expect("holdout corpus scan succeeds");
+    let mut hit_counts: DetMap<(String, String), usize> = DetMap::new();
+    for f in &out.findings {
+        *hit_counts
+            .entry((f.path.as_str().to_string(), f.rule_id.as_str().to_string()))
+            .or_insert(0) += 1;
+    }
+
+    let digest = "b".repeat(64);
+    let suite_val = serde_json::json!({
+        "corpus": {
+            "corpus_id": "clean-room-v1",
+            "license": "Apache-2.0",
+            "source_revision": "in-repo-clean-room-v1",
+            "archive_sha256": digest,
+            "clean_room_or_redacted_secrets": true
+        },
+        "label_reviewer": "hibou-clean-room",
+        "approvals": [{
+            "tool": "fouine",
+            "version": "in-tree",
+            "binary_sha256": digest,
+            "engine_license": "Apache-2.0",
+            "checks_or_rules_license": "Apache-2.0",
+            "corpus_license": "Apache-2.0",
+            "reviewer": "hibou-clean-room",
+            "permitted_channels": ["internal-ci"]
+        }],
+        "cases": cases
+    });
+    let suite: fouine_bench::holdout::FrozenSuite = serde_json::from_value(suite_val).unwrap();
+    let rows: Vec<serde_json::Value> = cases
+        .iter()
+        .map(|c| {
+            let target = c["target"].as_str().unwrap().to_string();
+            let rule_id = c["rule_id"].as_str().unwrap().to_string();
+            let count = hit_counts
+                .get(&(target.clone(), rule_id.clone()))
+                .copied()
+                .unwrap_or(0);
+            serde_json::json!([
+                target,
+                rule_id,
+                {
+                    "detected": count > 0,
+                    "skipped_or_timed_out": false,
+                    "duplicate_count": count.saturating_sub(1)
+                }
+            ])
+        })
+        .collect();
+    let obs: fouine_bench::holdout::Observations = serde_json::from_value(serde_json::json!({
+        "tool": "fouine",
+        "binary_sha256": digest,
+        "labels_sha256": digest,
+        "archive_sha256": digest,
+        "rows": rows
+    }))
+    .unwrap();
+
+    let scorecard = suite.score(obs, &digest).expect("scorecard succeeds");
+    assert_eq!(
+        scorecard.overall.false_negatives, 0,
+        "holdout false negatives: {scorecard:?}\nfindings: {:?}",
+        out.findings
+    );
+    assert_eq!(
+        scorecard.overall.false_positives, 0,
+        "holdout false positives: {scorecard:?}\nfindings: {:?}",
+        out.findings
+    );
+    assert_eq!(scorecard.overall.critical_misses, 0);
+    assert!((scorecard.overall.recall - 1.0).abs() < 1e-9);
+    assert!((scorecard.overall.precision - 1.0).abs() < 1e-9);
+}

@@ -40,3 +40,36 @@ curl -fsSL "$target"
 # ok: H-SH-005
 echo "curl --insecure"
 
+# Branch-local guards silence H-SH-003 inside the guarded branch only
+# ok: H-SH-003
+if [ -n "$guarded_opt" ]; then echo "$guarded_opt"; fi
+# ok: H-SH-003
+[ -n "$guarded_and" ] && echo "$guarded_and"
+
+# ruleid: H-SH-006
+rm -rf $msg
+# ok: H-SH-006
+rm -rf "$msg"
+# ok: H-SH-006
+rm -rf "${msg:?}"
+
+# ruleid: H-SH-007
+curl -fsSL "$target" | sh
+# ruleid: H-SH-007
+wget -qO- "$target" | bash
+# ok: H-SH-007
+curl -fsSL "$target" -o out.bin
+
+# ruleid: H-SH-008
+wget --no-check-certificate "$target"
+# ok: H-SH-008
+wget "$target"
+
+# ruleid: H-SH-009
+echo "$msg" > /tmp/cache.txt
+# ruleid: H-SH-009
+echo "$msg" >> /var/tmp/log.txt
+# ok: H-SH-009
+tmpfile=$(mktemp)
+echo "$msg" > "$tmpfile"
+

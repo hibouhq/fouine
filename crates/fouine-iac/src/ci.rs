@@ -353,6 +353,260 @@ fn check_non_shell_gha_expressions(
     }
 }
 
+fn contains_ident_word(hay: &str, ident: &str) -> bool {
+    let ib = ident.as_bytes();
+    let hb = hay.as_bytes();
+    let mut off = 0usize;
+    while let Some(rel) = hay[off..].find(ident) {
+        let start = off + rel;
+        let end = start + ib.len();
+        let left_ok =
+            start == 0 || !(hb[start - 1].is_ascii_alphanumeric() || hb[start - 1] == b'_');
+        let right_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        off = end;
+    }
+    false
+}
+
+fn find_direct_tainted_env_access(
+    line: &str,
+    lang: LanguageId,
+    tainted_env: &DetMap<String, (String, Option<FileSpan>)>,
+) -> Option<(String, String, Option<FileSpan>)> {
+    for (key, (reason, origin)) in tainted_env {
+        let matched = match lang {
+            LanguageId::Python => {
+                line.contains(&format!("os.environ[\"{key}\"]"))
+                    || line.contains(&format!("os.environ['{key}']"))
+                    || line.contains(&format!("os.environ.get(\"{key}\""))
+                    || line.contains(&format!("os.environ.get('{key}'"))
+                    || line.contains(&format!("os.getenv(\"{key}\""))
+                    || line.contains(&format!("os.getenv('{key}'"))
+            }
+            LanguageId::TypeScript => {
+                line.contains(&format!("process.env[\"{key}\"]"))
+                    || line.contains(&format!("process.env['{key}']"))
+                    || (line.contains("process.env.")
+                        && contains_ident_word(
+                            line.split_once("process.env.").map_or("", |(_, r)| r),
+                            key,
+                        ))
+            }
+            _ => false,
+        };
+        if matched {
+            return Some((key.clone(), reason.clone(), origin.clone()));
+        }
+    }
+    None
+}
+
+fn parse_simple_assignment_lhs(line: &str, lang: LanguageId) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if matches!(lang, LanguageId::TypeScript)
+        && let Some((lhs_raw, rhs)) = trimmed.split_once('=')
+    {
+        if rhs.starts_with('=') || lhs_raw.ends_with(['!', '<', '>']) {
+            return None;
+        }
+        let lhs = lhs_raw.trim();
+        let lhs = lhs
+            .strip_prefix("const ")
+            .or_else(|| lhs.strip_prefix("let "))
+            .or_else(|| lhs.strip_prefix("var "))
+            .unwrap_or(lhs)
+            .trim();
+        return Some((lhs, rhs.trim()));
+    }
+    if matches!(lang, LanguageId::Python)
+        && let Some((lhs_raw, rhs)) = trimmed.split_once('=')
+    {
+        if rhs.starts_with('=') || lhs_raw.ends_with(['!', '<', '>', ':', '+', '-']) {
+            return None;
+        }
+        let lhs = lhs_raw.trim();
+        return Some((lhs, rhs.trim()));
+    }
+    None
+}
+
+fn is_polyglot_sink_line(line: &str, lang: LanguageId) -> Option<&'static str> {
+    let trimmed = line.trim();
+    match lang {
+        LanguageId::Python => {
+            if trimmed.contains("os.system(") {
+                Some("os.system")
+            } else if trimmed.contains("os.popen(") {
+                Some("os.popen")
+            } else if trimmed.contains("eval(") {
+                Some("eval")
+            } else if trimmed.contains("exec(") {
+                Some("exec")
+            } else if (trimmed.contains("subprocess.run(")
+                || trimmed.contains("subprocess.Popen(")
+                || trimmed.contains("subprocess.call(")
+                || trimmed.contains("subprocess.check_output(")
+                || trimmed.contains("subprocess.check_call("))
+                && trimmed.contains("shell=True")
+            {
+                Some("subprocess(shell=True)")
+            } else {
+                None
+            }
+        }
+        LanguageId::TypeScript => {
+            if trimmed.contains("execSync(") {
+                Some("execSync")
+            } else if trimmed.contains("exec(")
+                && !trimmed.contains("execFile(")
+                && !trimmed.contains("execFileSync(")
+            {
+                Some("exec")
+            } else if trimmed.contains("eval(") {
+                Some("eval")
+            } else if trimmed.contains("new Function(") {
+                Some("new Function")
+            } else if (trimmed.contains("spawn(") || trimmed.contains("spawnSync("))
+                && trimmed.contains("shell:")
+                && trimmed.contains("true")
+            {
+                Some("spawn(shell:true)")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_polyglot_host_env_taint(
+    ctx: &NonShellExprContext<'_>,
+    snippet: &EmbeddedSnippet,
+    raw_script: &str,
+    tainted_env: &DetMap<String, (String, Option<FileSpan>)>,
+    out_nodes: &mut Vec<ResourceNode>,
+) {
+    if tainted_env.is_empty() || !matches!(ctx.lang, LanguageId::Python | LanguageId::TypeScript) {
+        return;
+    }
+    let comment_prefix = if ctx.lang == LanguageId::Python {
+        "#"
+    } else {
+        "//"
+    };
+    let mut tainted_locals: DetMap<String, (String, String, Option<FileSpan>)> = DetMap::new();
+    let mut voff = 0usize;
+    let body_script = if raw_script.trim_start().starts_with("#!")
+        && let Some(pos) = raw_script.find('\n')
+    {
+        &raw_script[pos + 1..]
+    } else {
+        raw_script
+    };
+
+    for line in body_script.split('\n') {
+        let trimmed = line.trim_start();
+        if !trimmed.is_empty() && !trimmed.starts_with(comment_prefix) {
+            let direct = find_direct_tainted_env_access(line, ctx.lang, tainted_env);
+
+            // Track local variable bindings from tainted host env or prior tainted locals.
+            if let Some((lhs, rhs)) = parse_simple_assignment_lhs(line, ctx.lang) {
+                if ctx.lang == LanguageId::TypeScript
+                    && lhs.starts_with('{')
+                    && lhs.ends_with('}')
+                    && rhs.contains("process.env")
+                {
+                    for part in lhs[1..lhs.len() - 1].split(',') {
+                        let tok = part.trim();
+                        let (env_key, local_name) = tok
+                            .split_once(':')
+                            .map_or((tok, tok), |(k, v)| (k.trim(), v.trim()));
+                        let local_name = local_name.split('=').next().unwrap_or(local_name).trim();
+                        if let Some((reason, origin)) = tainted_env.get(env_key) {
+                            tainted_locals.insert(
+                                local_name.to_string(),
+                                (env_key.to_string(), reason.clone(), origin.clone()),
+                            );
+                        }
+                    }
+                } else if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !lhs.is_empty()
+                {
+                    if let Some((key, reason, origin)) = &direct {
+                        tainted_locals.insert(
+                            lhs.to_string(),
+                            (key.clone(), reason.clone(), origin.clone()),
+                        );
+                    } else if let Some((key, reason, origin)) = tainted_locals
+                        .iter()
+                        .find(|(vname, _)| contains_ident_word(rhs, vname))
+                        .map(|(_, info)| info.clone())
+                    {
+                        tainted_locals.insert(lhs.to_string(), (key, reason, origin));
+                    }
+                }
+            }
+
+            // Check dangerous execution sinks on this line.
+            if let Some(sink) = is_polyglot_sink_line(line, ctx.lang) {
+                let hit = direct.or_else(|| {
+                    tainted_locals
+                        .iter()
+                        .find(|(vname, _)| contains_ident_word(line, vname))
+                        .map(|(_, info)| info.clone())
+                });
+                if let Some((key, reason, origin)) = hit
+                    && out_nodes.len() < ctx.max_nodes
+                {
+                    let lead = line.len() - trimmed.len();
+                    let vspan = SourceSpan::new((voff + lead) as u32, (voff + line.len()) as u32);
+                    let host_span = snippet.map_span(vspan);
+                    let lang_name = if ctx.lang == LanguageId::Python {
+                        "Python"
+                    } else {
+                        "JavaScript/TypeScript"
+                    };
+                    let mut attrs = DetMap::new();
+                    attrs.insert("issue".into(), "host_tainted_command".into());
+                    attrs.insert("variable".into(), key.clone());
+                    attrs.insert(
+                        "reason".into(),
+                        format!(
+                            "Tainted host env `{key}` ({reason}) flows into {lang_name} sink `{sink}`"
+                        ),
+                    );
+                    out_nodes.push(ResourceNode {
+                        id: format!(
+                            "shell:host_tainted_command:polyglot:{key}:{}",
+                            host_span.start_byte
+                        ),
+                        kind: "ShellIssue".into(),
+                        name: key,
+                        namespace: None,
+                        deployment_unit: Some(ctx.path.as_str().to_string()),
+                        attributes: attrs,
+                        attribute_origins: DetMap::new(),
+                        labels: DetMap::new(),
+                        edges: Vec::new(),
+                        origin: Some(OriginSpan {
+                            template_span: FileSpan {
+                                path: ctx.path.clone(),
+                                span: host_span,
+                            },
+                            value_origin: origin.map(Box::new),
+                            helper_chain: Vec::new(),
+                        }),
+                    });
+                }
+            }
+        }
+        voff += line.len() + 1;
+    }
+}
+
 pub fn is_github_actions_path(path: &RepoPath) -> bool {
     let s = path.as_str();
     let in_workflows = s.starts_with(".github/workflows/") || s.contains("/.github/workflows/");
@@ -602,15 +856,29 @@ pub fn analyze_github_actions_with_snippets(
             let mut has_unquoted_eval = false;
             let mut deprecated_syntax = false;
             let mut uses_cache = false;
+            let mut checks_out_pr_head = false;
+            let mut runs_script_after_checkout = false;
             let mut job_github_env_exports: DetSet<String> = DetSet::new();
             let mut job_dynamic_github_env = false;
 
             if let Some(steps) = job_val.get("steps").and_then(Value::as_array) {
                 for step in steps {
-                    if let Some(uses) = step.get("uses").and_then(Value::as_str)
-                        && uses.contains("actions/cache")
-                    {
-                        uses_cache = true;
+                    if let Some(uses) = step.get("uses").and_then(Value::as_str) {
+                        if uses.contains("actions/cache") {
+                            uses_cache = true;
+                        }
+                        if uses.contains("actions/checkout")
+                            && let Some(ref_val) = step
+                                .get("with")
+                                .and_then(|w| w.get("ref"))
+                                .and_then(Value::as_str)
+                            && (ref_val.contains("github.event.pull_request.head")
+                                || ref_val.contains("github.head_ref"))
+                        {
+                            checks_out_pr_head = true;
+                        } else if checks_out_pr_head && uses.starts_with("./") {
+                            runs_script_after_checkout = true;
+                        }
                     }
                     if let Some(with_obj) = step.get("with").and_then(Value::as_object)
                         && with_obj.contains_key("cache")
@@ -620,6 +888,9 @@ pub fn analyze_github_actions_with_snippets(
                     let Some(run_script) = step.get("run").and_then(Value::as_str) else {
                         continue;
                     };
+                    if checks_out_pr_head {
+                        runs_script_after_checkout = true;
+                    }
                     if run_script.contains("::set-output") || run_script.contains("::save-state") {
                         deprecated_syntax = true;
                     }
@@ -764,6 +1035,13 @@ pub fn analyze_github_actions_with_snippets(
                                 run_script,
                                 &mut facts.resources,
                             );
+                            check_polyglot_host_env_taint(
+                                &expr_ctx,
+                                &snippet,
+                                run_script,
+                                &tainted_env,
+                                &mut facts.resources,
+                            );
                             if facts.resources[before..].iter().any(|n| {
                                 n.attributes.get("issue").map(String::as_str)
                                     == Some("host_tainted_command")
@@ -779,6 +1057,14 @@ pub fn analyze_github_actions_with_snippets(
             job_attrs.insert(
                 "untrusted_expr_in_run".to_string(),
                 untrusted_expr_in_run.to_string(),
+            );
+            job_attrs.insert(
+                "checks_out_pr_head".to_string(),
+                checks_out_pr_head.to_string(),
+            );
+            job_attrs.insert(
+                "runs_script_after_checkout".to_string(),
+                runs_script_after_checkout.to_string(),
             );
             job_attrs.insert(
                 "has_curl_pipe_shell".to_string(),

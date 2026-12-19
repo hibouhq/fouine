@@ -1,0 +1,16 @@
+name: holdout-ci
+on: pull_request_target
+jobs:
+  polyglot:
+    runs-on: ubuntu-latest
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - shell: python
+        run: |
+          import os
+          title = os.environ["PR_TITLE"]
+          os.system(f"echo {title}")

@@ -514,6 +514,226 @@ fn collect_arithmetic_assigned_vars(root: Node<'_>, src: &str, out: &mut DetSet<
     }
 }
 
+fn is_exit_or_return_block(root: Node<'_>, src: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "command"
+            && let (Some(name), _) = command_name_and_args(node, src)
+        {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if matches!(base, "exit" | "return") {
+                return true;
+            }
+        }
+        // Only look at top-level commands inside the branch, not inside nested sub-ifs.
+        if matches!(
+            node.kind(),
+            "if_statement" | "for_statement" | "while_statement" | "case_statement"
+        ) {
+            continue;
+        }
+        for i in (0..node.child_count()).rev() {
+            if let Some(ch) = node.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+    false
+}
+
+/// Extracts `(var_name, is_non_empty_guard)` from a condition like `[ -n "$x" ]`, `[[ -v x ]]`,
+/// `test ! -z "$x"`, or `[ -z "$x" ]`. Returns `true` when the variable is guaranteed set/non-empty
+/// in the truthy branch and `false` when it is checked empty/unset (`-z`).
+fn extract_condition_var_guard(cond: Node<'_>, src: &str) -> Option<(String, bool)> {
+    let mut node = cond;
+    let mut negated = false;
+    loop {
+        if node.kind() == "negated_command" {
+            negated = !negated;
+            let mut next = None;
+            for i in 0..node.child_count() {
+                if let Some(ch) = node.child(i)
+                    && ch.is_named()
+                {
+                    next = Some(ch);
+                    break;
+                }
+            }
+            node = next?;
+            continue;
+        }
+        break;
+    }
+
+    let (op, target_node) = match node.kind() {
+        "test_command" => {
+            // `[[ -n "$x" ]]`, `[[ ! -z "$x" ]]`, or `[ -n "$x" ]` (tree-sitter-bash parses `[ ... ]` as `test_command`!)
+            let mut named = Vec::new();
+            for i in 0..node.child_count() {
+                if let Some(ch) = node.child(i)
+                    && ch.is_named()
+                {
+                    named.push(ch);
+                }
+            }
+            let mut cur = *named.first()?;
+            if cur.kind() == "negated_expression" {
+                negated = !negated;
+                let mut sub = None;
+                for i in 0..cur.child_count() {
+                    if let Some(ch) = cur.child(i)
+                        && ch.is_named()
+                    {
+                        sub = Some(ch);
+                        break;
+                    }
+                }
+                cur = sub?;
+            }
+            if cur.kind() != "unary_expression" {
+                return None;
+            }
+            let op_node = cur.child(0)?;
+            let op_txt = node_text(op_node, src);
+            let val_node = cur
+                .child_by_field_name("argument")
+                .or_else(|| cur.child(1))?;
+            (op_txt, val_node)
+        }
+        "command" => {
+            let (name_opt, args) = command_name_and_args(node, src);
+            let base = name_opt?.rsplit('/').next().unwrap_or(name_opt?);
+            if !matches!(base, "[" | "test") {
+                return None;
+            }
+            let mut idx = 0usize;
+            if args.get(idx).is_some_and(|n| node_text(*n, src) == "!") {
+                negated = !negated;
+                idx += 1;
+            }
+            let op_txt = node_text(*args.get(idx)?, src);
+            let val_node = *args.get(idx + 1)?;
+            (op_txt, val_node)
+        }
+        _ => return None,
+    };
+
+    let base_non_empty = match op {
+        "-n" | "-v" => true,
+        "-z" => false,
+        _ => return None,
+    };
+    let is_non_empty = if negated {
+        !base_non_empty
+    } else {
+        base_non_empty
+    };
+
+    // Extract variable name from `"$x"`, `$x`, `${x}`, or bare `x` (for `-v x`).
+    let mut stack = vec![target_node];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur.kind(), "simple_expansion" | "expansion")
+            && let Some(name) = expansion_var_name(cur, src)
+        {
+            return Some((name.to_string(), is_non_empty));
+        }
+        if op == "-v" && cur.child_count() == 0 {
+            let raw = unquote_shell_token(node_text(cur, src));
+            if is_shell_ident(raw) {
+                return Some((raw.to_string(), is_non_empty));
+            }
+        }
+        for i in (0..cur.child_count()).rev() {
+            if let Some(ch) = cur.child(i) {
+                stack.push(ch);
+            }
+        }
+    }
+    None
+}
+
+fn enclosing_block_end(node: Node<'_>, src_len: usize) -> usize {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.kind(),
+            "compound_statement"
+                | "subshell"
+                | "function_definition"
+                | "else_clause"
+                | "elif_clause"
+                | "do_group"
+                | "program"
+        ) {
+            return p.end_byte();
+        }
+        cur = p.parent();
+    }
+    src_len
+}
+
+fn record_branch_guard(
+    guarded_ranges: &mut DetMap<String, Vec<(usize, usize)>>,
+    var: String,
+    start: usize,
+    end: usize,
+) {
+    if start < end {
+        guarded_ranges.entry(var).or_default().push((start, end));
+    }
+}
+
+fn is_guarded_in_ranges(
+    guarded_ranges: &DetMap<String, Vec<(usize, usize)>>,
+    var: &str,
+    offset: usize,
+) -> bool {
+    guarded_ranges
+        .get(var)
+        .is_some_and(|ranges| ranges.iter().any(|&(s, e)| offset >= s && offset < e))
+}
+
+fn is_destructive_flag(base: &str, args: &[Node<'_>], src: &str) -> bool {
+    for arg in args {
+        let tok = unquote_shell_token(node_text(*arg, src));
+        if tok == "--" {
+            break;
+        }
+        if tok == "--recursive" {
+            return true;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") {
+            let flags = &tok[1..];
+            if base == "rm" && (flags.contains('r') || flags.contains('R')) {
+                return true;
+            }
+            if matches!(base, "chmod" | "chown") && flags.contains('R') {
+                return true;
+            }
+        }
+        if base == "chmod" && matches!(tok, "777" | "0777" | "a+rwx") {
+            return true;
+        }
+    }
+    false
+}
+
+fn expansion_has_non_empty_abort(node: Node<'_>, src: &str) -> bool {
+    if node.kind() != "expansion" {
+        return false;
+    }
+    let txt = node_text(node, src);
+    if let Some(inner) = txt.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let ident_end = inner
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or(inner.len());
+        let rest = &inner[ident_end..];
+        return rest.starts_with(":?") || rest.starts_with('?');
+    }
+    false
+}
+
 struct IssueEmitter<'a> {
     issues: &'a mut Vec<ResourceNode>,
     seen_keys: DetSet<(String, String, usize)>,
@@ -761,7 +981,9 @@ pub fn try_analyze_shell_with_context(
     let mut stack = vec![tree.root_node()];
     let mut all_commands: Vec<Node<'_>> = Vec::new();
     let mut all_pipelines: Vec<Node<'_>> = Vec::new();
+    let mut all_redirects: Vec<Node<'_>> = Vec::new();
     let mut bashism_nodes: Vec<(SourceSpan, &'static str)> = Vec::new();
+    let mut guarded_ranges: DetMap<String, Vec<(usize, usize)>> = DetMap::new();
 
     while let Some(node) = stack.pop() {
         match node.kind() {
@@ -842,6 +1064,100 @@ pub fn try_analyze_shell_with_context(
             }
             "pipeline" => {
                 all_pipelines.push(node);
+            }
+            "file_redirect" => {
+                all_redirects.push(node);
+            }
+            "if_statement" => {
+                if let Some(cond) = node.child_by_field_name("condition")
+                    && let Some((var, is_non_empty)) = extract_condition_var_guard(cond, &masked)
+                {
+                    let mut then_start = None;
+                    let mut then_end = node.end_byte();
+                    let mut else_node = None;
+                    let mut saw_then = false;
+                    let mut then_exits = false;
+                    for i in 0..node.child_count() {
+                        if let Some(ch) = node.child(i) {
+                            match ch.kind() {
+                                "then" => {
+                                    saw_then = true;
+                                    then_start = Some(ch.end_byte());
+                                }
+                                "elif_clause" | "else_clause" if saw_then => {
+                                    then_end = then_end.min(ch.start_byte());
+                                    if ch.kind() == "else_clause" {
+                                        else_node = Some(ch);
+                                    }
+                                }
+                                "fi" if saw_then => {
+                                    then_end = then_end.min(ch.start_byte());
+                                }
+                                _ if saw_then
+                                    && then_end == node.end_byte()
+                                    && is_exit_or_return_block(ch, &masked) =>
+                                {
+                                    then_exits = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if is_non_empty {
+                        if let Some(ts) = then_start {
+                            record_branch_guard(&mut guarded_ranges, var, ts, then_end);
+                        }
+                    } else {
+                        if let Some(en) = else_node {
+                            record_branch_guard(
+                                &mut guarded_ranges,
+                                var.clone(),
+                                en.start_byte(),
+                                en.end_byte(),
+                            );
+                        }
+                        if then_exits {
+                            let scope_end = enclosing_block_end(node, masked.len());
+                            record_branch_guard(
+                                &mut guarded_ranges,
+                                var,
+                                node.end_byte(),
+                                scope_end,
+                            );
+                        }
+                    }
+                }
+            }
+            "list" => {
+                if let (Some(lhs), Some(op_node), Some(rhs)) = (
+                    node.child_by_field_name("left").or_else(|| node.child(0)),
+                    node.child_by_field_name("operator")
+                        .or_else(|| node.child(1)),
+                    node.child_by_field_name("right").or_else(|| node.child(2)),
+                ) {
+                    let op = node_text(op_node, &masked);
+                    if let Some((var, is_non_empty)) = extract_condition_var_guard(lhs, &masked) {
+                        if op == "&&" && is_non_empty {
+                            record_branch_guard(
+                                &mut guarded_ranges,
+                                var,
+                                rhs.start_byte(),
+                                rhs.end_byte(),
+                            );
+                        } else if op == "||"
+                            && is_non_empty
+                            && is_exit_or_return_block(rhs, &masked)
+                        {
+                            let scope_end = enclosing_block_end(node, masked.len());
+                            record_branch_guard(
+                                &mut guarded_ranges,
+                                var,
+                                node.end_byte(),
+                                scope_end,
+                            );
+                        }
+                    }
+                }
             }
             "test_command"
                 if strict_posix && node_text(node, &masked).trim_start().starts_with("[[") =>
@@ -1090,6 +1406,49 @@ pub fn try_analyze_shell_with_context(
             _ => {}
         }
 
+        // Unquoted variable expansion in destructive recursive commands (`rm -rf $VAR`, `chmod -R 777 $VAR`).
+        if matches!(base, "rm" | "chmod" | "chown") && is_destructive_flag(base, &args, &masked) {
+            let mut after_ddash = false;
+            for arg in &args {
+                let raw_arg = node_text(*arg, &masked);
+                if !after_ddash && raw_arg == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && raw_arg.starts_with('-') {
+                    continue;
+                }
+                let mut stack_a = vec![*arg];
+                while let Some(cur) = stack_a.pop() {
+                    if matches!(cur.kind(), "raw_string" | "string" | "comment") {
+                        continue;
+                    }
+                    if matches!(cur.kind(), "simple_expansion" | "expansion")
+                        && !is_quoted_or_double_bracket(cur)
+                        && !expansion_has_non_empty_abort(cur, &masked)
+                        && let Some(var) = expansion_var_name(cur, &masked)
+                    {
+                        emitter.push(
+                            "unquoted_destructive_var",
+                            base,
+                            cmd_vspan,
+                            &[
+                                ("construct", format!("{base} ${var}")),
+                                ("variable", var.to_string()),
+                            ],
+                            None,
+                        );
+                        break;
+                    }
+                    for i in (0..cur.child_count()).rev() {
+                        if let Some(ch) = cur.child(i) {
+                            stack_a.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+
         // For regular commands, double-quoted `"$TAINTED_ENV"` is GitHub's recommended safe pattern;
         // only flag unquoted expansions of `tainted_vars` (word-splitting/glob/flag injection).
         if !matches!(base, "eval") && !tainted_vars.is_empty() {
@@ -1150,11 +1509,52 @@ pub fn try_analyze_shell_with_context(
                     saw_downloader = true;
                 } else if saw_downloader && is_shell_binary(w) {
                     report.has_curl_pipe_shell = true;
+                    emitter.push(
+                        "pipe_to_shell",
+                        w,
+                        SourceSpan::new(pipe.start_byte() as u32, pipe.end_byte() as u32),
+                        &[("construct", format!("downloader | {w}"))],
+                        None,
+                    );
                 }
             }
         }
     }
     report.has_pipeline_without_pipefail = saw_pipeline && !has_pipefail;
+
+    // Predictable `/tmp/...` / `/var/tmp/...` output redirections without `mktemp` / expansions.
+    for redir in all_redirects {
+        let mut is_write = false;
+        for i in 0..redir.child_count() {
+            if let Some(ch) = redir.child(i) {
+                let kind = ch.kind();
+                if matches!(kind, ">" | ">>" | ">|" | "&>" | "&>>") {
+                    is_write = true;
+                    break;
+                }
+            }
+        }
+        if !is_write {
+            continue;
+        }
+        let Some(dest_node) = redir.child_by_field_name("destination") else {
+            continue;
+        };
+        let raw_dest = node_text(dest_node, &masked);
+        if raw_dest.contains('$') || raw_dest.contains('`') {
+            continue;
+        }
+        let dest = unquote_shell_token(raw_dest);
+        if (dest.starts_with("/tmp/") || dest.starts_with("/var/tmp/")) && dest.len() > 5 {
+            emitter.push(
+                "predictable_tmp_write",
+                dest,
+                SourceSpan::new(redir.start_byte() as u32, redir.end_byte() as u32),
+                &[("path", dest.to_string())],
+                None,
+            );
+        }
+    }
 
     // Emit POSIX bashism issues.
     for (vspan, construct) in bashism_nodes {
@@ -1181,6 +1581,7 @@ pub fn try_analyze_shell_with_context(
             continue;
         }
         if guarded
+            || is_guarded_in_ranges(&guarded_ranges, &var, vspan.start_byte as usize)
             || report.has_external_source
             || report.defined_vars.contains(&var)
             || host.defined_env.contains(&var)

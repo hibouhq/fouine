@@ -1,0 +1,14 @@
+name: holdout-safe
+on: pull_request
+jobs:
+  safe_polyglot:
+    runs-on: ubuntu-latest
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: python
+        run: |
+          import os, subprocess
+          title = os.environ["PR_TITLE"]
+          subprocess.run(["echo", title])
