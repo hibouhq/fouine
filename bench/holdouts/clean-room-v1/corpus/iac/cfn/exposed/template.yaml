@@ -21,3 +21,23 @@ Resources:
       AvailabilityZone: us-east-1a
       Size: 16
       Encrypted: false
+  PublicDb:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      PubliclyAccessible: true
+      StorageEncrypted: false
+  AdminPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: broad
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Action: '*'
+            Resource: '*'
+  UnencryptedQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: false

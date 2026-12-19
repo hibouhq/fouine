@@ -1,11 +1,16 @@
 openapi: 3.0.3
 info: {title: Registry, version: '1'}
 servers:
-  - url: https://registry.example.invalid
+  - url: https://{envHost}.example.invalid
+    variables:
+      envHost:
+        default: registry
+        enum: [registry, staging]
 security: [{bearerAuth: []}]
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer}
+    headerKey: {type: apiKey, in: header, name: X-API-Key}
 paths:
   /entries:
     delete:

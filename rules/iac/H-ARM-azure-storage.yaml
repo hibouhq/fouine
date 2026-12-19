@@ -15,3 +15,47 @@ rules:
         - attr: public_blob_access_allowed
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-ARM-002
+    concern: security
+    name: storage-weak-tls
+    languages: [terraform]
+    cwe: [CWE-327]
+    severity: ERROR
+    message: "Azure storage account allows deprecated TLS 1.0 or 1.1. Set minimumTlsVersion to TLS1_2 or higher."
+    match:
+      kinds: [Microsoft.Storage/storageAccounts]
+      where:
+        - attr: weak_minimum_tls_version
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-ARM-003
+    concern: security
+    name: nsg-unrestricted-ingress
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Azure Network Security Group rule allows unrestricted inbound traffic to administrative or all ports. Restrict source ranges and destination ports."
+    match:
+      kinds:
+        - Microsoft.Network/networkSecurityGroups
+        - Microsoft.Network/networkSecurityGroups/securityRules
+      where:
+        - attr: nsg_unrestricted_admin_or_all_ingress
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-ARM-004
+    concern: security
+    name: sql-public-network-access
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: WARNING
+    message: "Azure SQL server enables public network access. Disable publicNetworkAccess and use private endpoints."
+    match:
+      kinds: [Microsoft.Sql/servers]
+      where:
+        - attr: sql_public_network_enabled
+          op: eq
+          value: "true"

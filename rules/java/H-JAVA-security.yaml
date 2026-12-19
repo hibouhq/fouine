@@ -172,3 +172,25 @@ rules:
     metadata:
       cwe: CWE-78
     pattern: Runtime.getRuntime().exec($CMD)
+  - id: H-JAVA-030
+    concern: security
+    name: spring-security-ignoring-all
+    languages: [java]
+    severity: ERROR
+    message: Spring Security disables protection across all routes via ignoring().requestMatchers("/**") or antMatchers("/**") (CWE-862).
+    metadata:
+      cwe: CWE-862
+    pattern-either:
+      - pattern: $W.ignoring().requestMatchers("/**")
+      - pattern: $W.ignoring().antMatchers("/**")
+  - id: H-JAVA-031
+    concern: security
+    name: netty-insecure-trust-manager
+    languages: [java]
+    severity: ERROR
+    message: TLS client disables certificate or hostname verification via InsecureTrustManagerFactory or NoopHostnameVerifier (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: $B.trustManager(InsecureTrustManagerFactory.INSTANCE)
+      - pattern: $B.setSSLHostnameVerifier(NoopHostnameVerifier.INSTANCE)

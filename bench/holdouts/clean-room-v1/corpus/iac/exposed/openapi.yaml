@@ -1,11 +1,12 @@
 openapi: 3.0.3
 info: {title: Registry, version: '1'}
 servers:
-  - url: https://registry.example.invalid
+  - url: https://{envHost}.example.invalid
 security: [{bearerAuth: []}]
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer}
+    queryKey: {type: apiKey, in: query, name: key}
 paths:
   /entries:
     delete:

@@ -116,4 +116,20 @@ public class SecurityFixture {
             throw new CertificateException("rejected");
         }
     }
+
+    void configureSpringAndTls(WebSecurityCustomizer web, SslContextBuilder netty, HttpClientBuilder apache) {
+        // ruleid: H-JAVA-030
+        web.ignoring().requestMatchers("/**");
+        // ruleid: H-JAVA-030
+        web.ignoring().antMatchers("/**");
+        // ok: H-JAVA-030
+        web.ignoring().requestMatchers("/health");
+
+        // ruleid: H-JAVA-031
+        netty.trustManager(InsecureTrustManagerFactory.INSTANCE);
+        // ruleid: H-JAVA-031
+        apache.setSSLHostnameVerifier(NoopHostnameVerifier.INSTANCE);
+        // ok: H-JAVA-031
+        netty.trustManager(TrustManagerFactory.getInstance("PKIX"));
+    }
 }

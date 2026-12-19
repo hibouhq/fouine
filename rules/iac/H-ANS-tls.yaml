@@ -15,3 +15,45 @@ rules:
         - attr: certificate_validation_disabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-ANS-002
+    concern: security
+    name: shell-pipe-download
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: "Ansible shell/raw task pipes a remote download directly into an interpreter. Download, verify integrity, and execute separately."
+    match:
+      kinds: [AnsibleTask]
+      where:
+        - attr: shell_pipes_remote_script
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-ANS-003
+    concern: security
+    name: world-writable-mode
+    languages: [kubernetes]
+    cwe: [CWE-732]
+    severity: WARNING
+    message: "Ansible task sets world-writable file permissions. Use the narrowest required octal or symbolic mode."
+    match:
+      kinds: [AnsibleTask]
+      where:
+        - attr: world_writable_mode
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-ANS-004
+    concern: security
+    name: package-gpg-verification-disabled
+    languages: [kubernetes]
+    cwe: [CWE-347]
+    severity: ERROR
+    message: "Ansible package task disables signature or GPG verification. Require verified repositories and packages."
+    match:
+      kinds: [AnsibleTask]
+      where:
+        - attr: package_signature_verification_disabled
+          op: eq
+          value: "true"

@@ -121,5 +121,63 @@
   {"family": "arm", "target": "iac/arm/protected.json", "rule_id": "H-ARM-001", "label": "safe", "critical": false},
   {"family": "ansible", "target": "iac/playbooks/protected.yml", "rule_id": "H-ANS-001", "label": "safe", "critical": false},
   {"family": "openapi", "target": "iac/protected/openapi.yaml", "rule_id": "H-OAS-001", "label": "safe", "critical": false},
-  {"family": "openapi", "target": "iac/protected/openapi.yaml", "rule_id": "H-OAS-002", "label": "safe", "critical": false}
+  {"family": "openapi", "target": "iac/protected/openapi.yaml", "rule_id": "H-OAS-002", "label": "safe", "critical": false},
+
+  {"family": "cloudformation", "target": "iac/cfn/exposed/template.yaml", "rule_id": "H-CFN-004", "label": "positive", "critical": true},
+  {"family": "cloudformation", "target": "iac/cfn/exposed/template.yaml", "rule_id": "H-CFN-005", "label": "positive", "critical": true},
+  {"family": "cloudformation", "target": "iac/cfn/exposed/template.yaml", "rule_id": "H-CFN-006", "label": "positive", "critical": false},
+  {"family": "cloudformation", "target": "iac/cfn/exposed/template.yaml", "rule_id": "H-CFN-007", "label": "positive", "critical": false},
+  {"family": "cloudformation", "target": "iac/cfn/protected/template.yaml", "rule_id": "H-CFN-004", "label": "safe", "critical": false},
+  {"family": "cloudformation", "target": "iac/cfn/protected/template.yaml", "rule_id": "H-CFN-005", "label": "safe", "critical": false},
+  {"family": "cloudformation", "target": "iac/cfn/protected/template.yaml", "rule_id": "H-CFN-006", "label": "safe", "critical": false},
+  {"family": "cloudformation", "target": "iac/cfn/protected/template.yaml", "rule_id": "H-CFN-007", "label": "safe", "critical": false},
+
+  {"family": "arm", "target": "iac/arm/exposed.json", "rule_id": "H-ARM-002", "label": "positive", "critical": true},
+  {"family": "arm", "target": "iac/arm/exposed.json", "rule_id": "H-ARM-003", "label": "positive", "critical": true},
+  {"family": "arm", "target": "iac/arm/exposed.json", "rule_id": "H-ARM-004", "label": "positive", "critical": false},
+  {"family": "arm", "target": "iac/arm/protected.json", "rule_id": "H-ARM-002", "label": "safe", "critical": false},
+  {"family": "arm", "target": "iac/arm/protected.json", "rule_id": "H-ARM-003", "label": "safe", "critical": false},
+  {"family": "arm", "target": "iac/arm/protected.json", "rule_id": "H-ARM-004", "label": "safe", "critical": false},
+
+  {"family": "ansible", "target": "iac/playbooks/exposed.yml", "rule_id": "H-ANS-002", "label": "positive", "critical": true},
+  {"family": "ansible", "target": "iac/playbooks/exposed.yml", "rule_id": "H-ANS-003", "label": "positive", "critical": false},
+  {"family": "ansible", "target": "iac/playbooks/exposed.yml", "rule_id": "H-ANS-004", "label": "positive", "critical": true},
+  {"family": "ansible", "target": "iac/playbooks/protected.yml", "rule_id": "H-ANS-002", "label": "safe", "critical": false},
+  {"family": "ansible", "target": "iac/playbooks/protected.yml", "rule_id": "H-ANS-003", "label": "safe", "critical": false},
+  {"family": "ansible", "target": "iac/playbooks/protected.yml", "rule_id": "H-ANS-004", "label": "safe", "critical": false},
+
+  {"family": "openapi", "target": "iac/exposed/openapi.yaml", "rule_id": "H-OAS-003", "label": "positive", "critical": false},
+  {"family": "openapi", "target": "iac/exposed/openapi.yaml", "rule_id": "H-OAS-004", "label": "positive", "critical": false},
+  {"family": "openapi", "target": "iac/protected/openapi.yaml", "rule_id": "H-OAS-003", "label": "safe", "critical": false},
+  {"family": "openapi", "target": "iac/protected/openapi.yaml", "rule_id": "H-OAS-004", "label": "safe", "critical": false},
+
+  {"family": "java", "target": "java/FrameworkExposed.java", "rule_id": "H-JAVA-030", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/FrameworkExposed.java", "rule_id": "H-JAVA-031", "label": "positive", "critical": true},
+  {"family": "java", "target": "java/FrameworkProtected.java", "rule_id": "H-JAVA-030", "label": "safe", "critical": false},
+  {"family": "java", "target": "java/FrameworkProtected.java", "rule_id": "H-JAVA-031", "label": "safe", "critical": false},
+
+  {"family": "typescript", "target": "ts/framework_exposed.ts", "rule_id": "H-TS-026", "label": "positive", "critical": true},
+  {"family": "typescript", "target": "ts/framework_exposed.ts", "rule_id": "H-TS-027", "label": "positive", "critical": false},
+  {"family": "typescript", "target": "ts/framework_protected.ts", "rule_id": "H-TS-026", "label": "safe", "critical": false},
+  {"family": "typescript", "target": "ts/framework_protected.ts", "rule_id": "H-TS-027", "label": "safe", "critical": false},
+
+  {"family": "python", "target": "python/framework_exposed.py", "rule_id": "H-PY-024", "label": "positive", "critical": false},
+  {"family": "python", "target": "python/framework_exposed.py", "rule_id": "H-PY-025", "label": "positive", "critical": true},
+  {"family": "python", "target": "python/framework_protected.py", "rule_id": "H-PY-024", "label": "safe", "critical": false},
+  {"family": "python", "target": "python/framework_protected.py", "rule_id": "H-PY-025", "label": "safe", "critical": false},
+
+  {"family": "csharp", "target": "csharp/FrameworkExposed.cs", "rule_id": "H-CS-014", "label": "positive", "critical": false},
+  {"family": "csharp", "target": "csharp/FrameworkExposed.cs", "rule_id": "H-CS-015", "label": "positive", "critical": false},
+  {"family": "csharp", "target": "csharp/FrameworkProtected.cs", "rule_id": "H-CS-014", "label": "safe", "critical": false},
+  {"family": "csharp", "target": "csharp/FrameworkProtected.cs", "rule_id": "H-CS-015", "label": "safe", "critical": false},
+
+  {"family": "php", "target": "php/framework_exposed.php", "rule_id": "H-PHP-012", "label": "positive", "critical": false},
+  {"family": "php", "target": "php/framework_exposed.php", "rule_id": "H-PHP-013", "label": "positive", "critical": true},
+  {"family": "php", "target": "php/framework_protected.php", "rule_id": "H-PHP-012", "label": "safe", "critical": false},
+  {"family": "php", "target": "php/framework_protected.php", "rule_id": "H-PHP-013", "label": "safe", "critical": false},
+
+  {"family": "ruby", "target": "ruby/framework_exposed.rb", "rule_id": "H-RB-008", "label": "positive", "critical": false},
+  {"family": "ruby", "target": "ruby/framework_exposed.rb", "rule_id": "H-RB-009", "label": "positive", "critical": false},
+  {"family": "ruby", "target": "ruby/framework_protected.rb", "rule_id": "H-RB-008", "label": "safe", "critical": false},
+  {"family": "ruby", "target": "ruby/framework_protected.rb", "rule_id": "H-RB-009", "label": "safe", "critical": false}
 ]

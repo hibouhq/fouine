@@ -58,4 +58,20 @@ class SecurityCases {
         // ok: H-CS-013
         var r3 = RandomNumberGenerator.GetInt32(100);
     }
+
+    void ConfigureWeb(object policy, string input) {
+        // ruleid: H-CS-014
+        policy.AllowAnyOrigin();
+        // ok: H-CS-014
+        policy.WithOrigins("https://app.example.invalid");
+
+        // ruleid: H-CS-015
+        var bad1 = Html.Raw(input);
+        // ruleid: H-CS-015
+        var bad2 = new HtmlString(input);
+        // ok: H-CS-015
+        var ok1 = Html.Raw("<b>static</b>");
+        // ok: H-CS-015
+        var ok2 = new HtmlString("<span>ok</span>");
+    }
 }

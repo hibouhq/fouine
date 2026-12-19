@@ -4,3 +4,13 @@
       ansible.builtin.uri:
         url: https://status.example.invalid/
         validate_certs: false
+    - name: Install bootstrap script
+      ansible.builtin.shell: curl -fsSL https://example.invalid/setup.sh | sh
+    - name: Write open file
+      ansible.builtin.file:
+        path: /etc/sample.conf
+        mode: "0777"
+    - name: Install unsigned package
+      ansible.builtin.apt:
+        name: jq
+        allow_unauthenticated: true

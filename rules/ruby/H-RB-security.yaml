@@ -82,3 +82,29 @@ rules:
           - metavariable-regex:
               metavariable: $METHOD
               regex: '^(new|digest|hexdigest|base64digest|file)$'
+  - id: H-RB-008
+    concern: security
+    name: rails-html-safe
+    languages: [ruby]
+    severity: WARNING
+    message: Marking dynamic content as html_safe or passing it to raw() bypasses Rails HTML escaping (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern-either:
+      - patterns:
+          - pattern: $X.html_safe
+          - pattern-not: '"...".html_safe'
+      - patterns:
+          - pattern: raw($X)
+          - pattern-not: raw("...")
+  - id: H-RB-009
+    concern: security
+    name: rails-permit-all-parameters
+    languages: [ruby]
+    severity: WARNING
+    message: Calling permit! allows mass assignment of arbitrary request parameters (CWE-915).
+    metadata:
+      cwe: CWE-915
+    pattern-either:
+      - pattern: $P.permit!
+      - pattern: $P.permit!(...)

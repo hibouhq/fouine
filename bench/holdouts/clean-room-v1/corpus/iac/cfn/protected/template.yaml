@@ -21,3 +21,23 @@ Resources:
       AvailabilityZone: us-east-1a
       Size: 16
       Encrypted: true
+  PrivateDb:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      PubliclyAccessible: false
+      StorageEncrypted: true
+  ScopedPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: scoped
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Action: 's3:GetObject'
+            Resource: 'arn:aws:s3:::example/*'
+  EncryptedQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true

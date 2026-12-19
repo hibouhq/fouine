@@ -61,3 +61,27 @@ rules:
     pattern-either:
       - pattern: new Random(...)
       - pattern: new System.Random(...)
+  - id: H-CS-014
+    concern: security
+    name: aspnet-cors-allow-any-origin
+    languages: [csharp]
+    severity: WARNING
+    message: ASP.NET Core CORS policy allows arbitrary origins via AllowAnyOrigin() (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: $P.AllowAnyOrigin()
+  - id: H-CS-015
+    concern: security
+    name: aspnet-raw-html
+    languages: [csharp]
+    severity: WARNING
+    message: ASP.NET Core Html.Raw() or HtmlString bypasses Razor HTML encoding (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern-either:
+      - patterns:
+          - pattern: Html.Raw($X)
+          - pattern-not: Html.Raw("...")
+      - patterns:
+          - pattern: new HtmlString($X)
+          - pattern-not: new HtmlString("...")

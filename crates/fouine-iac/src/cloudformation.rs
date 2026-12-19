@@ -457,15 +457,42 @@ fn resolve_relative_repo_path(base: &RepoPath, rel: &str) -> Option<RepoPath> {
     RepoPath::new(parts.join("/")).ok()
 }
 
+fn policy_doc_grants_wildcard(doc: &Value) -> bool {
+    let is_star = |val: Option<&Value>| match val {
+        Some(Value::String(s)) => s == "*",
+        Some(Value::Array(arr)) => arr.iter().any(|item| item.as_str() == Some("*")),
+        _ => false,
+    };
+    let check_stmt = |stmt: &Value| {
+        stmt.get("Effect")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("Allow"))
+            && is_star(stmt.get("Action"))
+            && is_star(stmt.get("Resource"))
+    };
+    match doc.get("Statement") {
+        Some(Value::Array(arr)) => arr.iter().any(check_stmt),
+        Some(stmt @ Value::Object(_)) => check_stmt(stmt),
+        _ => false,
+    }
+}
+
 fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, String>) {
     for flag in [
         "public_acl_enabled",
         "unrestricted_ingress",
         "ebs_encryption_disabled",
+        "rds_publicly_accessible",
+        "rds_storage_encryption_disabled",
+        "sqs_encryption_disabled",
+        "iam_wildcard_privilege",
     ] {
         attrs.remove(flag);
     }
-    if attrs.get("condition_active").is_some_and(|s| s == "false") {
+    if attrs
+        .get("condition_active")
+        .is_some_and(|s| s == "false" || s == "unknown")
+    {
         return;
     }
     let internet_wide = |rule: &Value| {
@@ -476,7 +503,7 @@ fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, 
             && (rule.get("CidrIp").and_then(Value::as_str) == Some("0.0.0.0/0")
                 || rule.get("CidrIpv6").and_then(Value::as_str) == Some("::/0"))
     };
-    let flag = match kind {
+    match kind {
         "AWS::S3::Bucket"
             if matches!(
                 props.get("AccessControl").and_then(Value::as_str),
@@ -500,23 +527,143 @@ fn add_cfn_security_facts(kind: &str, props: &Value, attrs: &mut DetMap<String, 
                             )
                     }) =>
         {
-            "public_acl_enabled"
+            attrs.insert("public_acl_enabled".into(), "true".into());
         }
-        "AWS::EC2::SecurityGroupIngress" if internet_wide(props) => "unrestricted_ingress",
+        "AWS::EC2::SecurityGroupIngress" if internet_wide(props) => {
+            attrs.insert("unrestricted_ingress".into(), "true".into());
+        }
         "AWS::EC2::SecurityGroup"
             if props
                 .get("SecurityGroupIngress")
                 .and_then(Value::as_array)
                 .is_some_and(|rules| rules.iter().any(internet_wide)) =>
         {
-            "unrestricted_ingress"
+            attrs.insert("unrestricted_ingress".into(), "true".into());
         }
         "AWS::EC2::Volume" if props.get("Encrypted").and_then(Value::as_bool) == Some(false) => {
-            "ebs_encryption_disabled"
+            attrs.insert("ebs_encryption_disabled".into(), "true".into());
         }
-        _ => return,
-    };
-    attrs.insert(flag.into(), "true".into());
+        "AWS::RDS::DBInstance" => {
+            if attrs.get("PubliclyAccessible").is_some_and(|v| v == "true") {
+                attrs.insert("rds_publicly_accessible".into(), "true".into());
+            }
+            if attrs.get("StorageEncrypted").is_some_and(|v| v == "false") {
+                attrs.insert("rds_storage_encryption_disabled".into(), "true".into());
+            }
+        }
+        "AWS::RDS::DBCluster" => {
+            if attrs.get("StorageEncrypted").is_some_and(|v| v == "false") {
+                attrs.insert("rds_storage_encryption_disabled".into(), "true".into());
+            }
+        }
+        "AWS::SQS::Queue"
+            if attrs
+                .get("SqsManagedSseEnabled")
+                .is_some_and(|v| v == "false")
+                && !props
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("KmsMasterKeyId")) =>
+        {
+            attrs.insert("sqs_encryption_disabled".into(), "true".into());
+        }
+        "AWS::IAM::Policy" | "AWS::IAM::ManagedPolicy" | "AWS::IAM::Role" => {
+            let direct = props
+                .get("PolicyDocument")
+                .is_some_and(policy_doc_grants_wildcard);
+            let inline = props
+                .get("Policies")
+                .and_then(Value::as_array)
+                .is_some_and(|policies| {
+                    policies.iter().any(|p| {
+                        p.get("PolicyDocument")
+                            .is_some_and(policy_doc_grants_wildcard)
+                    })
+                });
+            if direct || inline {
+                attrs.insert("iam_wildcard_privilege".into(), "true".into());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_azure_kind(res_type: &str) -> &str {
+    for canonical in [
+        "Microsoft.Storage/storageAccounts",
+        "Microsoft.Network/networkSecurityGroups",
+        "Microsoft.Network/networkSecurityGroups/securityRules",
+        "Microsoft.Sql/servers",
+    ] {
+        if res_type.eq_ignore_ascii_case(canonical) {
+            return canonical;
+        }
+    }
+    res_type
+}
+
+fn is_open_nsg_source(val: &str) -> bool {
+    let v = val.trim();
+    matches!(v, "*" | "0.0.0.0/0" | "::/0") || v.eq_ignore_ascii_case("Internet")
+}
+
+fn is_sensitive_nsg_port(val: &str) -> bool {
+    matches!(val.trim(), "*" | "22" | "3389" | "0-65535")
+}
+
+fn arm_nsg_rule_is_open(rule_props: &Value) -> bool {
+    let access_allow = rule_props
+        .get("access")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Allow"));
+    let inbound = rule_props
+        .get("direction")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Inbound"));
+    if !access_allow || !inbound {
+        return false;
+    }
+    let open_src = rule_props
+        .get("sourceAddressPrefix")
+        .and_then(Value::as_str)
+        .is_some_and(is_open_nsg_source)
+        || rule_props
+            .get("sourceAddressPrefixes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_open_nsg_source));
+    let sensitive_port = rule_props
+        .get("destinationPortRange")
+        .and_then(Value::as_str)
+        .is_some_and(is_sensitive_nsg_port)
+        || rule_props
+            .get("destinationPortRanges")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(is_sensitive_nsg_port)
+            });
+    open_src && sensitive_port
+}
+
+fn clear_azure_security_facts(attrs: &mut DetMap<String, String>) {
+    for flag in [
+        "public_blob_access_allowed",
+        "weak_minimum_tls_version",
+        "nsg_unrestricted_admin_or_all_ingress",
+        "sql_public_network_enabled",
+    ] {
+        attrs.remove(flag);
+    }
+}
+
+fn is_weak_azure_tls(val: &str) -> bool {
+    let v = val.trim();
+    v.eq_ignore_ascii_case("TLS1_0") || v.eq_ignore_ascii_case("TLS1_1")
+}
+
+fn is_unresolved_arm_expr(val: &str) -> bool {
+    let t = val.trim();
+    t.starts_with('[') && t.ends_with(']')
 }
 
 /// Analyzes an AWS CloudFormation or SAM template offline with parameter default
@@ -859,38 +1006,89 @@ pub fn analyze_arm_template_with_rules(
             unknowns,
             saw_expr,
         };
-        let storage_type = "Microsoft.Storage/storageAccounts";
-        let kind = if res_type.eq_ignore_ascii_case(storage_type) {
-            storage_type
-        } else {
-            res_type
-        };
+        let kind = canonical_azure_kind(res_type);
         if let Some(props) = res.get("properties") {
             flatten_arm_props("", props, 0, &mut walk_ctx);
-            walk_ctx.attrs.remove("public_blob_access_allowed");
-            if kind == storage_type
-                && props.get("allowBlobPublicAccess").and_then(Value::as_bool) == Some(true)
-            {
-                match res.get("condition") {
-                    None | Some(Value::Bool(true)) => {
-                        walk_ctx
-                            .attrs
-                            .insert("public_blob_access_allowed".into(), "true".into());
+            clear_azure_security_facts(&mut walk_ctx.attrs);
+            let condition_ok = match res.get("condition") {
+                None | Some(Value::Bool(true)) => true,
+                Some(Value::Bool(false)) => false,
+                Some(_) => {
+                    if matches!(
+                        kind,
+                        "Microsoft.Storage/storageAccounts"
+                            | "Microsoft.Network/networkSecurityGroups"
+                            | "Microsoft.Network/networkSecurityGroups/securityRules"
+                            | "Microsoft.Sql/servers"
+                    ) && !facts
+                        .boundary_notices
+                        .iter()
+                        .any(|(code, _)| code == "fouine.boundary.arm_condition")
+                    {
+                        facts.boundary_notices.push((
+                            "fouine.boundary.arm_condition".into(),
+                            "Cannot resolve deployment condition for an ARM resource".into(),
+                        ));
                     }
-                    Some(Value::Bool(false)) => {}
-                    Some(_) => {
-                        if !facts
-                            .boundary_notices
-                            .iter()
-                            .any(|(code, _)| code == "fouine.boundary.arm_condition")
+                    false
+                }
+            };
+            if condition_ok {
+                match kind {
+                    "Microsoft.Storage/storageAccounts" => {
+                        if walk_ctx
+                            .attrs
+                            .get("allowBlobPublicAccess")
+                            .is_some_and(|v| v == "true")
                         {
-                            facts.boundary_notices.push((
-                                "fouine.boundary.arm_condition".into(),
-                                "Cannot resolve deployment condition for an ARM storage account"
-                                    .into(),
-                            ));
+                            walk_ctx
+                                .attrs
+                                .insert("public_blob_access_allowed".into(), "true".into());
+                        }
+                        if walk_ctx
+                            .attrs
+                            .get("minimumTlsVersion")
+                            .is_some_and(|v| !is_unresolved_arm_expr(v) && is_weak_azure_tls(v))
+                        {
+                            walk_ctx
+                                .attrs
+                                .insert("weak_minimum_tls_version".into(), "true".into());
                         }
                     }
+                    "Microsoft.Network/networkSecurityGroups" => {
+                        let open = props
+                            .get("securityRules")
+                            .and_then(Value::as_array)
+                            .is_some_and(|rules| {
+                                rules.iter().any(|rule| {
+                                    rule.get("properties").is_some_and(arm_nsg_rule_is_open)
+                                })
+                            });
+                        if open {
+                            walk_ctx.attrs.insert(
+                                "nsg_unrestricted_admin_or_all_ingress".into(),
+                                "true".into(),
+                            );
+                        }
+                    }
+                    "Microsoft.Network/networkSecurityGroups/securityRules" => {
+                        if arm_nsg_rule_is_open(props) {
+                            walk_ctx.attrs.insert(
+                                "nsg_unrestricted_admin_or_all_ingress".into(),
+                                "true".into(),
+                            );
+                        }
+                    }
+                    "Microsoft.Sql/servers"
+                        if walk_ctx.attrs.get("publicNetworkAccess").is_some_and(|v| {
+                            !is_unresolved_arm_expr(v) && v.eq_ignore_ascii_case("Enabled")
+                        }) =>
+                    {
+                        walk_ctx
+                            .attrs
+                            .insert("sql_public_network_enabled".into(), "true".into());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1035,9 +1233,55 @@ pub fn analyze_bicep_with_rules(
             }
             let end_line_1 = (end_idx + 1).min(lines.len().max(1));
             let span = line_byte_span(&line_starts, src.len(), start_line_1, end_line_1);
+            let kind = canonical_azure_kind(&bicep_type).to_string();
+            clear_azure_security_facts(&mut attrs);
+            match kind.as_str() {
+                "Microsoft.Storage/storageAccounts" => {
+                    if attrs
+                        .get("properties.allowBlobPublicAccess")
+                        .is_some_and(|v| v == "true")
+                    {
+                        attrs.insert("public_blob_access_allowed".into(), "true".into());
+                    }
+                    if attrs
+                        .get("properties.minimumTlsVersion")
+                        .is_some_and(|v| is_weak_azure_tls(v))
+                    {
+                        attrs.insert("weak_minimum_tls_version".into(), "true".into());
+                    }
+                }
+                "Microsoft.Network/networkSecurityGroups/securityRules" => {
+                    let access_allow = attrs
+                        .get("properties.access")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("Allow"));
+                    let inbound = attrs
+                        .get("properties.direction")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("Inbound"));
+                    let open_src = attrs
+                        .get("properties.sourceAddressPrefix")
+                        .is_some_and(|s| is_open_nsg_source(s));
+                    let sensitive_port = attrs
+                        .get("properties.destinationPortRange")
+                        .is_some_and(|s| is_sensitive_nsg_port(s));
+                    if access_allow && inbound && open_src && sensitive_port {
+                        attrs.insert(
+                            "nsg_unrestricted_admin_or_all_ingress".into(),
+                            "true".into(),
+                        );
+                    }
+                }
+                "Microsoft.Sql/servers"
+                    if attrs
+                        .get("properties.publicNetworkAccess")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("Enabled")) =>
+                {
+                    attrs.insert("sql_public_network_enabled".into(), "true".into());
+                }
+                _ => {}
+            }
             facts.resources.push(ResourceNode {
                 id: format!("bicep:{}:{sym_name}", path.as_str()),
-                kind: bicep_type,
+                kind,
                 name: sym_name,
                 namespace: None,
                 deployment_unit: path.parent().map(ToString::to_string),

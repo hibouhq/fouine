@@ -936,6 +936,28 @@ fn collect_leaf_tokens<'a>(tree: &'a Tree, src: &'a str) -> Vec<SrcToken<'a>> {
                                 },
                             });
                         }
+                    } else if kind == "identifier"
+                        && trimmed.len() > 1
+                        && trimmed.ends_with(['!', '?'])
+                        && trimmed[..trimmed.len() - 1]
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        let lead = txt.len() - txt.trim_start().len();
+                        let split = trimmed.len() - 1;
+                        let base = s + lead;
+                        out.push(SrcToken {
+                            text: &trimmed[..split],
+                            start: base,
+                            end: base + split,
+                            newline_before,
+                        });
+                        out.push(SrcToken {
+                            text: &trimmed[split..],
+                            start: base + split,
+                            end: base + trimmed.len(),
+                            newline_before: false,
+                        });
                     } else {
                         out.push(SrcToken {
                             text: trimmed,

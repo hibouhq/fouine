@@ -31,14 +31,19 @@ annotated verification fixtures.
    | `PHP` | `[php]` |
    | `CPP` | `[cpp]` / `[c]` |
    | `RB` | `[ruby]` |
+   | `SH` | Shell and embedded scripts (`[shell, dockerfile, kubernetes]`) |
    | `K8S` | `[kubernetes, helm]` |
    | `TF` | `[terraform]` |
+   | `CFN` | CloudFormation / SAM via `[terraform]` |
+   | `ARM` | Azure ARM / Bicep via `[terraform]` |
+   | `ANS` | Ansible playbooks & tasks via `[kubernetes]` |
+   | `OAS` | OpenAPI / Swagger schemas via `[kubernetes]` |
    | `DOCKER` | `[dockerfile]` *(plus future `docker_bake`, `docker_compose`)* |
    | `SEC` | `kind: SecretRulePack` |
    | `META` | Engine diagnostics (`H-META-001`) |
 
    **Reserved future domain codes** (do not reuse for other scopes; see [ADR-016 §1.2](../docs/adr/016-rule-identity-naming-spec-and-unified-suppressions.md)):
-   - **Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX`, `SH`, `PWSH`, `SQL`, `PLSQL`, `GROOVY`, `APEX`, `OBJC`, `VB`, `PERL`, `RLANG`, `ABAP`, `COBOL`, `SOL`, `LUA`, `ZIG`, `CLJ`, `FS`, `ERL`, `HS`, `OCAML`, `HTML`, `GQL`, `PROTO`, `GHA`, `GLCI`, `JENKINS`, `ANS`, `CFN`, `ARM`, `BICEP`, `NGINX`, `GEN`.
+   - **Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX`, `PWSH`, `SQL`, `PLSQL`, `GROOVY`, `APEX`, `OBJC`, `VB`, `PERL`, `RLANG`, `ABAP`, `COBOL`, `SOL`, `LUA`, `ZIG`, `CLJ`, `FS`, `ERL`, `HS`, `OCAML`, `HTML`, `GQL`, `PROTO`, `GHA`, `GLCI`, `JENKINS`, `BICEP`, `NGINX`, `GEN`.
    - **Hibou Platform:** `DEP`, `LIC`, `POSTURE`, `IMG`, `MAL`, `API`, `AI`.
 
 2. **Canonical `name` Slug & `message`:**

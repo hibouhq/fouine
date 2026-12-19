@@ -67,3 +67,19 @@ def test_cases(user_input, data, url, xml_path, app):
     jwt.decode(data, options={"verify_signature": False})
     # ok: H-PY-023
     jwt.decode(data, key="k", algorithms=["HS256"])
+
+    # ruleid: H-PY-024
+    mark_safe(user_input)
+    # ruleid: H-PY-024
+    safestring.mark_safe(user_input)
+    # ok: H-PY-024
+    mark_safe("<strong>static</strong>")
+    # ok: H-PY-024
+    safestring.mark_safe("<span>ok</span>")
+
+    # ruleid: H-PY-025
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True)
+    # ruleid: H-PY-025
+    app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"])
+    # ok: H-PY-025
+    app.add_middleware(CORSMiddleware, allow_origins=["https://app.example.invalid"], allow_credentials=True)

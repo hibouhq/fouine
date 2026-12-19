@@ -150,3 +150,23 @@ rules:
     metadata:
       cwe: CWE-345
     pattern: $W.postMessage($MSG, "*")
+  - id: H-TS-026
+    concern: security
+    name: express-cors-reflect-origin
+    languages: [ts]
+    severity: ERROR
+    message: Express CORS configuration reflects arbitrary request origins with credentials enabled (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern-either:
+      - pattern: "cors({ origin: true, credentials: true })"
+      - pattern: "cors({ credentials: true, origin: true })"
+  - id: H-TS-027
+    concern: security
+    name: nextjs-dangerously-allow-svg
+    languages: [ts]
+    severity: WARNING
+    message: Next.js image configuration enables dangerouslyAllowSVG without blocking script-bearing SVGs (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern: "dangerouslyAllowSVG: true"

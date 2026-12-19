@@ -144,3 +144,29 @@ rules:
     pattern-either:
       - pattern: jwt.decode(..., verify=False)
       - pattern: 'jwt.decode(..., options={"verify_signature": False})'
+  - id: H-PY-024
+    concern: security
+    name: django-mark-safe
+    languages: [python]
+    severity: WARNING
+    message: Django mark_safe() bypasses HTML auto-escaping; ensure dynamic values are escaped first (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern-either:
+      - patterns:
+          - pattern: mark_safe($X)
+          - pattern-not: mark_safe("...")
+      - patterns:
+          - pattern: safestring.mark_safe($X)
+          - pattern-not: safestring.mark_safe("...")
+  - id: H-PY-025
+    concern: security
+    name: fastapi-cors-wildcard-credentials
+    languages: [python]
+    severity: ERROR
+    message: FastAPI CORSMiddleware allows wildcard origins with credentials enabled (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern-either:
+      - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+      - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_credentials=True, ..., allow_origins=["*"], ...)

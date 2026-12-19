@@ -43,3 +43,59 @@ rules:
         - attr: ebs_encryption_disabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-CFN-004
+    concern: security
+    name: rds-publicly-accessible
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "CloudFormation RDS DBInstance enables public network accessibility. Disable PubliclyAccessible and restrict access via private subnets."
+    match:
+      kinds: [AWS::RDS::DBInstance]
+      where:
+        - attr: rds_publicly_accessible
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-005
+    concern: security
+    name: iam-wildcard-policy
+    languages: [terraform]
+    cwe: [CWE-269]
+    severity: ERROR
+    message: "CloudFormation IAM policy statement allows wildcard Action and Resource ('*'). Scope permissions to least privilege."
+    match:
+      kinds: [AWS::IAM::Policy, AWS::IAM::ManagedPolicy, AWS::IAM::Role]
+      where:
+        - attr: iam_wildcard_privilege
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-006
+    concern: security
+    name: rds-storage-unencrypted
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "CloudFormation RDS instance or cluster explicitly disables storage encryption at rest. Enable StorageEncrypted."
+    match:
+      kinds: [AWS::RDS::DBInstance, AWS::RDS::DBCluster]
+      where:
+        - attr: rds_storage_encryption_disabled
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-CFN-007
+    concern: security
+    name: sqs-encryption-disabled
+    languages: [terraform]
+    cwe: [CWE-311]
+    severity: WARNING
+    message: "CloudFormation SQS queue disables managed SSE without configuring a KMS key. Enable SqsManagedSseEnabled or set KmsMasterKeyId."
+    match:
+      kinds: [AWS::SQS::Queue]
+      where:
+        - attr: sqs_encryption_disabled
+          op: eq
+          value: "true"

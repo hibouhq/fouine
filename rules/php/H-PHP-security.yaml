@@ -62,3 +62,40 @@ rules:
     metadata:
       cwe: CWE-95
     pattern: eval($X)
+  - id: H-PHP-012
+    concern: security
+    name: laravel-raw-sql
+    languages: [php]
+    severity: WARNING
+    message: Laravel raw SQL helper with dynamic expression risks SQL injection; prefer bound parameters (CWE-89).
+    metadata:
+      cwe: CWE-89
+    pattern-either:
+      - patterns:
+          - pattern: DB::raw($SQL)
+          - pattern-not: DB::raw("...")
+          - pattern-not: DB::raw('...')
+      - patterns:
+          - pattern: $Q->whereRaw($SQL, ...)
+          - pattern-not: $Q->whereRaw("...", ...)
+          - pattern-not: $Q->whereRaw('...', ...)
+      - patterns:
+          - pattern: $Q->selectRaw($SQL, ...)
+          - pattern-not: $Q->selectRaw("...", ...)
+          - pattern-not: $Q->selectRaw('...', ...)
+      - patterns:
+          - pattern: $Q->orderByRaw($SQL, ...)
+          - pattern-not: $Q->orderByRaw("...", ...)
+          - pattern-not: $Q->orderByRaw('...', ...)
+  - id: H-PHP-013
+    concern: security
+    name: laravel-mass-assignment-unguard
+    languages: [php]
+    severity: ERROR
+    message: Disabling Eloquent mass-assignment guards exposes privileged model attributes to overwrites (CWE-915).
+    metadata:
+      cwe: CWE-915
+    pattern-either:
+      - pattern: Model::unguard()
+      - pattern: Eloquent::unguard()
+      - pattern: $M->forceFill($DATA)

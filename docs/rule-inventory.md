@@ -85,12 +85,24 @@ imported IDs against the same normalization used during import.
 | Fouine ID | Definition | Concern | Overlap |
 |---|---|---|---|
 | H-ANS-001 | [certificate-validation-disabled](../rules/iac/H-ANS-tls.yaml) | security | — |
+| H-ANS-002 | [shell-pipe-download](../rules/iac/H-ANS-tls.yaml) | security | — |
+| H-ANS-003 | [world-writable-mode](../rules/iac/H-ANS-tls.yaml) | security | — |
+| H-ANS-004 | [package-gpg-verification-disabled](../rules/iac/H-ANS-tls.yaml) | security | — |
 | H-ARM-001 | [storage-public-blob-access-allowed](../rules/iac/H-ARM-azure-storage.yaml) | security | — |
+| H-ARM-002 | [storage-weak-tls](../rules/iac/H-ARM-azure-storage.yaml) | security | — |
+| H-ARM-003 | [nsg-unrestricted-ingress](../rules/iac/H-ARM-azure-storage.yaml) | security | — |
+| H-ARM-004 | [sql-public-network-access](../rules/iac/H-ARM-azure-storage.yaml) | security | — |
 | H-CFN-001 | [public-s3-acl](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
 | H-CFN-002 | [unrestricted-ingress](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
 | H-CFN-003 | [ebs-encryption-disabled](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-004 | [rds-publicly-accessible](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-005 | [iam-wildcard-policy](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-006 | [rds-storage-unencrypted](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
+| H-CFN-007 | [sqs-encryption-disabled](../rules/iac/H-CFN-cloudformation.yaml) | security | — |
 | H-OAS-001 | [plaintext-http-operation](../rules/iac/H-OAS-api-security.yaml) | security | — |
 | H-OAS-002 | [anonymous-write-operation](../rules/iac/H-OAS-api-security.yaml) | security | — |
+| H-OAS-003 | [api-key-in-query](../rules/iac/H-OAS-api-security.yaml) | security | — |
+| H-OAS-004 | [unconstrained-server-variable](../rules/iac/H-OAS-api-security.yaml) | security | — |
 
 ## Code and diagnostics
 
@@ -120,6 +132,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-CS-011 | [xxe-dtd-processing-parse](../rules/csharp/H-CS-security.yaml) | security | — |
 | H-CS-012 | [process-use-shell-execute](../rules/csharp/H-CS-security.yaml) | security | — |
 | H-CS-013 | [weak-random](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-014 | [aspnet-cors-allow-any-origin](../rules/csharp/H-CS-security.yaml) | security | — |
+| H-CS-015 | [aspnet-raw-html](../rules/csharp/H-CS-security.yaml) | security | — |
 | H-GO-001 | [sql-injection](../rules/go/H-GO-taint.yaml) | security | — |
 | H-GO-002 | [command-injection](../rules/go/H-GO-taint.yaml) | security | — |
 | H-GO-003 | [path-traversal](../rules/go/H-GO-taint.yaml) | security | — |
@@ -172,6 +186,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-JAVA-027 | [gcm-static-iv](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-028 | [xxe-disallow-doctype-false](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-JAVA-029 | [runtime-exec-string](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-030 | [spring-security-ignoring-all](../rules/java/H-JAVA-security.yaml) | security | — |
+| H-JAVA-031 | [netty-insecure-trust-manager](../rules/java/H-JAVA-security.yaml) | security | — |
 | H-KT-001 | [sql-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-002 | [command-injection](../rules/kotlin/H-KT-taint.yaml) | security | — |
 | H-KT-003 | [path-traversal](../rules/kotlin/H-KT-taint.yaml) | security | — |
@@ -194,6 +210,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-PHP-009 | [weak-hash](../rules/php/H-PHP-security.yaml) | security | — |
 | H-PHP-010 | [extract-variable-overwrite](../rules/php/H-PHP-security.yaml) | security | — |
 | H-PHP-011 | [dynamic-eval](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-012 | [laravel-raw-sql](../rules/php/H-PHP-security.yaml) | security | — |
+| H-PHP-013 | [laravel-mass-assignment-unguard](../rules/php/H-PHP-security.yaml) | security | — |
 | H-PY-001 | [sql-injection](../rules/python/H-PY-taint.yaml) | security | — |
 | H-PY-002 | [command-injection](../rules/python/H-PY-taint.yaml) | security | — |
 | H-PY-003 | [path-traversal](../rules/python/H-PY-taint.yaml) | security | — |
@@ -217,6 +235,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-PY-021 | [ssl-unverified-context](../rules/python/H-PY-security.yaml) | security | — |
 | H-PY-022 | [weak-random](../rules/python/H-PY-security.yaml) | security | — |
 | H-PY-023 | [jwt-unverified](../rules/python/H-PY-security.yaml) | security | — |
+| H-PY-024 | [django-mark-safe](../rules/python/H-PY-security.yaml) | security | — |
+| H-PY-025 | [fastapi-cors-wildcard-credentials](../rules/python/H-PY-security.yaml) | security | — |
 | H-RB-001 | [code-injection](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-002 | [unsafe-yaml-load](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-003 | [marshal-unsafe-load](../rules/ruby/H-RB-security.yaml) | security | — |
@@ -224,6 +244,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-RB-005 | [tls-peer-verification-disabled](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-006 | [string-evaluation](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RB-007 | [weak-digest-api](../rules/ruby/H-RB-security.yaml) | security | — |
+| H-RB-008 | [rails-html-safe](../rules/ruby/H-RB-security.yaml) | security | — |
+| H-RB-009 | [rails-permit-all-parameters](../rules/ruby/H-RB-security.yaml) | security | — |
 | H-RUST-001 | [sql-injection](../rules/rust/H-RUST-taint.yaml) | security | — |
 | H-RUST-002 | [command-injection](../rules/rust/H-RUST-taint.yaml) | security | — |
 | H-RUST-003 | [path-traversal](../rules/rust/H-RUST-taint.yaml) | security | — |
@@ -279,6 +301,8 @@ The suppression diagnostic is engine health. Its authored security metadata does
 | H-TS-023 | [weak-random](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-024 | [vm-code-injection](../rules/ts/H-TS-security.yaml) | security | — |
 | H-TS-025 | [postmessage-wildcard-origin](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-026 | [express-cors-reflect-origin](../rules/ts/H-TS-security.yaml) | security | — |
+| H-TS-027 | [nextjs-dangerously-allow-svg](../rules/ts/H-TS-security.yaml) | security | — |
 
 ## Secret detectors
 

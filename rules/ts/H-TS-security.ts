@@ -69,5 +69,21 @@ export function testCases(code: string, tok: string, html: string) {
   // ok: H-TS-025
   window.postMessage(code, "https://example.com");
 
-  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r };
+  // ruleid: H-TS-026
+  cors({ origin: true, credentials: true });
+  // ruleid: H-TS-026
+  cors({ credentials: true, origin: true });
+  // ok: H-TS-026
+  cors({ origin: "https://app.example.invalid", credentials: true });
+
+  const nextImageBad = {
+    // ruleid: H-TS-027
+    dangerouslyAllowSVG: true,
+  };
+  const nextImageSafe = {
+    // ok: H-TS-027
+    dangerouslyAllowSVG: false,
+  };
+
+  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r, nextImageBad, nextImageSafe };
 }

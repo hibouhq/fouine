@@ -29,3 +29,31 @@ rules:
         - attr: operation_allows_anonymous_write
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-OAS-003
+    concern: security
+    name: api-key-in-query
+    languages: [kubernetes]
+    cwe: [CWE-598]
+    severity: WARNING
+    message: "OpenAPI security scheme passes an API key in the query string, exposing secrets to URL logs and proxies. Move it to a header."
+    match:
+      kinds: [OpenApiSpec]
+      where:
+        - attr: declares_query_api_key
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-OAS-004
+    concern: security
+    name: unconstrained-server-variable
+    languages: [kubernetes]
+    cwe: [CWE-918]
+    severity: WARNING
+    message: "OpenAPI server URL places an unconstrained template variable in the scheme or host without an enum allowlist."
+    match:
+      kinds: [OpenApiSpec]
+      where:
+        - attr: has_unconstrained_server_url
+          op: eq
+          value: "true"

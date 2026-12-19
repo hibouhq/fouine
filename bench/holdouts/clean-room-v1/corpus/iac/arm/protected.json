@@ -12,7 +12,36 @@
       },
       "kind": "StorageV2",
       "properties": {
-        "allowBlobPublicAccess": false
+        "allowBlobPublicAccess": false,
+        "minimumTlsVersion": "TLS1_2"
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "name": "safensg",
+      "apiVersion": "2023-05-01",
+      "location": "eastus",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "rdp",
+            "properties": {
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "10.0.0.0/8",
+              "destinationPortRange": "3389"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Sql/servers",
+      "name": "safesql",
+      "apiVersion": "2022-05-01-preview",
+      "location": "eastus",
+      "properties": {
+        "publicNetworkAccess": "Disabled"
       }
     }
   ]

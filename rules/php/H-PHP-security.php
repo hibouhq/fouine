@@ -50,4 +50,22 @@ function check_php($ch, $data, $arr, $code) {
     // ruleid: H-PHP-011
     eval($code);
 }
+
+function check_laravel($query, $model, $sql, $payload) {
+    // ruleid: H-PHP-012
+    DB::raw($sql);
+    // ruleid: H-PHP-012
+    $query->whereRaw($sql);
+    // ok: H-PHP-012
+    DB::raw('COUNT(*) AS total');
+    // ok: H-PHP-012
+    $query->whereRaw('status = ?', ['active']);
+
+    // ruleid: H-PHP-013
+    Model::unguard();
+    // ruleid: H-PHP-013
+    $model->forceFill($payload);
+    // ok: H-PHP-013
+    $model->fill($payload);
+}
 ?>

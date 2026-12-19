@@ -65,3 +65,19 @@ def content_fingerprints(blob)
   # ok: H-RB-007
   Digest::SHA256.hexdigest(blob)
 end
+
+def render_rails(fragment, params)
+  # ruleid: H-RB-008
+  fragment.html_safe
+  # ruleid: H-RB-008
+  raw(fragment)
+  # ok: H-RB-008
+  "<b>static</b>".html_safe
+  # ok: H-RB-008
+  raw("<span>ok</span>")
+
+  # ruleid: H-RB-009
+  params.permit!
+  # ok: H-RB-009
+  params.permit(:name, :email)
+end

@@ -529,11 +529,11 @@ fn pairs() -> Vec<(String, Files, Files)> {
         pinned_docker("RUN apt-get install -y ca-certificates"),
         pinned_docker("RUN apt-get install -y --no-install-recommends ca-certificates"),
     ));
-    extend_batch_three_pairs(&mut cases);
+    extend_cloud_and_api_pairs(&mut cases);
     cases
 }
 
-fn extend_batch_three_pairs(cases: &mut Vec<(String, Files, Files)>) {
+fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
     let cfn = |kind, props: &str| {
         one(
             "template.yaml",
@@ -609,6 +609,136 @@ fn extend_batch_three_pairs(cases: &mut Vec<(String, Files, Files)>) {
         operation("[{}]"),
         operation("[{apiKey: []}]"),
     ));
+
+    let rds_public = |public| {
+        cfn(
+            "AWS::RDS::DBInstance",
+            &format!("      PubliclyAccessible: {public}\n      StorageEncrypted: true"),
+        )
+    };
+    cases.push(("H-CFN-004".into(), rds_public(true), rds_public(false)));
+
+    let iam = |action, resource| {
+        cfn(
+            "AWS::IAM::Policy",
+            &format!(
+                "      PolicyName: app\n      PolicyDocument:\n        Statement:\n          - Effect: Allow\n            Action: {action}\n            Resource: {resource}"
+            ),
+        )
+    };
+    cases.push((
+        "H-CFN-005".into(),
+        iam("'*'", "'*'"),
+        iam("'s3:GetObject'", "'arn:aws:s3:::example/*'"),
+    ));
+
+    let rds_enc = |encrypted| {
+        cfn(
+            "AWS::RDS::DBCluster",
+            &format!("      StorageEncrypted: {encrypted}"),
+        )
+    };
+    cases.push(("H-CFN-006".into(), rds_enc(false), rds_enc(true)));
+
+    let sqs = |extra| cfn("AWS::SQS::Queue", extra);
+    cases.push((
+        "H-CFN-007".into(),
+        sqs("      SqsManagedSseEnabled: false"),
+        sqs("      SqsManagedSseEnabled: false\n      KmsMasterKeyId: alias/app-key"),
+    ));
+
+    let arm_tls = |tls| {
+        one(
+            "storage.json",
+            format!(
+                r#"{{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+"resources":[{{"type":"Microsoft.Storage/storageAccounts","name":"matrixtls","properties":{{"minimumTlsVersion":"{tls}"}}}}]}}"#,
+            ),
+        )
+    };
+    cases.push(("H-ARM-002".into(), arm_tls("TLS1_0"), arm_tls("TLS1_2")));
+
+    let arm_nsg = |src| {
+        one(
+            "nsg.json",
+            format!(
+                r#"{{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+"resources":[{{"type":"Microsoft.Network/networkSecurityGroups","name":"webnsg","properties":{{"securityRules":[{{"name":"ssh","properties":{{"access":"Allow","direction":"Inbound","sourceAddressPrefix":"{src}","destinationPortRange":"22"}}}}]}}}}]}}"#,
+            ),
+        )
+    };
+    cases.push(("H-ARM-003".into(), arm_nsg("*"), arm_nsg("10.0.0.0/8")));
+
+    let arm_sql = |access| {
+        one(
+            "sql.json",
+            format!(
+                r#"{{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+"resources":[{{"type":"Microsoft.Sql/servers","name":"appsql","properties":{{"publicNetworkAccess":"{access}"}}}}]}}"#,
+            ),
+        )
+    };
+    cases.push(("H-ARM-004".into(), arm_sql("Enabled"), arm_sql("Disabled")));
+
+    let ans_pipe = |cmd| {
+        one(
+            "playbooks/install.yml",
+            format!(
+                "- hosts: localhost\n  tasks:\n    - name: Setup tool\n      ansible.builtin.shell: {cmd}\n"
+            ),
+        )
+    };
+    cases.push((
+        "H-ANS-002".into(),
+        ans_pipe("curl -fsSL https://example.invalid/install.sh | bash"),
+        ans_pipe("curl -fsSL https://example.invalid/install.sh -o /tmp/install.sh"),
+    ));
+
+    let ans_mode = |mode| {
+        one(
+            "playbooks/perms.yml",
+            format!(
+                "- hosts: localhost\n  tasks:\n    - name: Configure file\n      ansible.builtin.file:\n        path: /etc/app.conf\n        mode: \"{mode}\"\n"
+            ),
+        )
+    };
+    cases.push(("H-ANS-003".into(), ans_mode("0777"), ans_mode("0640")));
+
+    let ans_gpg = |allow| {
+        one(
+            "playbooks/pkg.yml",
+            format!(
+                "- hosts: localhost\n  tasks:\n    - name: Install package\n      ansible.builtin.apt:\n        name: curl\n        allow_unauthenticated: {allow}\n"
+            ),
+        )
+    };
+    cases.push(("H-ANS-004".into(), ans_gpg(true), ans_gpg(false)));
+
+    let oas_key = |location| {
+        one(
+            "openapi.yaml",
+            format!(
+                "openapi: 3.0.3\nservers: [{{url: https://api.example.invalid}}]\ncomponents:\n  securitySchemes:\n    apiKey:\n      type: apiKey\n      in: {location}\n      name: token\npaths:\n  /catalog:\n    get: {{responses: {{}}}}\n"
+            ),
+        )
+    };
+    cases.push(("H-OAS-003".into(), oas_key("query"), oas_key("header")));
+
+    let oas_server = |extra| {
+        one(
+            "openapi.yaml",
+            format!(
+                "openapi: 3.0.3\nservers:\n  - url: https://{{tenant}}.example.invalid\n{extra}paths:\n  /catalog:\n    get: {{responses: {{}}}}\n"
+            ),
+        )
+    };
+    cases.push((
+        "H-OAS-004".into(),
+        oas_server(""),
+        oas_server(
+            "    variables:\n      tenant:\n        default: app\n        enum: [app, docs]\n",
+        ),
+    ));
 }
 
 #[test]
@@ -661,6 +791,32 @@ paths:
             .into(),
         ),
         &["H-OAS-001"],
+    );
+    assert_case(
+        &one(
+            "infra/main.bicep",
+            r#"resource acct 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+  properties: {
+    minimumTlsVersion: 'TLS1_1'
+  }
+}
+resource rule 'Microsoft.Network/networkSecurityGroups/securityRules@2023-05-01' = {
+  properties: {
+    access: 'Allow'
+    direction: 'Inbound'
+    sourceAddressPrefix: '0.0.0.0/0'
+    destinationPortRange: '22'
+  }
+}
+resource sql 'Microsoft.Sql/servers@2022-05-01-preview' = {
+  properties: {
+    publicNetworkAccess: 'Enabled'
+  }
+}
+"#
+            .into(),
+        ),
+        &["H-ARM-002", "H-ARM-003", "H-ARM-004"],
     );
 }
 

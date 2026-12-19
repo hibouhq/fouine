@@ -397,6 +397,172 @@ fn disables_ansible_cert_validation(task: &serde_json::Map<String, Value>) -> bo
     })
 }
 
+fn ansible_shell_pipes_remote_script(
+    task: &serde_json::Map<String, Value>,
+    defaults: &DetMap<String, (String, String)>,
+) -> bool {
+    for module in [
+        "shell",
+        "ansible.builtin.shell",
+        "ansible.legacy.shell",
+        "raw",
+        "ansible.builtin.raw",
+        "ansible.legacy.raw",
+    ] {
+        let Some(raw) = task
+            .get(module)
+            .and_then(|v| v.as_str().or_else(|| v.get("cmd").and_then(Value::as_str)))
+        else {
+            continue;
+        };
+        let mut prov = Vec::new();
+        let cmd = substitute_jinja_defaults(raw, defaults, &mut prov);
+        let mut stages = cmd.split('|');
+        let Some(first) = stages.next() else {
+            continue;
+        };
+        let mut prev_has_dl = command_mentions_downloader(first);
+        for next in stages {
+            if prev_has_dl && stage_starts_interpreter(next) {
+                return true;
+            }
+            prev_has_dl = command_mentions_downloader(next);
+        }
+    }
+    false
+}
+
+fn command_mentions_downloader(segment: &str) -> bool {
+    segment
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '(' | ')'))
+        .any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("wget")
+        })
+}
+
+fn stage_starts_interpreter(segment: &str) -> bool {
+    let mut parts = segment.split_whitespace();
+    let Some(mut first) = parts.next() else {
+        return false;
+    };
+    if first == "sudo" {
+        let Some(second) = parts.next() else {
+            return false;
+        };
+        first = second;
+    }
+    let base = first.rsplit('/').next().unwrap_or(first);
+    matches!(
+        base,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "python" | "python3"
+    )
+}
+
+fn mode_value_is_world_writable(val: &Value) -> bool {
+    match val {
+        Value::Number(n) => n.as_u64() == Some(0o777),
+        Value::String(s) => {
+            let t = s.trim();
+            matches!(t, "0777" | "777" | "0o777" | "0O777")
+                || t.split(',').any(|clause| {
+                    matches!(
+                        clause.trim(),
+                        "a+rwx"
+                            | "a=rwx"
+                            | "ugo+rwx"
+                            | "ugo=rwx"
+                            | "o+w"
+                            | "o=w"
+                            | "o+rw"
+                            | "o+rwx"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn ansible_sets_world_writable_mode(task: &serde_json::Map<String, Value>) -> bool {
+    let args_mode = task.get("args").and_then(|a| a.get("mode"));
+    for module in [
+        "file",
+        "copy",
+        "template",
+        "unarchive",
+        "get_url",
+        "assemble",
+        "lineinfile",
+    ] {
+        for key in [
+            module.to_string(),
+            format!("ansible.builtin.{module}"),
+            format!("ansible.legacy.{module}"),
+        ] {
+            let Some(val) = task.get(&key).filter(|v| v.is_object() || v.is_null()) else {
+                continue;
+            };
+            if let Some(mode) = val.get("mode").or(args_mode)
+                && mode_value_is_world_writable(mode)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn yaml_bool_false_or_zero(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => !*b,
+        Value::Number(n) => n.as_u64() == Some(0),
+        Value::String(s) => {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") || t == "0"
+        }
+        _ => false,
+    }
+}
+
+fn ansible_disables_pkg_signature_check(task: &serde_json::Map<String, Value>) -> bool {
+    for prefix in ["", "ansible.builtin.", "ansible.legacy."] {
+        let apt_key = format!("{prefix}apt");
+        if let Some(val) = task.get(&apt_key).filter(|v| v.is_object() || v.is_null()) {
+            let allow_unauth = val.get("allow_unauthenticated").or_else(|| {
+                task.get("args")
+                    .and_then(|a| a.get("allow_unauthenticated"))
+            });
+            let force = val
+                .get("force")
+                .or_else(|| task.get("args").and_then(|a| a.get("force")));
+            if allow_unauth.and_then(Value::as_bool) == Some(true)
+                || force.and_then(Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+        }
+        for pkg_mod in ["yum", "dnf", "yum_repository", "zypper"] {
+            let key = format!("{prefix}{pkg_mod}");
+            let Some(val) = task.get(&key).filter(|v| v.is_object() || v.is_null()) else {
+                continue;
+            };
+            let disable_gpg = val
+                .get("disable_gpg_check")
+                .or_else(|| task.get("args").and_then(|a| a.get("disable_gpg_check")));
+            if disable_gpg.and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+            let gpgcheck = val
+                .get("gpgcheck")
+                .or_else(|| task.get("args").and_then(|a| a.get("gpgcheck")));
+            if gpgcheck.is_some_and(yaml_bool_false_or_zero) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 type Spanned<T> = serde_saphyr::Spanned<T>;
 
 fn located_origin(
@@ -565,6 +731,18 @@ pub fn analyze_ansible(
         if certs_disabled {
             attrs.insert("certificate_validation_disabled".into(), "true".into());
         }
+        if ansible_shell_pipes_remote_script(obj, &defaults) {
+            attrs.insert("shell_pipes_remote_script".into(), "true".into());
+        }
+        if ansible_sets_world_writable_mode(obj) {
+            attrs.insert("world_writable_mode".into(), "true".into());
+        }
+        if ansible_disables_pkg_signature_check(obj) {
+            attrs.insert(
+                "package_signature_verification_disabled".into(),
+                "true".into(),
+            );
+        }
         let mut prov = Vec::new();
         if let Some(become_val) = obj.get("become") {
             let s = match become_val {
@@ -698,6 +876,88 @@ fn allows_anonymous_access(security: Option<&Value>) -> bool {
     }
 }
 
+fn openapi_declares_query_api_key(doc: &Value, is_swagger: bool) -> bool {
+    let schemes = if is_swagger {
+        doc.get("securityDefinitions")
+    } else {
+        doc.pointer("/components/securitySchemes")
+    };
+    schemes.and_then(Value::as_object).is_some_and(|map| {
+        map.values().any(|scheme| {
+            scheme
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("apiKey"))
+                && scheme
+                    .get("in")
+                    .and_then(Value::as_str)
+                    .is_some_and(|loc| loc.eq_ignore_ascii_case("query"))
+        })
+    })
+}
+
+fn server_url_has_unconstrained_var(server: &Value) -> bool {
+    let Some(url) = server.get("url").and_then(Value::as_str) else {
+        return false;
+    };
+    let trimmed = url.trim();
+    let authority_start = if trimmed.starts_with('{') {
+        trimmed
+    } else if let Some(idx) = trimmed.find("://") {
+        let after = &trimmed[idx + 3..];
+        if !after.starts_with('{') {
+            return false;
+        }
+        after
+    } else {
+        return false;
+    };
+    let Some(close) = authority_start.find('}') else {
+        return false;
+    };
+    let var_name = &authority_start[1..close];
+    if var_name.is_empty() {
+        return false;
+    }
+    let has_enum = server
+        .get("variables")
+        .and_then(|v| v.get(var_name))
+        .and_then(|spec| spec.get("enum"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    !has_enum
+}
+
+fn openapi_has_unconstrained_server_url(doc: &Value) -> bool {
+    let list_unconstrained = |val: Option<&Value>| {
+        val.and_then(Value::as_array)
+            .is_some_and(|servers| servers.iter().any(server_url_has_unconstrained_var))
+    };
+    if list_unconstrained(doc.get("servers")) {
+        return true;
+    }
+    if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
+        for methods_val in paths.values() {
+            let Some(methods) = methods_val.as_object() else {
+                continue;
+            };
+            if list_unconstrained(methods.get("servers")) {
+                return true;
+            }
+            for (method, op) in methods {
+                if matches!(
+                    method.to_ascii_lowercase().as_str(),
+                    "get" | "post" | "put" | "patch" | "delete" | "options" | "head"
+                ) && list_unconstrained(op.get("servers"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Analyzes OpenAPI 3.x / Swagger 2.0 documents for global security defaults,
 /// unauthenticated operations, and insecure HTTP server schemes.
 pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) -> UnitFacts {
@@ -759,6 +1019,23 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
         has_global_security.to_string(),
     );
     spec_attrs.insert("http_server_scheme".to_string(), server_scheme.clone());
+    if openapi_declares_query_api_key(&doc, is_swagger) {
+        spec_attrs.insert("declares_query_api_key".into(), "true".into());
+    }
+    if openapi_has_unconstrained_server_url(&doc) {
+        spec_attrs.insert("has_unconstrained_server_url".into(), "true".into());
+    }
+    let spec_needle = [
+        "securitySchemes",
+        "securityDefinitions",
+        "servers",
+        "paths",
+        "openapi",
+        "swagger",
+    ]
+    .into_iter()
+    .find(|needle| src.contains(needle))
+    .unwrap_or("openapi");
     facts.resources.push(ResourceNode {
         id: format!("openapi-spec:{}", path.as_str()),
         kind: "OpenApiSpec".to_string(),
@@ -769,7 +1046,7 @@ pub fn analyze_openapi_schema(path: &RepoPath, src: &str, limits: FuelLimits) ->
         attribute_origins: DetMap::new(),
         labels: DetMap::new(),
         edges: Vec::new(),
-        origin: Some(origin_for_needle(path, src, "paths")),
+        origin: Some(origin_for_needle(path, src, spec_needle)),
     });
 
     if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
