@@ -547,3 +547,64 @@ target "app" {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bake_bounds_apply_to_emitted_targets_and_saturated_matrices() {
+    let dimensions = (0..70)
+        .map(|i| (format!("d{i}"), serde_json::json!(["a", "b"])))
+        .collect::<serde_json::Map<_, _>>();
+    let src =
+        serde_json::json!({"target":{"a":{"tags":["x","x"]},"b":{"matrix":dimensions},"c":{}}});
+    let unit = analyze_docker_bake(
+        &rp("docker-bake.json"),
+        &src.to_string(),
+        &DetMap::new(),
+        FuelLimits {
+            max_iac_variants: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(unit.resources.len(), 1);
+    assert_eq!(unit.resources[0].attributes["tag_collision"], "false");
+    assert_eq!(unit.boundary_notices.len(), 1);
+    for malformed in [r#"target "broken" }"#, r#"target "open" {"#] {
+        let unit = analyze_docker_bake(
+            &rp("docker-bake.hcl"),
+            malformed,
+            &DetMap::new(),
+            FuelLimits::default(),
+        );
+        assert!(!unit.boundary_notices.is_empty());
+    }
+}
+
+#[test]
+fn bake_confines_dockerfiles_and_preserves_inline_target_aliases() {
+    let mut files = DetMap::new();
+    files.insert(rp("Dockerfile"), "FROM scratch".into());
+    let src = r#"target "app" {
+  contexts = { base = "target:builder" }
+  args = {
+    context = "unrelated"
+  }
+}
+target "escape" {
+  context = "../outside"
+}"#;
+    let unit = analyze_docker_bake(&rp("docker-bake.hcl"), src, &files, FuelLimits::default());
+    let app = &unit.resources[0];
+    assert_eq!(app.attributes["local_dockerfile_found"], "true");
+    assert!(
+        app.edges.iter().any(|edge| edge.target_name == "builder"
+            && edge.target_namespace.as_deref() == Some("base"))
+    );
+    assert!(unit.resources[1].edges.is_empty());
+    assert_eq!(unit.boundary_notices.len(), 1);
+    let compose = analyze_compose(
+        &rp("compose.yaml"),
+        "services:\n  app:\n    build: /external\n",
+        &files,
+        FuelLimits::default(),
+    );
+    assert_eq!(compose.boundary_notices.len(), 1);
+}

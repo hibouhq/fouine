@@ -725,6 +725,18 @@ fn push_signed_rpack_and_pull_with_policy_roundtrip_over_mock_oci() {
 
     let client = OciRulepackClient::new(None);
     let base = format!("http://{addr}");
+    for (version, fixture) in [
+        ("2.1.0", None),
+        ("2.1.0", Some(b"wrong".as_slice())),
+        ("2.1.1", Some(tests.as_slice())),
+    ] {
+        assert!(
+            client
+                .push_signed_rpack(&base, "acme/rules", version, &manifest, &rt, fixture)
+                .is_err()
+        );
+    }
+    assert!(requested.lock().unwrap().is_empty());
     let pushed_sha = client
         .push_signed_rpack(&base, "acme/rules", "2.1.0", &manifest, &rt, Some(&tests))
         .unwrap();

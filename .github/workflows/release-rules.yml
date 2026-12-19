@@ -48,23 +48,16 @@ jobs:
           cargo run --locked --release -p fouine-cli -- rules compile ./rules \
             --bundle-version "$VERSION" \
             -o "release-artifacts/fouine-default-${VERSION}.rpack"
+          # Bind the isolated fixtures to the runtime via keyless signed checksums.
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 \
+            --numeric-owner --zstd -cf "release-artifacts/fouine-tests-${VERSION}.tar.zst" rules
           cd release-artifacts
           sha256sum \
             "fouine-default-${VERSION}.rpack" \
             RULES_LICENSE \
             THIRD_PARTY_NOTICES.md \
             > SHA256SUMS
-
-      - name: Push SemVer OCI rulepack & :index to GHCR (`ADR-014 §4.1`)
-        env:
-          FOUINE_OCI_USER: ${{ github.actor }}
-          FOUINE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FOUINE_OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          VERSION="${GITHUB_REF_NAME#rules/v}"
-          cargo run --locked --release -p fouine-cli -- rules push \
-            "ghcr.io/${{ github.repository_owner }}/fouine-rules:${VERSION}" \
-            "release-artifacts/fouine-default-${VERSION}.rpack"
+          sha256sum "fouine-tests-${VERSION}.tar.zst" >> SHA256SUMS
 
       - parallel:
           - name: Attest SLSA Build Level 3 provenance
@@ -72,6 +65,7 @@ jobs:
             with:
               subject-path: |
                 release-artifacts/*.rpack
+                release-artifacts/*.tar.zst
                 release-artifacts/SHA256SUMS
 
           - name: Sign checksums with keyless Sigstore cosign
@@ -87,6 +81,33 @@ jobs:
                 fi
                 sleep $((attempt * 5))
               done
+
+      - name: Push SemVer OCI rulepack & :index to GHCR (`ADR-014 §4.1`)
+        if: github.repository_owner == 'hibouhq' || vars.FOUINE_SIGNED_RULEPACK_PUBLICATION != 'true'
+        env:
+          FOUINE_OCI_USER: ${{ github.actor }}
+          FOUINE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOUINE_OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#rules/v}"
+          target/release/fouine rules push \
+            "ghcr.io/${{ github.repository_owner }}/fouine-rules:${VERSION}" \
+            "release-artifacts/fouine-default-${VERSION}.rpack"
+
+      - name: Push signed runtime and isolated tests to GHCR
+        if: github.repository_owner != 'hibouhq' && vars.FOUINE_SIGNED_RULEPACK_PUBLICATION == 'true'
+        env:
+          FOUINE_OCI_USER: ${{ github.actor }}
+          FOUINE_OCI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOUINE_RPACK_SIGNING_KEY: ${{ secrets.FOUINE_RPACK_SIGNING_KEY }}
+          FOUINE_PUBLISHER: ${{ vars.FOUINE_RPACK_PUBLISHER }}
+          FOUINE_NAMESPACE: ${{ vars.FOUINE_RPACK_NAMESPACE }}
+          FOUINE_KEY_ID: ${{ vars.FOUINE_RPACK_KEY_ID }}
+          FOUINE_SNAPSHOT_EPOCH: ${{ vars.FOUINE_RPACK_SNAPSHOT_EPOCH }}
+          FOUINE_OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          FOUINE_OWNER: ${{ github.repository_owner }}
+        run: |
+          bash scripts/publish-signed-rulepack.sh
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5

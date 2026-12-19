@@ -477,7 +477,10 @@ impl CompiledRulePack {
             floor: &mut String,
         ) -> Result<(), RuleCompileError> {
             match clause {
-                RuleClause::PatternRegex(pat) => {
+                RuleClause::PatternRegex(pat) | RuleClause::PatternNotRegex(pat) => {
+                    if matches!(clause, RuleClause::PatternNotRegex(_)) {
+                        *floor = max_engine_version(floor, CST_ADVANCED_OPS_ENGINE_FLOOR);
+                    }
                     reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
                         code: DiagnosticCode::RuleUnsupportedOp,
                         source: rule_id.to_string(),
@@ -2796,6 +2799,13 @@ fn opengrep_path_pattern_matches(raw_pat: &str, rel_path: &str) -> bool {
 }
 
 fn compile_rule_clause(val: &serde_json::Value) -> Result<Option<RuleClause>, RuleCompileError> {
+    if val.get("pattern-not-regex").is_some() {
+        return Err(RuleCompileError {
+            code: DiagnosticCode::RuleUnsupportedOp,
+            source: "pattern-not-regex".into(),
+            message: "pattern-not-regex requires a sibling structural pattern in patterns".into(),
+        });
+    }
     let mut parts: Vec<RuleClause> = Vec::new();
 
     if let Some(p) = val.get("pattern").and_then(|v| v.as_str()) {
@@ -2926,6 +2936,29 @@ fn compile_rule_clause(val: &serde_json::Value) -> Result<Option<RuleClause>, Ru
     if let Some(seq) = val.get("patterns").and_then(|v| v.as_array()) {
         let mut out = Vec::new();
         for item in seq {
+            if let Some(value) = item.get("pattern-not-regex") {
+                let error = |message: String| RuleCompileError {
+                    code: DiagnosticCode::RuleUnsupportedOp,
+                    source: "pattern-not-regex".into(),
+                    message,
+                };
+                if !seq
+                    .iter()
+                    .any(|entry| entry.get("pattern").is_some_and(|p| p.is_string()))
+                    || item.as_object().is_none_or(|obj| obj.len() != 1)
+                {
+                    return Err(error(
+                        "expected a separate negative filter alongside pattern".into(),
+                    ));
+                }
+                let re = value
+                    .as_str()
+                    .ok_or_else(|| error("expected a regex string".into()))?;
+                reject_backtracking_regex(re).map_err(error)?;
+                regex::Regex::new(re).map_err(|e| error(e.to_string()))?;
+                out.push(RuleClause::PatternNotRegex(re.into()));
+                continue;
+            }
             if let Some(sub) = compile_rule_clause(item)? {
                 out.push(sub);
             }

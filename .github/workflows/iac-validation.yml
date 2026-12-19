@@ -17,5 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
+      - name: Test publication, rehearsal and comparison guardrails
+        run: python3 -B -m unittest scripts/test_publish_signed_rulepack.py scripts/test_rehearse_rulepack_compatibility.py scripts/bench/test_benchmark_guard.py
       - name: Validate built-in graph rules on original fixtures
         run: cargo test --locked -p fouine-arch-test --test iac_matrix --test rule_inventory -- --nocapture

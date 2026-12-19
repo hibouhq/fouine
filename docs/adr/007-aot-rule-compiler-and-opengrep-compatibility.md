@@ -5,6 +5,10 @@
 Proposed (2026-12-07; amended 2026-12-08 by [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md), 2026-12-11 by [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md), 2026-12-12 for cold-scan CST fast paths, deterministic DP memoization, and OpenGrep YAML parity). Refines [ADR-001](001-compositional-sast-and-iac-engine.md) §6
 and depends on [ADR-003](003-unified-facts-flow-ir-and-lowering.md).
 
+**Implementation status (2026-12-19)**
+
+Supported taint clauses lower to FlowIR models with a dynamic fallback. The CST matcher also supports `pattern-not-regex` alongside a direct `pattern` in a `patterns` list. It tests original matched source bytes, including whitespace. Standalone negative filters are rejected. See [regression cases](../../crates/fouine-arch-test/tests/extended_iac_and_java.rs).
+
 ## Context
 
 A SAST engine with zero rules finds zero bugs, while a SAST engine that interprets

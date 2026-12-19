@@ -7,6 +7,18 @@ Proposed (2026-12-08; amended 2026-12-11 by [ADR-016](016-rule-identity-naming-s
 [ADR-011](011-verification-fuzzing-and-soundness-proofs.md) Gate 1,
 and [ADR-013](013-licensing-supply-chain-and-roadmap.md) §2.
 
+**Implementation status (2026-12-19)**
+
+The release workflow signs checksums covering both the runtime and a separate zstd fixture archive. The optional Ed25519 publishing path is restricted to third-party owners. Native Sigstore verification in pull and upgrade remains open.
+
+The OCI client requires the token realm and upload endpoint to share the
+registry scheme, host and port. Deployments with a separate authentication
+host need a same-origin gateway or a future explicit trust mapping. Token
+requests and uploads reject HTTP redirects. A failed index read stops
+publication unless the registry explicitly reports a missing index. Publish
+one version at a time per repository because the index update is a
+read-modify-write operation.
+
 ## Context
 
 During the initial workspace implementation review (`M0`–`M5`), we uncovered two tightly

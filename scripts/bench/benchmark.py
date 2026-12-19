@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""
-Scanner-agnostic benchmark, parity, and FP/FN diagnosis harness for Fouine.
-
-Runs Fouine head-to-head against Opengrep, CodeQL, custom CLI scanners, or
-pre-generated baseline SARIF files on any parameterized local or remote Git
-codebase, discovering compatible rules on the fly without storing external rules.
-"""
+"""Measure cold and warm Fouine runs on an isolated source tree."""
 
 from __future__ import annotations
 
@@ -14,10 +8,8 @@ import concurrent.futures
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +19,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-SUPPORTED_OPENGREP_LANGS = {
+LANGUAGE_EXTENSIONS = {
     "go": {".go"},
     "java": {".java"},
     "python": {".py"},
@@ -42,7 +34,7 @@ SUPPORTED_OPENGREP_LANGS = {
     "ruby": {".rb"},
 }
 
-OPENGREP_LANG_ALIAS = {
+LANGUAGE_ALIASES = {
     "ts": "typescript",
     "js": "javascript",
     "cs": "csharp",
@@ -63,19 +55,15 @@ UNSUPPORTED_KEYS = {
     "join",
     "extract",
     "metavariable-type",
-    "pattern-not-regex",
     "r2c-internal-project-depends-on",
 }
 
-DEFAULT_OPENGREP_REPO = "https://github.com/opengrep/opengrep-rules.git"
 DEFAULT_STRIP_DIRS = ("vendor", "node_modules", ".git")
 TEST_STRIP_DIRS = {"test", "tests", "__tests__", "testdata", "integration-cli", "testFixtures"}
 TEST_FILENAME_RE = re.compile(
     r"(?:_test\.go$|(?:Test|Tests|TestCase)\.java$|^test_.*\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|_spec\.rb$)"
 )
 IGNORE_FILES = {".gitignore", ".semgrepignore", ".fouineignore"}
-COMPARE_CAPABLE_BASELINES = {"codeql", "opengrep"}
-TEST_FILE_RE = re.compile(r"(?:_test\.go$|(?:Test|Tests|TestCase)\.java$|[._-]test\.|/tests?/|/__tests__/|/testdata/)")
 
 
 # ---------------------------------------------------------------------------
@@ -222,14 +210,14 @@ def detect_languages(target_dir: Path) -> list[str]:
         if p.is_symlink() or not p.is_file():
             continue
         suf = p.suffix.lower()
-        for lang, exts in SUPPORTED_OPENGREP_LANGS.items():
+        for lang, exts in LANGUAGE_EXTENSIONS.items():
             if suf in exts:
                 counts[lang] += 1
     return [lang for lang, _ in counts.most_common() if counts[lang] > 0]
 
 
 def count_target_files_and_loc(target_dir: Path, langs: list[str]) -> dict[str, Any]:
-    exts = set().union(*(SUPPORTED_OPENGREP_LANGS[l] for l in langs if l in SUPPORTED_OPENGREP_LANGS))
+    exts = set().union(*(LANGUAGE_EXTENSIONS[l] for l in langs if l in LANGUAGE_EXTENSIONS))
     files = 0
     loc = 0
     total_files = 0
@@ -264,49 +252,6 @@ def resolve_fouine(explicit: str | None) -> tuple[str, Path | None]:
     if which:
         return which, script_repo if (script_repo / "Cargo.toml").is_file() else None
     raise FileNotFoundError("Could not find `fouine` binary. Build with `cargo build --release --bin fouine` or pass --fouine-bin.")
-
-
-def resolve_opengrep(explicit: str | None, work_dir: Path, auto_install: bool) -> str | None:
-    if explicit:
-        p = Path(explicit)
-        return str(p) if p.is_file() else None
-    for cand in (work_dir / "bin" / "opengrep", work_dir / "opengrep_linux_x86"):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    which = shutil.which("opengrep")
-    if which:
-        return which
-    if not auto_install:
-        return None
-
-    sysname = platform.system().lower()
-    machine = platform.machine().lower()
-    asset = None
-    if sysname == "linux" and machine in {"x86_64", "amd64"}:
-        asset = "opengrep_linux_x86"
-    elif sysname == "linux" and machine in {"aarch64", "arm64"}:
-        asset = "opengrep_linux_aarch64"
-    elif sysname == "darwin" and machine in {"arm64", "aarch64"}:
-        asset = "opengrep_osx_arm64"
-    elif sysname == "darwin" and machine in {"x86_64", "amd64"}:
-        asset = "opengrep_osx_x86"
-    if not asset:
-        raise RuntimeError(f"Unsupported platform for Opengrep download: {sysname}/{machine}")
-
-    bin_dir = work_dir / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    dest = bin_dir / "opengrep"
-    gh = shutil.which("gh")
-    if gh:
-        subprocess.run(
-            [gh, "release", "download", "-R", "opengrep/opengrep", "-p", asset, "-O", str(dest), "--clobber"],
-            check=True,
-        )
-    else:
-        url = f"https://github.com/opengrep/opengrep/releases/latest/download/{asset}"
-        subprocess.run(["curl", "-fsSL", "-o", str(dest), url], check=True)
-    dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return str(dest)
 
 
 def prepare_target(
@@ -370,7 +315,9 @@ def prepare_target(
             if sha.returncode == 0:
                 meta["commit"] = sha.stdout.strip()
 
-    src_sub = raw_root / subdir if subdir else raw_root
+    src_sub = (raw_root / (subdir or ".")).resolve()
+    if not src_sub.is_relative_to(raw_root) or work_dir.is_relative_to(src_sub):
+        raise ValueError("target must stay within the source root and exclude the scratch directory")
     if not src_sub.exists():
         raise FileNotFoundError(f"Subdir does not exist: {src_sub}")
 
@@ -434,10 +381,7 @@ def build_compatible_ruleset(
     langs: list[str],
     fouine_bin: str,
     fouine_repo: Path | None,
-    opengrep_bin: str | None,
-    opengrep_rules_dir: str | None,
     work_dir: Path,
-    need_opengrep_validation: bool,
 ) -> dict[str, Any]:
     if mode == "fouine-builtin":
         return {
@@ -451,21 +395,7 @@ def build_compatible_ruleset(
         }
 
     source_dirs: list[Path] = []
-    if mode == "opengrep-compatible":
-        if opengrep_rules_dir:
-            og_root = Path(opengrep_rules_dir).resolve()
-        else:
-            og_root = work_dir / "opengrep-rules"
-            if not (og_root / ".git").exists():
-                subprocess.run(
-                    ["git", "clone", "--depth", "1", "--single-branch", DEFAULT_OPENGREP_REPO, str(og_root)],
-                    check=True,
-                )
-        for lang in langs:
-            cand = og_root / lang
-            if cand.is_dir() and cand not in source_dirs:
-                source_dirs.append(cand)
-    elif mode == "fouine-compatible":
+    if mode == "fouine-compatible":
         if fouine_repo is None or not (fouine_repo / "rules").is_dir():
             raise FileNotFoundError("Could not locate `fouine/rules/` for --ruleset fouine-compatible.")
         for lang in langs:
@@ -473,11 +403,6 @@ def build_compatible_ruleset(
                 cand = fouine_repo / "rules" / dname
                 if cand.is_dir() and cand not in source_dirs:
                     source_dirs.append(cand)
-    elif mode.startswith("custom:"):
-        cand = Path(mode[len("custom:"):]).resolve()
-        if not cand.exists():
-            raise FileNotFoundError(f"Custom rule path does not exist: {cand}")
-        source_dirs.append(cand)
     else:
         raise ValueError(f"Unsupported ruleset mode: {mode}")
 
@@ -569,40 +494,6 @@ def build_compatible_ruleset(
     if not written_files:
         raise RuntimeError(f"Zero compatible rules compiled for mode={mode}, langs={langs}. Exclusions: {dict(excluded)}")
 
-    if need_opengrep_validation and opengrep_bin:
-        batch_og = subprocess.run(
-            [opengrep_bin, "scan", "--validate", "--config", str(out_dir)],
-            capture_output=True,
-            text=True,
-        )
-        if batch_og.returncode != 0:
-            def _validate_og(item: tuple[str, Path]) -> tuple[str, Path, str | None]:
-                rid, path = item
-                og_check = subprocess.run(
-                    [opengrep_bin, "scan", "--validate", "--config", str(path)],
-                    capture_output=True,
-                    text=True,
-                )
-                if og_check.returncode != 0:
-                    err = og_check.stderr + "\n" + og_check.stdout
-                    return (rid, path, "opengrep:severity-note" if "Bad severity: NOTE" in err else "opengrep:validate-failed")
-                return (rid, path, None)
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                val_results = list(pool.map(_validate_og, written_files))
-
-            kept_files: list[tuple[str, Path]] = []
-            for rid, path, og_err in val_results:
-                if og_err is not None:
-                    excluded[og_err] += 1
-                    path.unlink(missing_ok=True)
-                else:
-                    kept_files.append((rid, path))
-            written_files = kept_files
-            if not written_files:
-                raise RuntimeError(f"Zero rules passed Opengrep validation for mode={mode}, langs={langs}. Exclusions: {dict(excluded)}")
-            subprocess.run([opengrep_bin, "scan", "--validate", "--config", str(out_dir)], check=True, capture_output=True, text=True)
-
     accepted_ids = [rid for rid, _ in written_files]
     subprocess.run(
         [fouine_bin, "rules", "compile", "--namespace", "custom", str(out_dir), "-o", str(rpack_path)],
@@ -639,20 +530,21 @@ def normalize_path(uri: str, target_dir: Path) -> str:
     for prefix in (str(target_dir).rstrip("/") + "/", target_dir.name + "/"):
         if s.startswith(prefix):
             s = s[len(prefix):]
-    return s.lstrip("./")
+    return s.removeprefix("./")
 
 
 def parse_sarif(sarif_path: Path, target_dir: Path, known_ids: set[str]) -> list[dict[str, Any]]:
-    if not sarif_path.is_file():
-        return []
-    try:
-        doc = json.loads(sarif_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+    if not isinstance(doc.get("runs"), list) or not doc["runs"]:
+        raise ValueError(f"missing SARIF runs in {sarif_path}")
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
-    for run in doc.get("runs", []):
-        for res in run.get("results", []):
+    for run in doc["runs"]:
+        if not isinstance(run.get("results"), list) or any(
+            inv.get("executionSuccessful") is False for inv in run.get("invocations", [])
+        ):
+            raise ValueError(f"incomplete SARIF run in {sarif_path}")
+        for res in run["results"]:
             rid = normalize_rule_id(str(res.get("ruleId") or ""), known_ids)
             locs = res.get("locations") or []
             if locs:
@@ -666,36 +558,9 @@ def parse_sarif(sarif_path: Path, target_dir: Path, known_ids: set[str]) -> list
             if key in seen:
                 continue
             seen.add(key)
-            msg = str(((res.get("message") or {}).get("text")) or "").splitlines()[0][:140]
+            msg = str(((res.get("message") or {}).get("text")) or "").partition("\n")[0][:140]
             rows.append({"key": key, "path": rel, "line": line, "rule_id": rid, "message": msg})
     return rows
-
-
-def diff_findings(fouine_rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    f_map = {r["key"]: r for r in fouine_rows}
-    b_map = {r["key"]: r for r in baseline_rows}
-    f_keys = set(f_map)
-    b_keys = set(b_map)
-    overlap = f_keys & b_keys
-    fouine_only = [f_map[k] for k in sorted(f_keys - b_keys)]
-    baseline_only = [b_map[k] for k in sorted(b_keys - f_keys)]
-    test_only = sum(1 for r in fouine_only if TEST_FILE_RE.search(r["path"]))
-    return {
-        "fouine_count": len(fouine_rows),
-        "baseline_count": len(baseline_rows),
-        "exact_overlap": len(overlap),
-        "fouine_only_count": len(fouine_only),
-        "fouine_only_in_test_files": test_only,
-        "baseline_only_count": len(baseline_only),
-        "fouine_only_by_rule": Counter(r["rule_id"] for r in fouine_only).most_common(12),
-        "baseline_only_by_rule": Counter(r["rule_id"] for r in baseline_only).most_common(12),
-        "fouine_only_samples": [
-            {k: v for k, v in r.items() if k != "key"} for r in fouine_only[:10]
-        ],
-        "baseline_only_samples": [
-            {k: v for k, v in r.items() if k != "key"} for r in baseline_only[:10]
-        ],
-    }
 
 
 def score_truth(rows: list[dict[str, Any]], truth_path: Path) -> dict[str, Any]:
@@ -722,135 +587,70 @@ def score_truth(rows: list[dict[str, Any]], truth_path: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# CodeQL helper
-# ---------------------------------------------------------------------------
-
-def run_codeql(
-    codeql_bin: str,
-    target_dir: Path,
-    langs: list[str],
-    suite: str,
-    jobs: str,
-    out_dir: Path,
-    log_dir: Path,
-    timeout_s: int,
-) -> dict[str, Any]:
-    lang_map = {
-        "go": "go",
-        "java": "java",
-        "kotlin": "java",
-        "python": "python",
-        "typescript": "javascript",
-        "javascript": "javascript",
-        "csharp": "csharp",
-        "cpp": "cpp",
-        "ruby": "ruby",
-        "rust": "rust",
-    }
-    ql_langs = []
-    for l in langs:
-        ql = lang_map.get(l)
-        if ql and ql not in ql_langs:
-            ql_langs.append(ql)
-    if not ql_langs:
-        raise RuntimeError(f"No CodeQL languages mapped from {langs}")
-    if len(ql_langs) > 1:
-        raise RuntimeError(f"CodeQL benchmark currently expects a single CodeQL language family (got {ql_langs}); pass --languages explicitly.")
-    ql_lang = ql_langs[0]
-
-    db_dir = out_dir / "codeql-db"
-    shutil.rmtree(db_dir, ignore_errors=True)
-    create_res = run_timed(
-        [
-            codeql_bin,
-            "database",
-            "create",
-            str(db_dir),
-            f"--language={ql_lang}",
-            f"--source-root={target_dir}",
-            "--build-mode=none",
-            f"--threads={jobs}",
-        ],
-        log_dir,
-        "codeql-db-create",
-        timeout_s,
-    )
-    sarif_out = out_dir / "codeql.sarif"
-    query_pack = f"codeql/{ql_lang}-queries:codeql-suites/{ql_lang}-{suite}.qls"
-    analyze_res = run_timed(
-        [
-            codeql_bin,
-            "database",
-            "analyze",
-            str(db_dir),
-            query_pack,
-            "--format=sarif-latest",
-            f"--output={sarif_out}",
-            f"--threads={jobs}",
-        ],
-        log_dir,
-        "codeql-analyze",
-        timeout_s,
-    )
-    return {
-        "db_create": create_res,
-        "analyze": analyze_res,
-        "elapsed_ms": round(create_res["elapsed_ms"] + analyze_res["elapsed_ms"], 1),
-        "peak_rss_mb": max(create_res["peak_rss_mb"], analyze_res["peak_rss_mb"]),
-        "sarif_path": str(sarif_out),
-        "exit_code": analyze_res["exit_code"] if create_res["exit_code"] == 0 else create_res["exit_code"],
-    }
-
-
-# ---------------------------------------------------------------------------
-# Main CLI workflow
+# Command line
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Scanner-agnostic Fouine benchmark & FP/FN parity harness.")
+    p = argparse.ArgumentParser(description="Benchmark first-party Fouine rules.")
     p.add_argument("--target", required=True, help="Local codebase path or Git URL to benchmark.")
     p.add_argument("--ref", help="Optional branch, tag, or commit when --target is a Git URL.")
     p.add_argument("--subdir", help="Optional relative subdirectory inside target.")
     p.add_argument("--languages", default="auto", help="Comma-separated languages (go,java,python,typescript,...) or 'auto'.")
-    p.add_argument("--ruleset", default="opengrep-compatible", help="'opengrep-compatible', 'fouine-compatible', 'fouine-builtin', or 'custom:<dir>'.")
-    p.add_argument("--scanners", default="fouine,opengrep", help="Comma-separated scanners to run: fouine,opengrep,codeql.")
-    p.add_argument("--custom-scanner", action="append", default=[], help="Extra scanner '<name>=<command>' supporting {target},{rules_dir},{sarif_out},{jobs},{scratch}.")
-    p.add_argument("--baseline-sarif", action="append", default=[], help="Compare against existing SARIF '<kind>=<path>' (e.g. codeql=/tmp/ql.sarif).")
+    p.add_argument("--ruleset", default="fouine-builtin", help="First-party rules: 'fouine-compatible' or 'fouine-builtin'.")
+    p.add_argument("--scanners", default="fouine", help="Scanner to run: fouine.")
+    p.add_argument("--custom-scanner", action="append", default=[], help=argparse.SUPPRESS)
+    p.add_argument("--baseline-sarif", action="append", default=[], help=argparse.SUPPRESS)
     p.add_argument("--fouine-bin", help="Path to fouine binary (defaults to release build or PATH).")
-    p.add_argument("--opengrep-bin", help="Path to opengrep binary.")
-    p.add_argument("--auto-install-opengrep", action="store_true", help="Download latest Opengrep release binary into --work-dir if not installed.")
-    p.add_argument("--opengrep-rules-dir", help="Reuse an existing local clone of opengrep-rules.")
-    p.add_argument("--codeql-bin", help="Path to codeql CLI binary.")
-    p.add_argument("--codeql-suite", default="security-extended", help="CodeQL suite suffix (default: security-extended).")
+    p.add_argument("--opengrep-bin", help=argparse.SUPPRESS)
+    p.add_argument("--auto-install-opengrep", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--opengrep-rules-dir", help=argparse.SUPPRESS)
+    p.add_argument("--codeql-bin", help=argparse.SUPPRESS)
+    p.add_argument("--codeql-suite", help=argparse.SUPPRESS)
     p.add_argument("--jobs", "-j", type=int, default=(os.cpu_count() or 8), help="Parallel worker count for all scanners.")
     p.add_argument("--timeout", type=int, default=300, help="Per-scanner execution timeout in seconds.")
     p.add_argument("--strip-dirs", default=",".join(DEFAULT_STRIP_DIRS), help="Comma-separated directory names stripped from the isolated target.")
-    p.add_argument("--include-tests", action="store_true", help="Keep test directories and test files even when benchmarking against Opengrep.")
+    p.add_argument("--include-tests", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--keep-ignore-files", action="store_true", help="Keep .gitignore/.semgrepignore/.fouineignore in isolated target.")
     p.add_argument("--keep-target", action="store_true", help="Keep the isolated target copy in --work-dir after benchmarking.")
     p.add_argument("--truth", help="Optional JSON manifest with true_positives / false_positives for Precision/Recall scoring.")
-    p.add_argument("--work-dir", default="/tmp/fouine-bench", help="Scratch dir for cloned rules, binaries, and isolated targets.")
+    p.add_argument("--work-dir", default="/tmp/fouine-bench", help="Parent directory for per-run scratch files.")
     p.add_argument("--out-dir", default=".bench-out", help="Output directory for report.md, report.json, SARIFs, and logs.")
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    work_dir = Path(args.work_dir).resolve()
+    scanners = [s.strip().lower() for s in args.scanners.split(",") if s.strip()]
+    # This older harness does not implement ComparisonApprovalRecord. Refuse
+    # external comparisons and rule imports before creating files or running
+    # anything; otherwise aliases/custom commands could bypass the review gate.
+    if (args.ruleset not in {"fouine-builtin", "fouine-compatible"}
+            or scanners != ["fouine"] or args.custom_scanner or args.baseline_sarif
+            or args.auto_install_opengrep or args.opengrep_rules_dir or args.opengrep_bin
+            or args.codeql_bin or args.codeql_suite):
+        raise ValueError("external scanners and rule imports are disabled in this harness until comparison approval is enforced")
+    if args.jobs < 1 or args.timeout < 1:
+        raise ValueError("jobs and timeout must be positive")
+    if args.languages != "auto" and not re.fullmatch(r"[a-zA-Z0-9+#_-]+(,[a-zA-Z0-9+#_-]+)*", args.languages):
+        raise ValueError("invalid language list")
+    scratch = Path(args.work_dir).resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    if args.keep_target:
+        work = tempfile.mkdtemp(dir=scratch)
+        print(f"Keeping scratch directory {work}", file=sys.stderr)
+        return benchmark(args, Path(work))
+    with tempfile.TemporaryDirectory(dir=scratch) as work:
+        return benchmark(args, Path(work))
+
+
+def benchmark(args: argparse.Namespace, work_dir: Path) -> int:
     out_dir = Path(args.out_dir).resolve()
     log_dir = out_dir / "logs"
-    work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     fouine_bin, fouine_repo = resolve_fouine(args.fouine_bin)
-    scanners = [s.strip().lower() for s in args.scanners.split(",") if s.strip()]
-    need_og = ("opengrep" in scanners) or (args.ruleset == "opengrep-compatible")
-    opengrep_bin = resolve_opengrep(args.opengrep_bin, work_dir, args.auto_install_opengrep) if need_og else None
-    if "opengrep" in scanners and not opengrep_bin:
-        raise FileNotFoundError("Opengrep binary not found. Pass --opengrep-bin or --auto-install-opengrep.")
-
     strip_dirs = [d.strip() for d in args.strip_dirs.split(",") if d.strip()]
-    exclude_tests = (("opengrep" in scanners) or any(s.startswith("opengrep=") for s in args.baseline_sarif)) and (not args.include_tests)
+    exclude_tests = False
     target_dir, target_meta, cleanup_target = prepare_target(
         args.target,
         args.ref,
@@ -866,7 +666,7 @@ def main() -> int:
         if args.languages == "auto":
             langs = detect_languages(target_dir)
         else:
-            langs = [OPENGREP_LANG_ALIAS.get(l.strip().lower(), l.strip().lower()) for l in args.languages.split(",") if l.strip()]
+            langs = [LANGUAGE_ALIASES.get(l.strip().lower(), l.strip().lower()) for l in args.languages.split(",") if l.strip()]
         target_stats = count_target_files_and_loc(target_dir, langs)
 
         ruleset = build_compatible_ruleset(
@@ -874,141 +674,34 @@ def main() -> int:
             langs,
             fouine_bin,
             fouine_repo,
-            opengrep_bin,
-            args.opengrep_rules_dir,
             work_dir,
-            need_opengrep_validation=("opengrep" in scanners),
         )
 
         jobs = str(args.jobs)
-        runs: list[dict[str, Any]] = []
-        sarifs: dict[str, Path] = {}
-
-        if "fouine" in scanners:
-            f_cold_sarif = out_dir / "fouine-cold.sarif"
-            f_warm_sarif = out_dir / "fouine-warm.sarif"
-            f_cache = work_dir / "cache-fouine"
-            shutil.rmtree(f_cache, ignore_errors=True)
-            f_cache.mkdir(parents=True, exist_ok=True)
-            rule_flags = ["--no-default-rules", "--rpack", ruleset["rpack_path"]] if ruleset["rpack_path"] else []
-
-            cold = run_timed(
-                [fouine_bin, "scan", *rule_flags, "--no-repo-rules", "--no-repo-ignore", "--no-cache", "-j", jobs, "--sarif-output", str(f_cold_sarif), str(target_dir)],
-                log_dir,
-                "fouine-cold",
-                args.timeout,
-            )
-            runs.append({"scanner": "fouine (cold)", **cold, "sarif_path": str(f_cold_sarif)})
-            if not cold["timed_out"] and cold["exit_code"] == 0:
-                _ = run_timed(
-                    [fouine_bin, "scan", *rule_flags, "--no-repo-rules", "--no-repo-ignore", "--cache-dir", str(f_cache), "-j", jobs, "--sarif-output", str(f_warm_sarif), str(target_dir)],
-                    log_dir,
-                    "fouine-warmup",
-                    args.timeout,
-                )
-                warm = run_timed(
-                    [fouine_bin, "scan", *rule_flags, "--no-repo-rules", "--no-repo-ignore", "--cache-dir", str(f_cache), "-j", jobs, "--sarif-output", str(f_warm_sarif), str(target_dir)],
-                    log_dir,
-                    "fouine-warm",
-                    args.timeout,
-                )
-                runs.append({"scanner": "fouine (warm CAS)", **warm, "sarif_path": str(f_warm_sarif)})
-            else:
-                runs.append({"scanner": "fouine (warm CAS)", "elapsed_ms": "skipped", "peak_rss_mb": "—", "exit_code": cold["exit_code"], "timed_out": cold["timed_out"], "sarif_path": ""})
-            sarifs["fouine"] = f_cold_sarif
-
-        if "opengrep" in scanners and opengrep_bin:
-            if not ruleset["rules_dir"]:
-                raise RuntimeError("Opengrep requires --ruleset opengrep-compatible, fouine-compatible, or custom:<dir>.")
-            og1_sarif = out_dir / "opengrep-run1.sarif"
-            og2_sarif = out_dir / "opengrep-run2.sarif"
-            og1 = run_timed(
-                [opengrep_bin, "scan", "--config", ruleset["rules_dir"], "--sarif", f"--sarif-output={og1_sarif}", "--no-git-ignore", "-j", jobs, str(target_dir)],
-                log_dir,
-                "opengrep-run1",
-                args.timeout,
-            )
-            runs.append({"scanner": "opengrep (run 1)", **og1, "sarif_path": str(og1_sarif)})
-            if og1["timed_out"]:
-                runs.append({"scanner": "opengrep (run 2)", "elapsed_ms": "skipped (timeout)", "peak_rss_mb": "—", "exit_code": og1["exit_code"], "timed_out": True, "sarif_path": ""})
-            else:
-                og2 = run_timed(
-                    [opengrep_bin, "scan", "--config", ruleset["rules_dir"], "--sarif", f"--sarif-output={og2_sarif}", "--no-git-ignore", "-j", jobs, str(target_dir)],
-                    log_dir,
-                    "opengrep-run2",
-                    args.timeout,
-                )
-                runs.append({"scanner": "opengrep (run 2)", **og2, "sarif_path": str(og2_sarif)})
-            sarifs["opengrep"] = og1_sarif
-
-        if "codeql" in scanners:
-            ql_bin = args.codeql_bin or shutil.which("codeql")
-            if not ql_bin:
-                raise FileNotFoundError("CodeQL CLI not found. Install CodeQL CLI or pass --codeql-bin / --baseline-sarif codeql=...")
-            ql = run_codeql(ql_bin, target_dir, langs, args.codeql_suite, jobs, out_dir, log_dir, args.timeout)
-            sarifs["codeql"] = Path(ql["sarif_path"])
-            runs.append({"scanner": f"codeql ({args.codeql_suite})", "elapsed_ms": ql["elapsed_ms"], "peak_rss_mb": ql["peak_rss_mb"], "exit_code": ql["exit_code"], "timed_out": False, "sarif_path": ql["sarif_path"]})
-
-        for spec in args.custom_scanner:
-            name, tmpl = spec.split("=", 1)
-            sarif_out = out_dir / f"custom-{name}.sarif"
-            scratch = work_dir / f"scratch-{name}"
-            scratch.mkdir(parents=True, exist_ok=True)
-            cmd_str = (
-                tmpl.replace("{target}", str(target_dir))
-                .replace("{rules_dir}", str(ruleset["rules_dir"] or ""))
-                .replace("{sarif_out}", str(sarif_out))
-                .replace("{jobs}", jobs)
-                .replace("{scratch}", str(scratch))
-            )
-            res = run_timed(["sh", "-c", cmd_str], log_dir, f"custom-{name}", args.timeout)
-            sarifs[name] = sarif_out
-            runs.append({"scanner": name, **res, "sarif_path": str(sarif_out)})
-
-        for spec in args.baseline_sarif:
-            kind, spath = spec.split("=", 1)
-            sarifs[kind] = Path(spath).resolve()
-
-        parsed_rows = {k: parse_sarif(p, target_dir, ruleset["accepted_ids"]) for k, p in sarifs.items()}
-        for r in runs:
-            key = "fouine" if r["scanner"].startswith("fouine") else "opengrep" if r["scanner"].startswith("opengrep") else "codeql" if r["scanner"].startswith("codeql") else r["scanner"]
-            if isinstance(r.get("elapsed_ms"), str) or r.get("timed_out"):
-                r["findings"] = len(parsed_rows.get(key, [])) if parsed_rows.get(key) and r["scanner"] != "opengrep (run 2)" else "—"
-            else:
-                r["findings"] = len(parsed_rows.get(key, []))
-
-        diffs: dict[str, Any] = {}
-        compare_reports: dict[str, Any] = {}
-        if "fouine" in parsed_rows:
-            for base_kind, base_rows in parsed_rows.items():
-                if base_kind == "fouine":
-                    continue
-                diffs[base_kind] = diff_findings(parsed_rows["fouine"], base_rows)
-                if base_kind in COMPARE_CAPABLE_BASELINES:
-                    cmp_dir = out_dir / f"compare-{base_kind}"
-                    cmp_dir.mkdir(parents=True, exist_ok=True)
-                    subprocess.run(
-                        [
-                            fouine_bin,
-                            "bench",
-                            "compare",
-                            "--candidate",
-                            str(sarifs["fouine"]),
-                            "--baseline",
-                            f"{base_kind}={sarifs[base_kind]}",
-                            "--source-root",
-                            str(target_dir),
-                            "--out-dir",
-                            str(cmp_dir),
-                        ],
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                    )
-                    json_rep = cmp_dir / "report.json"
-                    if json_rep.is_file():
-                        compare_reports[base_kind] = json.loads(json_rep.read_text(encoding="utf-8"))
-
+        runs = []
+        f_cache = work_dir / "cache-fouine"
+        flags = ["--no-default-rules", "--rpack", ruleset["rpack_path"]] if ruleset["rpack_path"] else []
+        common = [fouine_bin, "scan", *flags, "--no-repo-rules", "--no-repo-ignore", "-j", jobs]
+        for phase in ("cold", "warmup", "warm"):
+            # Never reuse a previous run's output on failure.
+            output = work_dir / f"fouine-{phase}.sarif"
+            cache = ["--no-cache"] if phase == "cold" else ["--cache-dir", str(f_cache)]
+            metrics = run_timed([*common, *cache, "--sarif-output", str(output), str(target_dir)],
+                                log_dir, f"fouine-{phase}", args.timeout)
+            if metrics["timed_out"] or metrics["exit_code"] != 0:
+                raise RuntimeError(f"{phase} scan failed, see {metrics['stderr_log']}")
+            if phase == "warmup":
+                continue
+            rows = parse_sarif(output, target_dir, ruleset["accepted_ids"])
+            if phase == "cold":
+                cold_rows = rows
+            elif {row["key"] for row in rows} != {row["key"] for row in cold_rows}:
+                raise RuntimeError("cold and warm findings differ")
+            saved = out_dir / output.name
+            shutil.copyfile(output, saved)
+            runs.append({"scanner": f"fouine ({phase})", **metrics, "findings": len(rows),
+                         "sarif_path": str(saved)})
+        parsed_rows = {"fouine": cold_rows}
         truth_scores: dict[str, Any] = {}
         if args.truth:
             tpath = Path(args.truth).resolve()
@@ -1019,14 +712,14 @@ def main() -> int:
             "ruleset": {k: v for k, v in ruleset.items() if k != "accepted_ids"},
             "jobs": args.jobs,
             "runs": runs,
-            "parity_diffs": diffs,
-            "compare_reports": compare_reports,
+            "parity_diffs": {},
+            "compare_reports": {},
             "truth_scores": truth_scores,
         }
         (out_dir / "report.json").write_text(json.dumps(summary_obj, indent=2), encoding="utf-8")
 
         md = [
-            "# Fouine Scanner-Agnostic Benchmark & Parity Report",
+            "# Fouine cold and warm benchmark",
             "",
             f"- **Target:** `{target_meta['source']}`" + (f" (`{target_meta['commit'][:12]}`)" if target_meta.get("commit") else ""),
             f"- **Analyzed files:** `{target_stats['code_files']:,}` code files (`{target_stats['code_loc']:,}` LOC) · Languages: `{', '.join(langs)}` · Scope: `{'production (tests excluded symmetrically)' if exclude_tests else 'all files (tests included)'}`",
@@ -1046,26 +739,6 @@ def main() -> int:
         for r in runs:
             md.append(f"| {r['scanner']} | {r['elapsed_ms']} | {r['peak_rss_mb']} | {r['findings']} | {r['exit_code']} |")
         md.append("")
-
-        for base_kind, d in diffs.items():
-            md += [
-                f"## Parity & FP/FN Triage vs `{base_kind}`",
-                "",
-                f"- **Counts:** Fouine `{d['fouine_count']}` · `{base_kind}` `{d['baseline_count']}` · Exact `(path, line, ruleId)` matches `{d['exact_overlap']}`",
-                f"- **Potential FNs (`{base_kind}`-only):** `{d['baseline_only_count']}` · Top rules: `{d['baseline_only_by_rule']}`",
-                f"- **Potential FPs (Fouine-only):** `{d['fouine_only_count']}` (`{d['fouine_only_in_test_files']}` in test files) · Top rules: `{d['fouine_only_by_rule']}`",
-                "",
-            ]
-            if d["baseline_only_samples"]:
-                md.append(f"**Sample `{base_kind}`-only (potential Fouine FNs):**")
-                for s in d["baseline_only_samples"][:5]:
-                    md.append(f"- `{s['path']}:{s['line']}` `{s['rule_id']}` — {s['message']}")
-                md.append("")
-            if d["fouine_only_samples"]:
-                md.append("**Sample Fouine-only (test files / potential FPs):**")
-                for s in d["fouine_only_samples"][:5]:
-                    md.append(f"- `{s['path']}:{s['line']}` `{s['rule_id']}` — {s['message']}")
-                md.append("")
 
         if truth_scores:
             md += ["## Ground-Truth Precision / Recall", "", "| Scanner | TP | FP | FN | Precision | Recall | F1 |", "|---|---:|---:|---:|---:|---:|---:|"]

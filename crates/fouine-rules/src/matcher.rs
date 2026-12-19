@@ -69,6 +69,7 @@ pub enum RuleClause {
         bitand_mask: Option<u64>,
     },
     PatternRegex(String),
+    PatternNotRegex(String),
     MetavariablePattern {
         metavariable: String,
         clause: Box<RuleClause>,
@@ -84,13 +85,14 @@ thread_local! {
 fn cached_regex_is_match(pattern: &str, hay1: &str, hay2: Option<&str>) -> bool {
     REGEX_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let entry = cache
-            .entry(pattern.to_string())
-            .or_insert_with(|| regex::Regex::new(pattern).ok());
-        let Some(re) = entry.as_ref() else {
-            return false;
-        };
-        re.is_match(hay1) || hay2.is_some_and(|h| re.is_match(h))
+        let matches = |re: &regex::Regex| re.is_match(hay1) || hay2.is_some_and(|h| re.is_match(h));
+        if let Some(entry) = cache.get(pattern) {
+            return entry.as_ref().is_some_and(matches);
+        }
+        let re = regex::Regex::new(pattern).ok();
+        let matched = re.as_ref().is_some_and(matches);
+        cache.insert(pattern.to_owned(), re);
+        matched
     })
 }
 
@@ -676,6 +678,7 @@ pub(crate) struct SrcToken<'a> {
 /// Pre-tokenized CST leaf stream and exact token set shared across all CST and `dynamic_taint`
 /// rules evaluated on a single parsed file (`ADR-007 §2.2`).
 pub struct ParsedCstTokens<'a> {
+    source: &'a str,
     pub(crate) tokens: Vec<SrcToken<'a>>,
     token_set: DetSet<&'a str>,
 }
@@ -684,7 +687,11 @@ impl<'a> ParsedCstTokens<'a> {
     pub fn extract(tree: &'a Tree, src: &'a str) -> Self {
         let tokens = collect_leaf_tokens(tree, src);
         let token_set: DetSet<&'a str> = tokens.iter().map(|t| t.text).collect();
-        Self { tokens, token_set }
+        Self {
+            source: src,
+            tokens,
+            token_set,
+        }
     }
 
     pub fn token_set(&self) -> &DetSet<&'a str> {
@@ -2960,6 +2967,7 @@ fn pat_body_metavars(pat: &[PatToken]) -> Vec<&str> {
 }
 
 fn eval_clause(
+    source: &str,
     clause: &RuleClause,
     all_tokens: &[SrcToken<'_>],
     stripped_node_tokens: &[SrcToken<'_>],
@@ -3094,6 +3102,7 @@ fn eval_clause(
             for br in branches {
                 let mut probe = env.clone();
                 if eval_clause(
+                    source,
                     br,
                     all_tokens,
                     stripped_node_tokens,
@@ -3110,6 +3119,7 @@ fn eval_clause(
             let mut cur = env.clone();
             for c in clauses {
                 if !eval_clause(
+                    source,
                     c,
                     all_tokens,
                     stripped_node_tokens,
@@ -3133,6 +3143,9 @@ fn eval_clause(
             let anchored = format!("\\A(?:{regex})");
             cached_regex_is_match(&anchored, val, Some(stripped))
         }
+        RuleClause::PatternNotRegex(regex) => source
+            .get(node_start_byte..node_end_byte)
+            .is_some_and(|text| !cached_regex_is_match(regex, text, None)),
         RuleClause::PatternRegex(regex) => {
             let norm = normalize_token_slice(stripped_node_tokens);
             cached_regex_is_match(regex, &norm, None)
@@ -3153,7 +3166,14 @@ fn eval_clause(
                 return false;
             }
             let mut probe = env.clone();
-            if eval_clause(sub_clause, all_tokens, mv_slice, &[mv_slice], &mut probe) {
+            if eval_clause(
+                source,
+                sub_clause,
+                all_tokens,
+                mv_slice,
+                &[mv_slice],
+                &mut probe,
+            ) {
                 *env = probe;
                 true
             } else {
@@ -3275,6 +3295,7 @@ pub fn clause_can_match_file_tokens(clause: &RuleClause, file_tokens: &DetSet<&s
         | RuleClause::PatternNotInside(_)
         | RuleClause::MetavariableRegex { .. }
         | RuleClause::MetavariableComparison { .. }
+        | RuleClause::PatternNotRegex(_)
         | RuleClause::PatternRegex(_)
         | RuleClause::MetavariablePattern { .. }
         | RuleClause::FocusMetavariable(_) => true,
@@ -3569,7 +3590,7 @@ pub fn match_cst_clauses_with_tokens<'a>(
 
     walk_and_match(
         tree.root_node(),
-        &parsed.tokens,
+        parsed,
         &prepared,
         &mut ancestor_slices,
         &mut seen_spans,
@@ -3596,12 +3617,13 @@ pub fn match_cst_clauses(
 
 fn walk_and_match<'a>(
     node: Node<'a>,
-    all_tokens: &'a [SrcToken<'a>],
+    parsed: &'a ParsedCstTokens<'a>,
     rules: &[PreparedRule<'_>],
     ancestors: &mut Vec<&'a [SrcToken<'a>]>,
     seen: &mut DetSet<(String, u32, u32)>,
     out: &mut Vec<CstMatch>,
 ) {
+    let all_tokens = &parsed.tokens;
     if !node.is_named() {
         return;
     }
@@ -3635,7 +3657,14 @@ fn walk_and_match<'a>(
                 continue;
             }
             let mut env = MatchEnv::default();
-            if eval_clause(prep.clause, all_tokens, stripped, ancestors, &mut env) {
+            if eval_clause(
+                parsed.source,
+                prep.clause,
+                all_tokens,
+                stripped,
+                ancestors,
+                &mut env,
+            ) {
                 let default_span =
                     if let (Some(first), Some(last)) = (stripped.first(), stripped.last()) {
                         SourceSpan::new(first.start as u32, last.end as u32)
@@ -3669,7 +3698,7 @@ fn walk_and_match<'a>(
     ancestors.push(node_slice);
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
-        walk_and_match(ch, all_tokens, rules, ancestors, seen, out);
+        walk_and_match(ch, parsed, rules, ancestors, seen, out);
     }
     ancestors.pop();
 }
@@ -3806,6 +3835,7 @@ mod tests {
             RuleClause::Pattern(tokenize_pattern("sha1.New()")),
         ]);
         assert!(eval_clause(
+            "",
             &sha1_clause,
             &sha1_call,
             &sha1_call,
@@ -3831,6 +3861,7 @@ mod tests {
             RuleClause::PatternNot(tokenize_pattern("tls.Config{..., MinVersion: ..., ...}")),
         ]);
         assert!(!eval_clause(
+            "",
             &tls_clause,
             &tls_safe,
             &tls_safe,
@@ -3844,6 +3875,7 @@ mod tests {
         let exec_clause =
             RuleClause::Pattern(tokenize_pattern("exec.Command(\"=~/(sh|bash|zsh)/\", ...)"));
         assert!(eval_clause(
+            "",
             &exec_clause,
             &exec_hit,
             &exec_hit,
@@ -3851,6 +3883,7 @@ mod tests {
             &mut MatchEnv::default()
         ));
         assert!(!eval_clause(
+            "",
             &exec_clause,
             &exec_safe,
             &exec_safe,
@@ -3868,6 +3901,7 @@ mod tests {
         ]);
         let mut env = MatchEnv::default();
         assert!(eval_clause(
+            "",
             &rw_clause,
             &write_call,
             &write_call,
@@ -3899,6 +3933,7 @@ mod tests {
         let stripped_mismatch = strip_outer_parens(strip_trailing_semis(&err_mismatch_stmt));
         let stripped_match = strip_outer_parens(strip_trailing_semis(&err_match_stmt));
         assert!(eval_clause(
+            "",
             &is_err_clause,
             &err_mismatch_stmt,
             stripped_mismatch,
@@ -3906,6 +3941,7 @@ mod tests {
             &mut MatchEnv::default()
         ));
         assert!(!eval_clause(
+            "",
             &is_err_clause,
             &err_match_stmt,
             stripped_match,

@@ -4,6 +4,10 @@
 
 Proposed (2026-12-18).
 
+**Implementation status (2026-12-19)**
+
+Bake and Compose extraction records local build edges. Bake bounds emitted variants and supports simple inline target aliases. Cross-Dockerfile inheritance, argument propagation and multi-file SARIF flows remain open. See [effective configuration tests](../../crates/fouine-arch-test/tests/effective_config.rs).
+
 - Amends and extends [ADR-008](008-iac-graph-and-helm-provenance.md) (§2–§5), [ADR-012](012-multi-scanner-differential-benchmarking.md), [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md) (§2.3), and [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md) (§1.2 domain activation for `GHA` and `GLCI`, plus expanded `DOCKER` scope).
 - Pairs with Hibou [`ADR-070`](https://github.com/hibouhq/hibou/blob/main/docs/adr/070-source-configuration-analysis-with-fouine.md) (source misconfiguration checks) and [ADR-019](019-self-verifying-rulepacks-and-engine-compatibility.md) (additive-only fact-schema stability and multi-file `rules verify`).
 

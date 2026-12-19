@@ -23,5 +23,11 @@ public class CryptoFixture {
         MessageDigest.getInstance("SHA-256");
         // ok: H-JAVA-012
         MessageDigest.getInstance("SHA-512");
+        // ruleid: H-JAVA-012
+        java.security.MessageDigest.getInstance("sha1");
+        // ok: H-JAVA-012
+        java.security.MessageDigest.getInstance("SHA-256");
+        // ok: H-JAVA-012
+        other.MessageDigest.getInstance("MD5");
     }
 }

@@ -653,6 +653,7 @@ fn clause_has_cst_only_guards(clause: &RuleClause) -> bool {
         | RuleClause::PatternNotInside(_)
         | RuleClause::MetavariableRegex { .. }
         | RuleClause::MetavariableComparison { .. }
+        | RuleClause::PatternNotRegex(_)
         | RuleClause::PatternRegex(_)
         | RuleClause::MetavariablePattern { .. } => true,
     }

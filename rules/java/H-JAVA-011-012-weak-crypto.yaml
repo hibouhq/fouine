@@ -21,7 +21,9 @@ rules:
     metadata:
       cwe: "CWE-328: Use of Weak Hash"
     patterns:
-      - pattern: MessageDigest.getInstance($ALG)
+      - pattern-either:
+          - pattern: MessageDigest.getInstance($ALG)
+          - pattern: java.security.MessageDigest.getInstance($ALG)
       - metavariable-regex:
           metavariable: $ALG
-          regex: "^(MD5|SHA-?1)$"
+          regex: "(?i)^(MD5|SHA-?1)$"

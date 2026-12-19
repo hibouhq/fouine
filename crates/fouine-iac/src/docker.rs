@@ -449,12 +449,15 @@ fn empty_docker_unit(path: &RepoPath, src: &str, lang: LanguageId) -> UnitFacts 
     }
 }
 
-fn join_repo_path(base_dir: &str, rel: &str) -> Option<String> {
-    let clean = rel.trim().trim_start_matches("./");
+fn local_dockerfile(base_dir: &str, context: &str, file: &str) -> Option<String> {
+    for value in [context, file] {
+        if value.is_empty() || value.starts_with('/') || value.contains([':', '$', '\\']) {
+            return None;
+        }
+    }
+    let clean = format!("{context}/{file}");
     let joined = if base_dir.is_empty() || base_dir == "." {
-        clean.to_string()
-    } else if clean.is_empty() || clean == "." {
-        base_dir.to_string()
+        clean
     } else {
         format!("{base_dir}/{clean}")
     };
@@ -518,7 +521,7 @@ pub fn analyze_docker_bake(
 ) -> UnitFacts {
     let mut unit = empty_docker_unit(path, src, LanguageId::Dockerfile);
     let base_dir = path.parent().unwrap_or("");
-    let variant_limit = limits.max_iac_variants.max(1);
+    let variant_limit = limits.max_iac_variants;
 
     #[derive(Default)]
     struct BakeTarget {
@@ -529,7 +532,8 @@ pub fn analyze_docker_bake(
         platforms: Vec<String>,
         tags: Vec<String>,
         contexts: Vec<(String, String)>,
-        matrix_dims: Vec<(String, Vec<String>)>,
+        unresolved_matrix: bool,
+        matrix_dims: Vec<usize>,
     }
 
     let mut targets: Vec<BakeTarget> = Vec::new();
@@ -580,16 +584,10 @@ pub fn analyze_docker_bake(
                     }
                 }
                 if let Some(mobj) = spec.get("matrix").and_then(Value::as_object) {
-                    for (k, v) in mobj {
-                        if let Some(arr) = v.as_array() {
-                            let vals: Vec<String> = arr
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(String::from)
-                                .collect();
-                            if !vals.is_empty() {
-                                bt.matrix_dims.push((k.clone(), vals));
-                            }
+                    for values in mobj.values() {
+                        match values.as_array() {
+                            Some(items) if !items.is_empty() => bt.matrix_dims.push(items.len()),
+                            _ => bt.unresolved_matrix = true,
                         }
                     }
                 }
@@ -619,26 +617,49 @@ pub fn analyze_docker_bake(
                     dockerfile: "Dockerfile".into(),
                     ..Default::default()
                 });
-                depth = trimmed.matches('{').count() - trimmed.matches('}').count();
+                depth = trimmed
+                    .matches('{')
+                    .count()
+                    .saturating_sub(trimmed.matches('}').count());
+                if depth == 0 {
+                    unit.boundary_notices.push((
+                        "fouine.boundary.unsupported_bake_target".into(),
+                        "Malformed or inline Bake target".into(),
+                    ));
+                    cur = None;
+                }
                 continue;
             }
             if let Some(ref mut bt) = cur {
-                if trimmed.starts_with("matrix ") || trimmed.starts_with("matrix{") {
-                    in_matrix = true;
-                } else if trimmed.starts_with("contexts ") || trimmed.starts_with("contexts{") {
-                    in_contexts = true;
-                } else if let Some((k, v)) = trimmed.split_once('=') {
+                if let Some((k, v)) = trimmed.split_once('=') {
                     let key = k.trim();
                     let val = v.trim();
-                    if in_matrix {
+                    if depth == 1 && matches!(key, "matrix" | "contexts") {
+                        in_matrix = key == "matrix";
+                        in_contexts = !in_matrix;
+                        if let Some(body) = val.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
+                        {
+                            for entry in body.split(',').filter(|_| in_contexts) {
+                                if let Some((alias, target)) = entry.split_once('=') {
+                                    bt.contexts.push((
+                                        alias.trim().trim_matches('"').into(),
+                                        target.trim().trim_matches('"').into(),
+                                    ));
+                                }
+                            }
+                            if in_matrix && !body.trim().is_empty() {
+                                bt.unresolved_matrix = true;
+                            }
+                        }
+                    } else if in_matrix {
                         let list = parse_hcl_string_list(val);
                         if !list.is_empty() {
-                            bt.matrix_dims.push((key.to_string(), list));
+                            bt.matrix_dims.push(list.len());
                         }
                     } else if in_contexts {
                         bt.contexts
                             .push((key.to_string(), val.trim_matches('"').to_string()));
-                    } else {
+                    } else if depth == 1 {
                         match key {
                             "context" => bt.context = val.trim_matches('"').to_string(),
                             "dockerfile" => bt.dockerfile = val.trim_matches('"').to_string(),
@@ -661,19 +682,34 @@ pub fn analyze_docker_bake(
                 }
             }
         }
+        if cur.is_some() {
+            unit.boundary_notices.push((
+                "fouine.boundary.unsupported_bake_target".into(),
+                "Unterminated Bake target".into(),
+            ));
+        }
     }
 
     // Track tag ownership to detect collisions across Bake targets.
-    let mut tag_owners: DetMap<String, Vec<String>> = DetMap::new();
+    // Keep borrowed tag keys and a target index. Repeating a large target
+    // name per tag can turn a small input into a quadratic allocation.
+    let mut tag_owners: DetMap<&str, Option<usize>> = DetMap::new();
     let mut expanded_variants = 0usize;
-    let mut truncated = false;
+    let mut admitted = Vec::new();
 
     for bt in &targets {
-        let matrix_count: usize = bt.matrix_dims.iter().fold(1usize, |acc, (_, vals)| {
-            acc.saturating_mul(vals.len().max(1))
-        });
-        if expanded_variants + matrix_count > variant_limit {
-            truncated = true;
+        let matrix_count: usize = bt
+            .matrix_dims
+            .iter()
+            .fold(1usize, |acc, count| acc.saturating_mul(*count));
+        if bt.unresolved_matrix {
+            unit.boundary_notices.push((
+                "fouine.boundary.unsupported_bake_target".into(),
+                "Unsupported Bake matrix dimension".into(),
+            ));
+            continue;
+        }
+        if matrix_count > variant_limit - expanded_variants {
             unit.boundary_notices.push((
                 DiagnosticCode::IacVariantLimit.as_str().into(),
                 format!(
@@ -683,15 +719,17 @@ pub fn analyze_docker_bake(
             break;
         }
         expanded_variants += matrix_count;
+        let owner = Some(admitted.len());
+        admitted.push(bt);
         for tag in &bt.tags {
-            tag_owners
-                .entry(tag.clone())
-                .or_default()
-                .push(bt.name.clone());
+            let previous = tag_owners.entry(tag).or_insert(owner);
+            if *previous != owner {
+                *previous = None;
+            }
         }
     }
 
-    for bt in &targets {
+    for bt in admitted {
         let mut attrs = DetMap::new();
         attrs.insert("context".into(), bt.context.clone());
         attrs.insert("dockerfile".into(), bt.dockerfile.clone());
@@ -707,23 +745,28 @@ pub fn analyze_docker_bake(
         let collision = bt
             .tags
             .iter()
-            .any(|tag| tag_owners.get(tag).is_some_and(|owners| owners.len() > 1));
+            .any(|tag| tag_owners.get(tag.as_str()).is_some_and(Option::is_none));
         attrs.insert("tag_collision".into(), collision.to_string());
 
         let mut edges = Vec::new();
-        let df_rel = join_repo_path(base_dir, &format!("{}/{}", bt.context, bt.dockerfile))
-            .unwrap_or_else(|| bt.dockerfile.clone());
-        let local_df_present = workspace_files.keys().any(|p| p.as_str() == df_rel);
-        attrs.insert(
-            "local_dockerfile_found".into(),
-            local_df_present.to_string(),
-        );
-        edges.push(ResourceEdge {
-            target_kind: "Dockerfile".into(),
-            target_name: df_rel,
-            target_namespace: bt.target.clone(),
-            relation: "builds_dockerfile".into(),
+        let local = local_dockerfile(base_dir, &bt.context, &bt.dockerfile);
+        let found = local.as_ref().is_some_and(|df| {
+            RepoPath::new(df).is_ok_and(|path| workspace_files.contains_key(&path))
         });
+        attrs.insert("local_dockerfile_found".into(), found.to_string());
+        if let Some(df_rel) = local {
+            edges.push(ResourceEdge {
+                target_kind: "Dockerfile".into(),
+                target_name: df_rel,
+                target_namespace: bt.target.clone(),
+                relation: "builds_dockerfile".into(),
+            });
+        } else {
+            unit.boundary_notices.push((
+                "fouine.boundary.unresolved_build_context".into(),
+                "Bake context cannot be resolved locally".into(),
+            ));
+        }
         for (cname, ctarget) in &bt.contexts {
             edges.push(ResourceEdge {
                 target_kind: if ctarget.starts_with("target:") {
@@ -752,7 +795,6 @@ pub fn analyze_docker_bake(
             origin: None,
         });
     }
-    let _ = truncated;
     unit
 }
 
@@ -807,13 +849,20 @@ pub fn analyze_compose(
             } else {
                 continue;
             };
-            let df_rel = join_repo_path(base_dir, &format!("{ctx}/{df}")).unwrap_or(df);
+            let Some(df_rel) = local_dockerfile(base_dir, &ctx, &df) else {
+                unit.boundary_notices.push((
+                    "fouine.boundary.unresolved_build_context".into(),
+                    "Compose context cannot be resolved locally".into(),
+                ));
+                continue;
+            };
             attrs.insert("context".into(), ctx);
             attrs.insert("dockerfile".into(), df_rel.clone());
             if let Some(ref t) = target {
                 attrs.insert("target".into(), t.clone());
             }
-            let local_df_present = workspace_files.keys().any(|p| p.as_str() == df_rel);
+            let local_df_present =
+                RepoPath::new(&df_rel).is_ok_and(|path| workspace_files.contains_key(&path));
             attrs.insert(
                 "local_dockerfile_found".into(),
                 local_df_present.to_string(),

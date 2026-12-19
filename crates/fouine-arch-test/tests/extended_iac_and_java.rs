@@ -976,3 +976,38 @@ target "app" {
         "suppression on resource 1 must not leak to resource 2"
     );
 }
+
+#[test]
+fn negative_regex_filters_only_the_matched_source_span() {
+    let yaml = r#"
+rules:
+  - id: local/check-call
+    languages: [go]
+    concern: maintainability
+    severity: WARNING
+    message: Check call
+    patterns:
+      - pattern-not-regex: 'run\(\s+safe\)'
+      - pattern: run($X)
+"#;
+    let compile = |text: &str| CompiledRulePack::compile_yaml_documents(&[("test.yaml", text)]);
+    let pack = compile(yaml).unwrap();
+    let bytes = pack.to_bytes().unwrap();
+    assert!(CompiledRulePack::from_bytes_for_engine(&bytes, "0.2.0").is_err());
+    let pack = CompiledRulePack::from_bytes_for_engine(&bytes, "0.3.0").unwrap();
+    let mut files = DetMap::new();
+    files.insert(
+        RepoPath::new("example.go").unwrap(),
+        "package demo\nfunc demo() {\nrun(  safe)\nrun(safe)\nrun(other)\n}\n".into(),
+    );
+    let result = scan_workspace_in_memory(&files, &pack, &ScanConfig::default());
+    let mut lines: Vec<_> = result
+        .findings
+        .iter()
+        .map(|f| f.region.start_line)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, [4, 5]);
+    assert!(compile(&yaml.replace("safe", "(?=safe)")).is_err());
+    assert!(compile(&yaml.replace("      - pattern: run($X)", "")).is_err());
+}

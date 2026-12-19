@@ -2,12 +2,16 @@
 
 ## Status
 
-Proposed (2026-12-11; targeted post-`v0.1.0`, tracked in [`TODO.md §5.3`](../../TODO.md)).
+Proposed (2026-12-11; targeted post-`v0.1.0`, conditional on adopter demand).
 Refines and extends [ADR-001](001-compositional-sast-and-iac-engine.md) §3,
 [ADR-002](002-workspace-architecture-and-determinism.md),
 [ADR-008](008-iac-graph-and-helm-provenance.md) §5,
 [ADR-014](014-zero-hardcoded-rules-and-decoupled-rpack-distribution.md) §2.3 & §4.5, and
 [ADR-016](016-rule-identity-naming-spec-and-unified-suppressions.md) §3 & §5.
+
+**Implementation status (2026-12-19)**
+
+The current library prototype compares resource attributes and tests suppression spans. It has no Rego parser or policy execution in normal scans. The design below remains conditional on adopter demand.
 
 ---
 
