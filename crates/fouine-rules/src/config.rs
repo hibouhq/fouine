@@ -283,6 +283,8 @@ fn self_domain_prefixes(domain: &str) -> &'static [&'static str] {
         "ARM" => &["arm-"],
         "ANS" => &["ans-", "ansible-"],
         "OAS" => &["oas-", "openapi-"],
+        "GHA" => &["gha-", "github-actions-", "github-workflow-"],
+        "GLCI" => &["glci-", "gitlab-", "gitlab-ci-"],
         "TF" => &["tf-", "terraform-", "hcl-"],
         "DOCKER" => &["docker-", "dockerfile-"],
         "SEC" => &["sec-", "secret-", "secrets-"],
@@ -322,7 +324,7 @@ fn language_matches_domain(domain: &str, langs: &[LanguageId]) -> bool {
             .all(|l| matches!(l, LanguageId::Kubernetes | LanguageId::Helm)),
         "TF" => langs == [LanguageId::Terraform],
         "CFN" | "ARM" => langs == [LanguageId::Terraform],
-        "ANS" | "OAS" => langs == [LanguageId::Kubernetes],
+        "ANS" | "OAS" | "GHA" | "GLCI" => langs == [LanguageId::Kubernetes],
         "DOCKER" => langs == [LanguageId::Dockerfile],
         "META" => !langs.contains(&LanguageId::Unknown),
         _ => false,
@@ -1268,6 +1270,40 @@ rules:
 "#,
             ),
             (
+                "ci.yaml",
+                r#"
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-GHA-001
+    name: pull-request-target-checkout
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: Untrusted checkout.
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: untrusted_trigger
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GLCI-001
+    name: mutable-latest-image
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: Mutable image.
+    match:
+      kinds: [GitLabCiJob]
+      where:
+        - attr: uses_mutable_latest_image
+          op: eq
+          value: "true"
+"#,
+            ),
+            (
                 "sec.yaml",
                 r#"
 apiVersion: fouine.hibou.dev/v1
@@ -1312,6 +1348,14 @@ rules:
             ),
             (
                 "apiVersion: fouine.hibou.dev/v1\nkind: SecretRulePack\nrules:\n  - id: H-SEC-001\n    name: empty-msg-token\n    pattern: \"tok_[a-z0-9]{12}\"\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+            (
+                "apiVersion: fouine.hibou.dev/v1\nkind: RuleSet\nrules:\n  - kind: GraphRule\n    id: H-GHA-001\n    name: gha-unpinned-action\n    languages: [kubernetes]\n    cwe: [CWE-829]\n    severity: WARNING\n    message: m\n    match:\n      kinds: [GitHubWorkflowJob]\n      where:\n        - attr: has_unpinned_action\n          op: eq\n          value: \"true\"\n",
+                DiagnosticCode::RuleInvalidName,
+            ),
+            (
+                "apiVersion: fouine.hibou.dev/v1\nkind: RuleSet\nrules:\n  - kind: GraphRule\n    id: H-GLCI-001\n    name: gitlab-mutable-image\n    languages: [kubernetes]\n    cwe: [CWE-829]\n    severity: WARNING\n    message: m\n    match:\n      kinds: [GitLabCiJob]\n      where:\n        - attr: uses_mutable_latest_image\n          op: eq\n          value: \"true\"\n",
                 DiagnosticCode::RuleInvalidName,
             ),
         ] {

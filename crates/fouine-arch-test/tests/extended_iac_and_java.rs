@@ -1852,12 +1852,12 @@ fn branch_local_shell_guards_polyglot_env_taint_and_new_shell_rules() {
         .findings
         .iter()
         .filter(|f| {
-            f.path.as_str() == ".github/workflows/polyglot.yml" && f.rule_id.as_str() == "H-SH-010"
+            f.path.as_str() == ".github/workflows/polyglot.yml" && f.rule_id.as_str() == "H-GHA-001"
         })
         .collect();
     assert_eq!(
         checkout_hits.len(),
         1,
-        "expected H-SH-010: {checkout_hits:?}"
+        "expected H-GHA-001: {checkout_hits:?}"
     );
 }

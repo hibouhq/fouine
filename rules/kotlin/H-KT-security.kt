@@ -28,4 +28,33 @@ fun checkKotlin(cmd: String, settings: Any) {
     setJavaScriptEnabled(true)
     // ok: H-KT-010
     setJavaScriptEnabled(false)
+
+    // ruleid: H-KT-011
+    anyHost()
+    // ok: H-KT-011
+    allowHost("app.example.invalid")
+
+    // ruleid: H-KT-012
+    val hv1 = HostnameVerifier { _, _ -> true }
+    // ruleid: H-KT-012
+    val hv2 = ALLOW_ALL_HOSTNAME_VERIFIER
+    // ok: H-KT-012
+    val hv3 = HostnameVerifier { host, session -> host == session.peerHost }
+
+    // ruleid: H-KT-013
+    allowUniversalAccessFromFileURLs = true
+    // ruleid: H-KT-013
+    setAllowFileAccessFromFileURLs(true)
+    // ok: H-KT-013
+    allowUniversalAccessFromFileURLs = false
+
+    // ruleid: H-KT-014
+    webView.addJavascriptInterface(bridge, "App")
+
+    // ruleid: H-KT-015
+    val m1 = MODE_WORLD_READABLE
+    // ruleid: H-KT-015
+    val m2 = Context.MODE_WORLD_WRITEABLE
+    // ok: H-KT-015
+    val m3 = Context.MODE_PRIVATE
 }

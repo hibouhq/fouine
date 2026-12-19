@@ -108,3 +108,37 @@ rules:
     pattern-either:
       - pattern: $P.permit!
       - pattern: $P.permit!(...)
+  - id: H-RB-010
+    concern: security
+    name: rails-skip-csrf-protection
+    languages: [ruby]
+    severity: WARNING
+    message: Rails controller skips CSRF authenticity token verification (CWE-352).
+    metadata:
+      cwe: CWE-352
+    pattern-either:
+      - pattern: skip_before_action(:verify_authenticity_token)
+      - pattern: skip_before_action(:verify_authenticity_token, ...)
+      - pattern: skip_forgery_protection(...)
+  - id: H-RB-011
+    concern: security
+    name: rails-render-inline
+    languages: [ruby]
+    severity: ERROR
+    message: Rendering a dynamic inline template enables server-side template injection (CWE-94).
+    metadata:
+      cwe: CWE-94
+    patterns:
+      - pattern: "render(inline: $TPL, ...)"
+      - pattern-not: 'render(inline: "...", ...)'
+  - id: H-RB-012
+    concern: security
+    name: erb-new-dynamic
+    languages: [ruby]
+    severity: WARNING
+    message: Compiling a dynamic ERB template string can execute arbitrary Ruby code (CWE-94).
+    metadata:
+      cwe: CWE-94
+    patterns:
+      - pattern: ERB.new($TPL, ...)
+      - pattern-not: ERB.new("...", ...)

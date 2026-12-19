@@ -77,4 +77,39 @@ func testCases(p interface{ ParseUnverified(string, any) (any, []string, error) 
 	_, _ = net.Listen("tcp", "0.0.0.0:8080")
 	// ok: H-GO-023
 	_, _ = net.Listen("tcp", "127.0.0.1:8080")
+
+	_ = &tls.Config{
+		// ruleid: H-GO-024
+		InsecureSkipVerify: true,
+	}
+	_ = &tls.Config{
+		// ok: H-GO-024
+		InsecureSkipVerify: false,
+	}
+
+	// ruleid: H-GO-025
+	_ = grpc.WithInsecure()
+	// ruleid: H-GO-025
+	_ = insecure.NewCredentials()
+	// ok: H-GO-025
+	_ = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13})
+
+	// ruleid: H-GO-026
+	reflection.Register(srv)
+
+	// ruleid: H-GO-027
+	_ = router.SetTrustedProxies([]string{"0.0.0.0/0"})
+	// ruleid: H-GO-027
+	_ = router.SetTrustedProxies([]string{"::/0"})
+	// ok: H-GO-027
+	_ = router.SetTrustedProxies([]string{"10.0.0.0/8"})
+
+	_ = &http.Cookie{
+		// ruleid: H-GO-028
+		HttpOnly: false,
+	}
+	_ = &http.Cookie{
+		// ok: H-GO-028
+		HttpOnly: true,
+	}
 }

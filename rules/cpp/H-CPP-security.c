@@ -77,3 +77,24 @@ void configure_peer(SSL_CTX *ctx, SSL *connection) {
     // ok: H-CPP-009
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
 }
+
+void shell_and_stack(const char *cmd, size_t n) {
+    // ruleid: H-CPP-010
+    system(cmd);
+    // ruleid: H-CPP-010
+    popen(cmd, "r");
+    // ok: H-CPP-010
+    system("true");
+    // ok: H-CPP-010
+    popen("date", "r");
+
+    // ruleid: H-CPP-011
+    void *a = alloca(n);
+    // ruleid: H-CPP-011
+    void *b = __builtin_alloca(n);
+    // ok: H-CPP-011
+    void *c = malloc(n);
+    free(c);
+    (void)a;
+    (void)b;
+}

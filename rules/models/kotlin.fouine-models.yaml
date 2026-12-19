@@ -24,7 +24,7 @@ param_sources:
 
 sources:
   - category: http-input
-    method_names: [getParameter, getHeader, getQueryString, getCookies]
+    method_names: [getParameter, getHeader, getQueryString, getCookies, receiveText, getStringExtra, getDataString]
     member_prefixes: [call.parameters, call.request.queryParameters, call.request.headers]
   - category: env-or-cli
     call_equals: [System.getenv, System.getProperty, readLine, readln, readlnOrNull]
@@ -50,7 +50,7 @@ propagators:
 
 sinks:
   - category: sql-exec
-    method_names: [executeQuery, executeUpdate, createNativeQuery, queryForList, queryForObject]
+    method_names: [executeQuery, executeUpdate, createNativeQuery, queryForList, queryForObject, rawQuery, execSQL]
     arg_slot: 0
   - category: sql-exec
     method_names: [execute]
@@ -72,6 +72,9 @@ sinks:
   - category: open-redirect
     method_names: [sendRedirect, respondRedirect]
     arg_slot: 0
+  - category: ssrf-http
+    method_names: [loadUrl]
+    arg_slot: 0
   - category: deserialization
     method_names: [readObject, readUnshared]
     arg_slot: 0
@@ -80,5 +83,5 @@ return_types:
   - call_equals: [DriverManager.getConnection, java.sql.DriverManager.getConnection]
     return_types: [java.sql.Connection]
   - receiver_types: [java.sql.Connection, Connection]
-    method_names: [createStatement]
+    method_names: [createStatement, prepareStatement]
     return_types: [java.sql.Statement]

@@ -475,6 +475,19 @@ impl CompiledRulePack {
                         | "declares_query_api_key"
                         | "has_unconstrained_server_url"
                         | "tls_verification_disabled"
+                        | "untagged_image"
+                        | "mutable_cached_pull_policy"
+                        | "missing_memory_limit"
+                        | "missing_health_probes"
+                        | "uses_mutable_latest_image"
+                        | "declares_inline_secret_variable"
+                        | "untrusted_trigger"
+                        | "checks_out_pr_head"
+                        | "runs_script_after_checkout"
+                        | "write_all_permissions"
+                        | "has_unpinned_action"
+                        | "deprecated_syntax"
+                        | "uses_cache"
                 ) {
                     *floor = max_engine_version(floor, CONFIG_FACTS_ENGINE_FLOOR);
                 }
@@ -575,6 +588,11 @@ impl CompiledRulePack {
             if rule.languages.contains(&LanguageId::Shell) {
                 floor = max_engine_version(&floor, SHELL_ENGINE_FLOOR);
             }
+            if RuleId::parse_hibou_official(rule.id.as_str())
+                .is_some_and(|(d, _)| matches!(d, "CFN" | "ARM" | "ANS" | "OAS" | "GHA" | "GLCI"))
+            {
+                floor = max_engine_version(&floor, CONFIG_FACTS_ENGINE_FLOOR);
+            }
             if let Some(ref pat) = rule.regex_pattern {
                 reject_backtracking_regex(pat).map_err(|msg| RuleCompileError {
                     code: DiagnosticCode::RuleUnsupportedOp,
@@ -608,6 +626,14 @@ impl CompiledRulePack {
                 }
             }
             if let RuleMode::Graph(Some(ref spec)) = rule.mode {
+                if spec.kinds.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "GitHubWorkflowJob" | "GitLabCiJob" | "GitLabCiFile"
+                    )
+                }) {
+                    floor = max_engine_version(&floor, CONFIG_FACTS_ENGINE_FLOOR);
+                }
                 check_predicates(&spec.where_clauses, rule.id.as_str(), &mut floor)?;
                 check_predicates(&spec.where_any, rule.id.as_str(), &mut floor)?;
                 if let Some(ref join) = spec.join {

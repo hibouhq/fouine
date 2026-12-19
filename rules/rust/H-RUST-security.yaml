@@ -107,3 +107,57 @@ rules:
     severity: WARNING
     message: Unwrapping a Mutex lock panics if a prior holder panicked while holding the lock.
     pattern: $M.lock().unwrap()
+  - id: H-RUST-018
+    concern: security
+    name: cors-permissive-layer
+    languages: [rust]
+    severity: WARNING
+    message: Permissive CORS layer allows arbitrary origins, methods, and headers (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern-either:
+      - pattern: CorsLayer::permissive()
+      - pattern: CorsLayer::very_permissive()
+      - pattern: Cors::permissive()
+  - id: H-RUST-019
+    concern: security
+    name: cstr-from-ptr-unbounded
+    languages: [rust]
+    severity: WARNING
+    message: CStr::from_ptr reads until a NUL byte without bounds; ensure the pointer is valid and terminated (CWE-126).
+    metadata:
+      cwe: CWE-126
+    pattern-either:
+      - pattern: CStr::from_ptr($PTR)
+      - pattern: std::ffi::CStr::from_ptr($PTR)
+  - id: H-RUST-020
+    concern: security
+    name: slice-from-raw-parts
+    languages: [rust]
+    severity: WARNING
+    message: Constructing a slice from raw pointers requires validated alignment, non-nullness, and length invariants (CWE-119).
+    metadata:
+      cwe: CWE-119
+    pattern-either:
+      - pattern: std::slice::from_raw_parts($P, $L)
+      - pattern: std::slice::from_raw_parts_mut($P, $L)
+      - pattern: slice::from_raw_parts($P, $L)
+      - pattern: slice::from_raw_parts_mut($P, $L)
+  - id: H-RUST-021
+    concern: reliability
+    name: box-from-raw
+    languages: [rust]
+    severity: WARNING
+    message: Box::from_raw transfers ownership from a raw pointer; double-free or invalid allocation causes UB.
+    pattern: Box::from_raw($PTR)
+  - id: H-RUST-022
+    concern: reliability
+    name: env-mutation-multithreaded
+    languages: [rust]
+    severity: WARNING
+    message: Mutating process environment variables is not thread-safe and is unsound alongside concurrent env reads.
+    pattern-either:
+      - pattern: std::env::set_var($K, $V)
+      - pattern: env::set_var($K, $V)
+      - pattern: std::env::remove_var($K)
+      - pattern: env::remove_var($K)

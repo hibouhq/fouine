@@ -85,5 +85,19 @@ export function testCases(code: string, tok: string, html: string) {
     dangerouslyAllowSVG: false,
   };
 
-  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r, nextImageBad, nextImageSafe };
+  const helmetBad = {
+    // ruleid: H-TS-028
+    contentSecurityPolicy: false,
+  };
+  const helmetSafe = {
+    // ok: H-TS-028
+    contentSecurityPolicy: true,
+  };
+
+  // ruleid: H-TS-029
+  Object.setPrototypeOf(nextImageBad, nextImageSafe);
+  // ok: H-TS-029
+  Object.setPrototypeOf(nextImageSafe, null);
+
+  return { fn, tlsBad, tlsGood, jwtOpts, spawnOpts, cookieOpts, r, nextImageBad, nextImageSafe, helmetBad, helmetSafe };
 }

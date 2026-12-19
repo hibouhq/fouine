@@ -73,5 +73,17 @@ class SecurityCases {
         var ok1 = Html.Raw("<b>static</b>");
         // ok: H-CS-015
         var ok2 = new HtmlString("<span>ok</span>");
+
+        // ruleid: H-CS-016
+        var attr = new IgnoreAntiforgeryTokenAttribute();
+        _ = attr;
+
+        // ruleid: H-CS-017
+        var mode1 = TypeNameHandling.All;
+        // ruleid: H-CS-017
+        var mode2 = TypeNameHandling.Auto;
+        // ok: H-CS-017
+        var mode3 = TypeNameHandling.None;
+        _ = (mode1, mode2, mode3);
     }
 }

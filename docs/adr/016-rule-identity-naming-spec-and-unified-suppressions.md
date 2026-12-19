@@ -83,6 +83,8 @@ A rule's `<DOMAIN>` MUST match its declared `languages:` (or pack kind). Adding 
 | **IaC** | `ARM` | Azure Resource Manager via `[terraform]` | `rules/iac/H-ARM-*.yaml` |
 | **IaC** | `ANS` | Ansible via `[kubernetes]` | `rules/iac/H-ANS-*.yaml` |
 | **IaC** | `OAS` | OpenAPI documents via `[kubernetes]` | `rules/iac/H-OAS-*.yaml` |
+| **IaC** | `GHA` | GitHub Actions workflows via `[kubernetes]` | `rules/iac/H-GHA-*.yaml` |
+| **IaC** | `GLCI` | GitLab CI pipelines via `[kubernetes]` | `rules/iac/H-GLCI-*.yaml` |
 | **IaC** | `K8S` | Subset of `[kubernetes, helm]` | `rules/iac/H-K8S-*.yaml` |
 | **IaC** | `TF` | `[terraform]` | `rules/iac/H-TF-*.yaml` |
 | **IaC** | `DOCKER` | Subset of `[dockerfile]` *(plus future `docker_bake`, `docker_compose` cross-file build graphs)* | `rules/iac/H-DOCKER-*.yaml` |
@@ -90,10 +92,10 @@ A rule's `<DOMAIN>` MUST match its declared `languages:` (or pack kind). Adding 
 | **Engine Meta** | `META` | Engine diagnostics (`H-META-001` = `invalid-suppression`) | `rules/meta/H-META-*.yaml` |
 
 **Reserved Domain Codes (Do Not Allocate for Other Purposes):**
-- **Future Fouine Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX` (Elixir), `PWSH` (PowerShell), `SQL`, `PLSQL` (Oracle PL/SQL), `GROOVY`, `APEX` (Salesforce Apex), `OBJC` (Objective-C), `VB` (VB.NET), `PERL`, `RLANG` (R), `ABAP` (SAP ABAP), `COBOL`, `SOL` (Solidity), `LUA`, `ZIG`, `CLJ` (Clojure), `FS` (F#), `ERL` (Erlang), `HS` (Haskell), `OCAML`, `HTML`, `GQL` (GraphQL), `PROTO` (Protobuf), `GHA` (GitHub Actions), `GLCI` (GitLab CI), `JENKINS` (Jenkinsfile), `BICEP`, `NGINX`, `GEN` (cross-language generic checks).
+- **Future Fouine Languages / IaC:** `SWIFT`, `SCALA`, `DART`, `EX` (Elixir), `PWSH` (PowerShell), `SQL`, `PLSQL` (Oracle PL/SQL), `GROOVY`, `APEX` (Salesforce Apex), `OBJC` (Objective-C), `VB` (VB.NET), `PERL`, `RLANG` (R), `ABAP` (SAP ABAP), `COBOL`, `SOL` (Solidity), `LUA`, `ZIG`, `CLJ` (Clojure), `FS` (F#), `ERL` (Erlang), `HS` (Haskell), `OCAML`, `HTML`, `GQL` (GraphQL), `PROTO` (Protobuf), `JENKINS` (Jenkinsfile), `BICEP`, `ANDROID` (`AndroidManifest.xml` / Android XML config), `NGINX`, `GEN` (cross-language generic checks).
 - **Future Hibou Platform Domains:** `DEP` (SCA/dependencies), `LIC` (license policy), `POSTURE` (repository/CI posture), `IMG` (container image policy), `MAL` (package/supply-chain malware), `API` (API/OpenAPI security), `AI` (LLM/agent/MCP config security).
 
-*(Language-specific rules spanning multiple languages MUST be authored as separate per-domain rules, or under `GEN` when genuinely language-agnostic — never mix `[go, java]` under `H-GO-*` or `H-JAVA-*`. `META` rules such as `H-META-001` and future `GEN` rules are permitted to span all supported languages.)*
+*(Language-specific rules spanning multiple languages MUST be authored as separate per-domain rules, or under `GEN` when genuinely language-agnostic — never mix `[go, java]` under `H-GO-*` or `H-JAVA-*`. Framework and SDK rules written in a programming language — e.g., Spring in `JAVA`, Django in `PY`, Rails in `RB`, Express/React in `TS`, Ktor and Android SDK APIs in `KT` — keep the source language's `<DOMAIN>` and use secondary `tags:` such as `tags: [android]` for cross-language filtering per [ADR-020](020-finding-concerns.md). Distinct declarative configuration formats such as `GHA`, `GLCI`, `CFN`, `ARM`, `ANS`, `OAS`, and future `ANDROID` XML manifests receive dedicated IaC domains. `META` rules such as `H-META-001` and future `GEN` rules are permitted to span all supported languages.)*
 
 #### 1.3 Ordinal Allocation, Lifecycle & Retirement Rules
 
@@ -120,7 +122,7 @@ Every **official** rule in `hibouhq/fouine-rules` (`expected_ns == None && !repo
 
 - **Regex:** `^[a-z0-9]+(?:-[a-z0-9]+)*$` (lowercase ASCII kebab-case; single hyphens only; no dots, slashes, underscores, spaces, uppercase, leading/trailing hyphens).
 - **Length:** `3..=64` characters.
-- **No redundant self-domain prefix:** `name` MUST NOT repeat **its own `<DOMAIN>`'s** lowercase prefix or alias (e.g., `H-JAVA-*` cannot start with `java-`; `H-TS-*` cannot start with `ts-`/`js-`/`typescript-`/`javascript-`; `H-PY-*` cannot start with `py-`/`python-`; `H-CS-*` cannot start with `cs-`/`csharp-`; `H-KT-*` cannot start with `kt-`/`kotlin-`; `H-RB-*` cannot start with `rb-`/`ruby-`; `H-K8S-*` cannot start with `k8s-`/`kubernetes-`/`helm-`; `H-TF-*` cannot start with `tf-`/`terraform-`; `H-DOCKER-*` cannot start with `docker-`/`dockerfile-`; `H-SEC-*` cannot start with `sec-`/`secret-`/`secrets-`; `H-META-*` cannot start with `meta-`).
+- **No redundant self-domain prefix:** `name` MUST NOT repeat **its own `<DOMAIN>`'s** lowercase prefix or alias (e.g., `H-JAVA-*` cannot start with `java-`; `H-TS-*` cannot start with `ts-`/`js-`/`typescript-`/`javascript-`; `H-PY-*` cannot start with `py-`/`python-`; `H-CS-*` cannot start with `cs-`/`csharp-`; `H-KT-*` cannot start with `kt-`/`kotlin-`; `H-RB-*` cannot start with `rb-`/`ruby-`; `H-K8S-*` cannot start with `k8s-`/`kubernetes-`/`helm-`; `H-TF-*` cannot start with `tf-`/`terraform-`; `H-DOCKER-*` cannot start with `docker-`/`dockerfile-`; `H-GHA-*` cannot start with `gha-`/`github-actions-`/`github-workflow-`; `H-GLCI-*` cannot start with `glci-`/`gitlab-`/`gitlab-ci-`; `H-SEC-*` cannot start with `sec-`/`secret-`/`secrets-`; `H-META-*` cannot start with `meta-`).
   - *Cross-domain technology names are valid:* `H-SEC-*` MAY be named `docker-swarm-join-token`, `kubernetes-secret-yaml`, or `meta-model-api-key` (Meta Platforms), and `H-K8S-*` MAY be named `docker-socket-mount`, because those name the target technology/provider rather than repeating the rule's own `<DOMAIN>`.
   - Good: `id: H-JAVA-001`, `name: sql-injection`; `id: H-SEC-142`, `name: docker-swarm-join-token`
   - Bad: `id: H-JAVA-001`, `name: java-sql-injection`; `id: H-SEC-001`, `name: secret-hibou-pat`
@@ -142,7 +144,7 @@ Rule authors MUST reuse canonical slugs from this hierarchy before inventing new
    - Python CWE-502: `unsafe-yaml-load`, `pickle-loads`
    - TypeScript CWE-79: `reflected-xss` (taint), `react-unsafe-html`, `document-write-xss`
    - Rust/Python/TS CWE-78: `command-injection` (taint), `shell-command-invocation` / `subprocess-shell-true` / `child-process-shell-true` (unsafe API/flag audit)
-3. **IaC rules (`K8S`, `TF`, `DOCKER`, `CFN`, `ARM`, `ANS`, `OAS`)** use `<resource-or-setting>-<risk>`:
+3. **IaC rules (`K8S`, `TF`, `DOCKER`, `CFN`, `ARM`, `ANS`, `OAS`, `GHA`, `GLCI`)** use `<resource-or-setting>-<risk>`:
    - `privileged-container`, `run-as-root`, `writable-root-filesystem`, `mutable-latest-image-tag`, `host-network-enabled`, `s3-public-acl`, `security-group-open-ingress`, `root-user`, `unpinned-base-image`.
 4. **Secret rules (`SEC`)** use `<provider>-<credential-type>` (plus `-1`, `-2` when a provider has multiple distinct token formats):
    - `hibou-pat`, `aws-access-key`, `github-pat`, `stripe-secret-key`, `abuseipdb-api-key-1`.

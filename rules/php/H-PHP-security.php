@@ -68,4 +68,20 @@ function check_laravel($query, $model, $sql, $payload) {
     // ok: H-PHP-013
     $model->fill($payload);
 }
+
+function check_curl_and_session($ch) {
+    // ruleid: H-PHP-014
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
+    // ruleid: H-PHP-014
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+    // ok: H-PHP-014
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
+
+    // ruleid: H-PHP-015
+    ini_set("session.cookie_httponly", "0");
+    // ruleid: H-PHP-015
+    ini_set('session.cookie_httponly', 0);
+    // ok: H-PHP-015
+    ini_set('session.cookie_httponly', '1');
+}
 ?>

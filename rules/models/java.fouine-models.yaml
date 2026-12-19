@@ -185,3 +185,8 @@ return_types:
   - receiver_types: [java.lang.StringBuffer, StringBuffer]
     method_names: [append]
     return_types: [java.lang.StringBuffer]
+  # Spring JdbcClient / WebClient
+  - call_equals: [JdbcClient.create, org.springframework.jdbc.core.simple.JdbcClient.create]
+    return_types: [org.springframework.jdbc.core.simple.JdbcClient]
+  - call_equals: [WebClient.create, org.springframework.web.reactive.function.client.WebClient.create]
+    return_types: [org.springframework.web.reactive.function.client.WebClient]

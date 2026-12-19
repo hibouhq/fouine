@@ -161,3 +161,52 @@ rules:
     metadata:
       cwe: CWE-668
     pattern: 'net.Listen($PROTO, "=~/^0\.0\.0\.0:/")'
+  - id: H-GO-024
+    concern: security
+    name: tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: TLS config sets InsecureSkipVerify true, disabling server certificate verification (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern: "InsecureSkipVerify: true"
+  - id: H-GO-025
+    concern: security
+    name: grpc-insecure-credentials
+    languages: [go]
+    severity: ERROR
+    message: gRPC client uses plaintext insecure transport credentials (CWE-319).
+    metadata:
+      cwe: CWE-319
+    pattern-either:
+      - pattern: grpc.WithInsecure()
+      - pattern: insecure.NewCredentials()
+  - id: H-GO-026
+    concern: security
+    name: grpc-server-reflection
+    languages: [go]
+    severity: NOTE
+    message: gRPC server reflection exposes service schemas; disable in production unless required (CWE-200).
+    metadata:
+      cwe: CWE-200
+    pattern: reflection.Register($SRV)
+  - id: H-GO-027
+    concern: security
+    name: gin-trust-all-proxies
+    languages: [go]
+    severity: WARNING
+    message: Gin trusts forwarded IP headers from all IPv4 or IPv6 proxies (CWE-348).
+    metadata:
+      cwe: CWE-348
+    pattern-either:
+      - pattern: $R.SetTrustedProxies([]string{"0.0.0.0/0"})
+      - pattern: $R.SetTrustedProxies([]string{"::/0"})
+  - id: H-GO-028
+    concern: security
+    name: cookie-not-httponly
+    languages: [go]
+    severity: WARNING
+    message: HTTP cookie explicitly sets HttpOnly false, exposing it to client-side scripts (CWE-1004).
+    metadata:
+      cwe: CWE-1004
+    pattern: "HttpOnly: false"

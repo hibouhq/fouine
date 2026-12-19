@@ -33,7 +33,7 @@ use fouine_taint::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ENGINE_IR_VERSION: &str = "fouine.ir.v26";
+pub const ENGINE_IR_VERSION: &str = "fouine.ir.v27";
 
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -1848,7 +1848,7 @@ fn extract_or_load_iac_units(
         if let Some(d) = inv_digest {
             buf.extend_from_slice(d.as_bytes());
         }
-        ContentDigest::hash("fouine.iac.workspace.v13", &[&buf])
+        ContentDigest::hash("fouine.iac.workspace.v14", &[&buf])
     });
 
     if let (Some(cas), Some(key)) = (cas, iac_key)

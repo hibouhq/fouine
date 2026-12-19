@@ -132,4 +132,15 @@ public class SecurityFixture {
         // ok: H-JAVA-031
         netty.trustManager(TrustManagerFactory.getInstance("PKIX"));
     }
+
+    Class<?> loadDynamic(String name, ClassLoader loader) throws Exception {
+        // ruleid: H-JAVA-032
+        Class.forName(name);
+        // ruleid: H-JAVA-032
+        Class.forName(name, false, loader);
+        // ok: H-JAVA-032
+        Class.forName("java.lang.String", false, loader);
+        // ok: H-JAVA-032
+        return Class.forName("java.lang.String");
+    }
 }

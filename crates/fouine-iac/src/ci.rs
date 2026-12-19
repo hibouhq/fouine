@@ -1312,6 +1312,62 @@ pub fn analyze_github_actions_with_snippets(
     (facts, snippets)
 }
 
+fn extract_gitlab_image_name(val: Option<&Value>) -> Option<&str> {
+    match val? {
+        Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Value::Object(map) => map
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn image_is_mutable_or_untagged(img: &str) -> bool {
+    if img.is_empty() || img.contains("@sha256:") || img.contains('$') {
+        return false;
+    }
+    let last_seg = img.rsplit('/').next().unwrap_or(img);
+    img.ends_with(":latest") || !last_seg.contains(':')
+}
+
+fn variables_map_has_inline_secret(val: Option<&Value>) -> bool {
+    let Some(map) = val.and_then(Value::as_object) else {
+        return false;
+    };
+    const SENSITIVE_KEYS: &[&str] = &[
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "TOKEN",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+    ];
+    for (k, v) in map {
+        let ku = k.to_ascii_uppercase();
+        if !SENSITIVE_KEYS.iter().any(|needle| ku.contains(needle)) {
+            continue;
+        }
+        let (raw_val, masked) = match v {
+            Value::String(s) => (s.trim(), false),
+            Value::Object(obj) => (
+                obj.get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or(""),
+                obj.get("masked").and_then(Value::as_bool) == Some(true),
+            ),
+            _ => ("", false),
+        };
+        if !masked && !raw_val.is_empty() && !raw_val.starts_with('$') {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_gitlab_jobs(
     cur_path: &RepoPath,
     cur_src: &str,
@@ -1425,6 +1481,11 @@ fn collect_gitlab_jobs(
     file_attrs.insert("source_kind".to_string(), "gitlab_ci".to_string());
     let file_has_cache = doc.get("cache").is_some();
     file_attrs.insert("uses_cache".to_string(), file_has_cache.to_string());
+    if variables_map_has_inline_secret(doc.get("variables")) {
+        file_attrs.insert("declares_inline_secret_variable".into(), "true".into());
+    }
+    let default_gitlab_image = extract_gitlab_image_name(doc.get("image"))
+        .or_else(|| extract_gitlab_image_name(doc.pointer("/default/image")));
     let line_idx = YamlLineIndex::new(cur_src);
     let mut scan_cursor = 0usize;
     let top_vars = collect_env_map(cur_path, &line_idx, doc.get("variables")).keys;
@@ -1601,6 +1662,14 @@ fn collect_gitlab_jobs(
         );
         if let Some(stage) = job_obj.get("stage").and_then(Value::as_str) {
             attrs.insert("stage".to_string(), stage.to_string());
+        }
+        let effective_image =
+            extract_gitlab_image_name(job_obj.get("image")).or(default_gitlab_image);
+        if effective_image.is_some_and(image_is_mutable_or_untagged) {
+            attrs.insert("uses_mutable_latest_image".into(), "true".into());
+        }
+        if variables_map_has_inline_secret(job_obj.get("variables")) {
+            attrs.insert("declares_inline_secret_variable".into(), "true".into());
         }
         facts.resources.push(ResourceNode {
             id: format!("gitlab-job:{}:{job_name}", cur_path.as_str()),

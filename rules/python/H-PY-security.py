@@ -83,3 +83,13 @@ def test_cases(user_input, data, url, xml_path, app):
     app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"])
     # ok: H-PY-025
     app.add_middleware(CORSMiddleware, allow_origins=["https://app.example.invalid"], allow_credentials=True)
+
+    # ruleid: H-PY-026
+    csrf_exempt(handle_post)
+
+    # ruleid: H-PY-027
+    tar.extractall("/tmp/out")
+    # ok: H-PY-027
+    tar.extractall("/tmp/out", filter="data")
+    # ok: H-PY-027
+    tar.extractall("/tmp/out", filter='data')

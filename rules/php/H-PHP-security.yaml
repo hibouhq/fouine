@@ -99,3 +99,30 @@ rules:
       - pattern: Model::unguard()
       - pattern: Eloquent::unguard()
       - pattern: $M->forceFill($DATA)
+  - id: H-PHP-014
+    concern: security
+    name: curl-ssl-verifyhost-disabled
+    languages: [php]
+    severity: ERROR
+    message: cURL disables TLS hostname verification via CURLOPT_SSL_VERIFYHOST (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYHOST, 0)
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYHOST, false)
+  - id: H-PHP-015
+    concern: security
+    name: session-cookie-httponly-disabled
+    languages: [php]
+    severity: WARNING
+    message: Session cookie HttpOnly flag is explicitly disabled, exposing session IDs to scripts (CWE-1004).
+    metadata:
+      cwe: CWE-1004
+    patterns:
+      - pattern: ini_set($KEY, $VAL)
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: '^["'']session\.cookie_httponly["'']$'
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: '^["'']?0["'']?$'

@@ -290,6 +290,8 @@ fn is_active_code_or_iac_domain(domain: &str) -> bool {
             | "ARM"
             | "ANS"
             | "OAS"
+            | "GHA"
+            | "GLCI"
             | "META"
     )
 }
@@ -354,7 +356,7 @@ fn domain_matches_langs(domain: &str, langs: &[String]) -> bool {
         }
         "K8S" => langs.iter().all(|l| l == "kubernetes" || l == "helm"),
         "TF" | "CFN" | "ARM" => langs == ["terraform"],
-        "ANS" | "OAS" => langs == ["kubernetes"],
+        "ANS" | "OAS" | "GHA" | "GLCI" => langs == ["kubernetes"],
         "DOCKER" => langs == ["dockerfile"],
         "META" => !langs.iter().any(|l| l == "unknown"),
         _ => false,
@@ -391,6 +393,8 @@ fn validate_name(rel: &str, id: &str, domain: &str, name: &str) {
         "ARM" => &["arm-"],
         "ANS" => &["ans-", "ansible-"],
         "OAS" => &["oas-", "openapi-"],
+        "GHA" => &["gha-", "github-actions-", "github-workflow-"],
+        "GLCI" => &["glci-", "gitlab-", "gitlab-ci-"],
         "TF" => &["tf-", "terraform-", "hcl-"],
         "DOCKER" => &["docker-", "dockerfile-"],
         "SEC" => &["sec-", "secret-", "secrets-"],

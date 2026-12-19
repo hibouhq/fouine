@@ -57,16 +57,22 @@ sinks:
     call_suffixes: [raw_sql, execute_unprepared, "diesel::sql_query", "sqlx::query", "sqlx::raw_sql", "Statement::from_string"]
   - category: cmd-exec
     arg_slot: 0
-    call_suffixes: ["Command::new"]
+    call_suffixes: ["Command::new", "tokio::process::Command::new"]
   - category: cmd-exec
     sink_on_receiver: true
     method_names: [output, spawn, status]
   - category: path-traversal
     arg_slot: 0
-    call_suffixes: ["fs::read", "fs::read_to_string", "fs::write", "fs::remove_file", "fs::remove_dir_all", "File::open", "File::create"]
+    call_suffixes: ["fs::read", "fs::read_to_string", "fs::write", "fs::remove_file", "fs::remove_dir_all", "tokio::fs::read", "tokio::fs::read_to_string", "tokio::fs::write", "tokio::fs::remove_file", "File::open", "File::create"]
   - category: ssrf-http
     arg_slot: 0
-    call_suffixes: ["reqwest::get", "reqwest::Client::get", "reqwest::Client::post"]
+    call_suffixes: ["reqwest::get", "reqwest::Client::get", "reqwest::Client::post", "reqwest::Client::put", "reqwest::Client::delete"]
   - category: open-redirect
     arg_slot: 0
     call_suffixes: ["Redirect::to", "Redirect::temporary", "Redirect::permanent"]
+
+return_types:
+  - call_equals: [Command::new, std::process::Command::new, tokio::process::Command::new]
+    return_types: [Command]
+  - call_equals: [reqwest::Client::new]
+    return_types: [reqwest::Client]

@@ -83,3 +83,27 @@ rules:
     pattern-either:
       - pattern: SSL_CTX_set_verify($CONTEXT, SSL_VERIFY_NONE, $CALLBACK)
       - pattern: SSL_set_verify($CONNECTION, SSL_VERIFY_NONE, $CALLBACK)
+  - id: H-CPP-010
+    concern: security
+    name: dynamic-system-popen
+    languages: [c, cpp]
+    severity: WARNING
+    message: Passing a dynamic command string to system() or popen() risks OS command injection (CWE-78).
+    metadata:
+      cwe: CWE-78
+    pattern-either:
+      - patterns:
+          - pattern: system($CMD)
+          - pattern-not: system("...")
+      - patterns:
+          - pattern: popen($CMD, $MODE)
+          - pattern-not: popen("...", $MODE)
+  - id: H-CPP-011
+    concern: reliability
+    name: unbounded-alloca
+    languages: [c, cpp]
+    severity: WARNING
+    message: Stack allocation via alloca() cannot report failure and can overflow the stack on large inputs.
+    pattern-either:
+      - pattern: alloca($SZ)
+      - pattern: __builtin_alloca($SZ)

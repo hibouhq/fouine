@@ -344,10 +344,61 @@ fn extract_k8s_resource(
 
                         if let Some(img) = container.get("image").and_then(|v| v.as_str()) {
                             c_attrs.insert("image".into(), img.to_string());
+                            let image_unpinned = !img.is_empty()
+                                && !img.contains("@sha256:")
+                                && !img.contains("{{")
+                                && !img.contains('$');
+                            let last_seg = img.rsplit('/').next().unwrap_or(img);
+                            let tag = last_seg.split_once(':').map(|(_, t)| t);
+                            if image_unpinned && tag.is_none() {
+                                c_attrs.insert("untagged_image".into(), "true".into());
+                            }
+                            if let Some(pull_policy) =
+                                container.get("imagePullPolicy").and_then(Value::as_str)
+                            {
+                                c_attrs.insert("imagePullPolicy".into(), pull_policy.to_string());
+                                let mutable_tag = tag.is_none()
+                                    || matches!(
+                                        tag,
+                                        Some(
+                                            "latest"
+                                                | "dev"
+                                                | "nightly"
+                                                | "canary"
+                                                | "main"
+                                                | "master"
+                                        )
+                                    );
+                                if pull_policy == "Never"
+                                    || (pull_policy == "IfNotPresent"
+                                        && image_unpinned
+                                        && mutable_tag)
+                                {
+                                    c_attrs
+                                        .insert("mutable_cached_pull_policy".into(), "true".into());
+                                }
+                            }
                             if let (_, Some(orig)) =
                                 find_key_span(path, doc_src, doc_offset, img, provenance)
                             {
                                 c_origins.insert("image".into(), orig);
+                            }
+                        }
+                        if matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")
+                            && role == "app"
+                        {
+                            if container.pointer("/resources/limits/memory").is_none() {
+                                c_attrs.insert("missing_memory_limit".into(), "true".into());
+                            }
+                            let exposes_ports = container
+                                .get("ports")
+                                .and_then(Value::as_array)
+                                .is_some_and(|p| !p.is_empty());
+                            if exposes_ports
+                                && container.get("readinessProbe").is_none()
+                                && container.get("livenessProbe").is_none()
+                            {
+                                c_attrs.insert("missing_health_probes".into(), "true".into());
                             }
                         }
 

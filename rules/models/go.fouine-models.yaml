@@ -19,6 +19,9 @@ sources:
       - .FormFile
       - .PathValue
       - .Cookie
+      - .BodyParser
+      - .QueryParams
+      - .FormParams
     call_equals: [chi.URLParam, mux.Vars]
   - category: http-input
     method_names: [Query]
@@ -89,13 +92,16 @@ sinks:
   - category: open-redirect
     arg_slot: 2
     call_equals: [http.Redirect]
+  - category: open-redirect
+    arg_slot: 1
+    call_suffixes: [.Redirect]
   - category: ssti-template
     arg_slot: 0
     call_suffixes: [.Parse]
     receiver_types: [template.Template]
 
 return_types:
-  - call_equals: [sql.Open]
+  - call_equals: [sql.Open, sqlx.Open, sqlx.Connect, pgx.Connect, pgxpool.New]
     return_types: [sql.DB]
   - receiver_types: [sql.DB, sql.Tx, sql.Conn]
     method_names: [Prepare, PrepareContext]

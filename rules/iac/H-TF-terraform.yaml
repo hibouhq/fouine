@@ -271,3 +271,99 @@ rules:
         - attr: ipv4_enabled
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-TF-019
+    concern: security
+    name: aws-cloudtrail-logging-disabled
+    languages: [terraform]
+    cwe: [CWE-778]
+    severity: ERROR
+    message: "Terraform CloudTrail `{id}` disables event logging via enable_logging = false (CWE-778)."
+    match:
+      kinds: [aws_cloudtrail]
+      where:
+        - attr: enable_logging
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-020
+    concern: security
+    name: aws-cloudtrail-validation-disabled
+    languages: [terraform]
+    cwe: [CWE-353]
+    severity: WARNING
+    message: "Terraform CloudTrail `{id}` disables log file integrity validation (CWE-353)."
+    match:
+      kinds: [aws_cloudtrail]
+      where:
+        - attr: enable_log_file_validation
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-021
+    concern: reliability
+    name: aws-s3-versioning-suspended
+    languages: [terraform]
+    severity: WARNING
+    message: "Terraform S3 bucket versioning `{id}` is suspended or disabled, risking unrecoverable overwrites or deletes."
+    match:
+      kinds: [aws_s3_bucket_versioning]
+      where:
+        - attr: status
+          op: in
+          values: ['"Suspended"', '"Disabled"', Suspended, Disabled]
+  - kind: GraphRule
+    id: H-TF-022
+    concern: reliability
+    name: aws-rds-backup-disabled
+    languages: [terraform]
+    severity: WARNING
+    message: "Terraform RDS resource `{id}` sets backup_retention_period = 0, disabling automated backups."
+    match:
+      kinds: [aws_db_instance, aws_rds_cluster]
+      where:
+        - attr: backup_retention_period
+          op: eq
+          value: "0"
+  - kind: GraphRule
+    id: H-TF-023
+    concern: security
+    name: azure-aks-rbac-disabled
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform AKS cluster `{id}` disables Kubernetes RBAC (CWE-284)."
+    match:
+      kinds: [azurerm_kubernetes_cluster]
+      where:
+        - attr: role_based_access_control_enabled
+          op: eq
+          value: "false"
+  - kind: GraphRule
+    id: H-TF-024
+    concern: security
+    name: gcp-gke-legacy-abac-enabled
+    languages: [terraform]
+    cwe: [CWE-284]
+    severity: ERROR
+    message: "Terraform GKE cluster `{id}` enables legacy ABAC authorization (CWE-284)."
+    match:
+      kinds: [google_container_cluster]
+      where:
+        - attr: enable_legacy_abac
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-TF-025
+    concern: security
+    name: gcp-gke-logging-disabled
+    languages: [terraform]
+    cwe: [CWE-778]
+    severity: WARNING
+    message: "Terraform GKE cluster `{id}` disables control-plane/workload logging via logging_service = \"none\" (CWE-778)."
+    match:
+      kinds: [google_container_cluster]
+      where:
+        - attr: logging_service
+          op: in
+          values: ['"none"', none]

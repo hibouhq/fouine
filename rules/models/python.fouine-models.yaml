@@ -64,7 +64,7 @@ sinks:
     call_suffixes: [.read_text, .read_bytes, .write_text, .write_bytes]
   - category: ssrf-http
     arg_slot: 0
-    call_equals: [requests.get, requests.post, requests.put, requests.delete, requests.patch, requests.request, urllib.request.urlopen, httpx.get, httpx.post, aiohttp.ClientSession.get]
+    call_equals: [requests.get, requests.post, requests.put, requests.delete, requests.patch, requests.request, urllib.request.urlopen, httpx.get, httpx.post, httpx.request, aiohttp.ClientSession.get]
   - category: deserialization
     arg_slot: 0
     call_equals: [pickle.loads, pickle.load, marshal.loads, shelve.open, yaml.unsafe_load, jsonpickle.decode]

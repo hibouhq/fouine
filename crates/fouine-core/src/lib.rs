@@ -117,7 +117,7 @@ impl SymbolId {
 /// Canonical closed domain registry for official `H-<DOMAIN>-<NNN>` rule IDs (`ADR-016 §1.2`).
 pub const OFFICIAL_DOMAINS: &[&str] = &[
     "JAVA", "GO", "RUST", "TS", "PY", "CS", "KT", "PHP", "CPP", "RB", "SH", "K8S", "TF", "DOCKER",
-    "CFN", "ARM", "ANS", "OAS", "SEC", "META",
+    "CFN", "ARM", "ANS", "OAS", "GHA", "GLCI", "SEC", "META",
 ];
 
 /// Compact Hibou rule identifier (e.g. `H-JAVA-001`, `H-K8S-001`, `H-SEC-001`, `H-META-001`) or external `<owner>/<id>`.

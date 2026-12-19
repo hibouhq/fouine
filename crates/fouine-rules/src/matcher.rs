@@ -869,6 +869,11 @@ fn collect_leaf_tokens<'a>(tree: &'a Tree, src: &'a str) -> Vec<SrcToken<'a>> {
                     node.named_child(i)
                         .is_none_or(|c| c.kind() != "template_substitution")
                 }))
+            || (kind == "encapsed_string"
+                && (0..node.named_child_count()).all(|i| {
+                    node.named_child(i)
+                        .is_none_or(|c| matches!(c.kind(), "string_content" | "escape_sequence"))
+                }))
         {
             let s = node.start_byte();
             let e = node.end_byte();
@@ -958,6 +963,59 @@ fn collect_leaf_tokens<'a>(tree: &'a Tree, src: &'a str) -> Vec<SrcToken<'a>> {
                             end: base + trimmed.len(),
                             newline_before: false,
                         });
+                    } else if kind == "simple_symbol"
+                        && trimmed.len() > 1
+                        && trimmed.starts_with(':')
+                    {
+                        let lead = txt.len() - txt.trim_start().len();
+                        let base = s + lead;
+                        let sym_body = &trimmed[1..];
+                        if sym_body.len() > 1
+                            && sym_body.ends_with(['!', '?'])
+                            && sym_body[..sym_body.len() - 1]
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_')
+                        {
+                            let tail = trimmed.len() - 1;
+                            out.push(SrcToken {
+                                text: &trimmed[..1],
+                                start: base,
+                                end: base + 1,
+                                newline_before,
+                            });
+                            out.push(SrcToken {
+                                text: &trimmed[1..tail],
+                                start: base + 1,
+                                end: base + tail,
+                                newline_before: false,
+                            });
+                            out.push(SrcToken {
+                                text: &trimmed[tail..],
+                                start: base + tail,
+                                end: base + trimmed.len(),
+                                newline_before: false,
+                            });
+                        } else if sym_body.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            out.push(SrcToken {
+                                text: &trimmed[..1],
+                                start: base,
+                                end: base + 1,
+                                newline_before,
+                            });
+                            out.push(SrcToken {
+                                text: sym_body,
+                                start: base + 1,
+                                end: base + trimmed.len(),
+                                newline_before: false,
+                            });
+                        } else {
+                            out.push(SrcToken {
+                                text: trimmed,
+                                start: s,
+                                end: e,
+                                newline_before,
+                            });
+                        }
                     } else {
                         out.push(SrcToken {
                             text: trimmed,

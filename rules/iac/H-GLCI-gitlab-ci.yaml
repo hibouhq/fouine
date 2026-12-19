@@ -1,0 +1,44 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-GLCI-001
+    concern: maintainability
+    name: deprecated-only-except
+    languages: [kubernetes]
+    severity: WARNING
+    message: "GitLab CI job `{name}` uses deprecated only/except keywords instead of rules."
+    match:
+      kinds: [GitLabCiJob]
+      where:
+        - attr: deprecated_syntax
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GLCI-002
+    concern: security
+    name: mutable-latest-image
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "GitLab CI job `{name}` uses an untagged or ':latest' container image without a pinned version or digest (CWE-829)."
+    match:
+      kinds: [GitLabCiJob]
+      where:
+        - attr: uses_mutable_latest_image
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GLCI-003
+    concern: security
+    name: inline-secret-variable
+    languages: [kubernetes]
+    cwe: [CWE-532]
+    severity: WARNING
+    message: "GitLab CI `{name}` declares an inline literal secret-like variable instead of a masked CI/CD variable reference (CWE-532)."
+    match:
+      kinds: [GitLabCiFile, GitLabCiJob]
+      where:
+        - attr: declares_inline_secret_variable
+          op: eq
+          value: "true"

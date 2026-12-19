@@ -41,4 +41,35 @@ pub fn test_cases(builder: reqwest::ClientBuilder, validation: &mut Validation, 
     let _g = mu.lock().unwrap();
     // ok: H-RUST-017
     let _g2 = mu.lock();
+
+    // ruleid: H-RUST-018
+    let _c1 = CorsLayer::permissive();
+    // ruleid: H-RUST-018
+    let _c2 = CorsLayer::very_permissive();
+    // ok: H-RUST-018
+    let _c3 = CorsLayer::new();
+
+    // ruleid: H-RUST-019
+    let _s1 = unsafe { CStr::from_ptr(raw_ptr) };
+    // ruleid: H-RUST-019
+    let _s2 = unsafe { std::ffi::CStr::from_ptr(raw_ptr) };
+    // ok: H-RUST-019
+    let _s3 = CStr::from_bytes_with_nul(b"ok\0");
+
+    // ruleid: H-RUST-020
+    let _sl1 = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+    // ruleid: H-RUST-020
+    let _sl2 = unsafe { slice::from_raw_parts_mut(mut_ptr, len) };
+
+    // ruleid: H-RUST-021
+    let _b = unsafe { Box::from_raw(mut_ptr) };
+    // ok: H-RUST-021
+    let _b2 = Box::new(1);
+
+    // ruleid: H-RUST-022
+    std::env::set_var("MODE", "prod");
+    // ruleid: H-RUST-022
+    env::remove_var("MODE");
+    // ok: H-RUST-022
+    let _v = std::env::var("MODE");
 }

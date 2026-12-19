@@ -385,7 +385,7 @@ fn pairs() -> Vec<(String, Files, Files)> {
         ),
     ));
     cases.push((
-        "H-SH-010".into(),
+        "H-GHA-001".into(),
         one(
             ".github/workflows/ci.yml",
             "name: ci\non: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: echo build\n".into(),
@@ -396,7 +396,7 @@ fn pairs() -> Vec<(String, Files, Files)> {
         ),
     ));
     cases.push((
-        "H-SH-011".into(),
+        "H-GHA-002".into(),
         one(
             ".github/workflows/ci.yml",
             "name: ci\non: push\npermissions: write-all\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n".into(),
@@ -407,7 +407,7 @@ fn pairs() -> Vec<(String, Files, Files)> {
         ),
     ));
     cases.push((
-        "H-SH-012".into(),
+        "H-GHA-003".into(),
         one(
             ".github/workflows/ci.yml",
             "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n".into(),
@@ -418,7 +418,7 @@ fn pairs() -> Vec<(String, Files, Files)> {
         ),
     ));
     cases.push((
-        "H-SH-013".into(),
+        "H-GLCI-001".into(),
         one(
             ".gitlab-ci.yml",
             "build:\n  stage: build\n  only:\n    - main\n  script:\n    - echo ok\n".into(),
@@ -737,6 +737,150 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
         oas_server(""),
         oas_server(
             "    variables:\n      tenant:\n        default: app\n        enum: [app, docs]\n",
+        ),
+    ));
+
+    cases.push((
+        "H-K8S-018".into(),
+        one("pod.yaml", pod("restartPolicy: Always", "image: nginx")),
+        one(
+            "pod.yaml",
+            pod("restartPolicy: Always", "image: nginx:1.27"),
+        ),
+    ));
+    cases.push((
+        "H-K8S-019".into(),
+        one(
+            "pod.yaml",
+            pod(
+                "restartPolicy: Always",
+                "image: app:1\n      imagePullPolicy: Never",
+            ),
+        ),
+        one(
+            "pod.yaml",
+            pod(
+                "restartPolicy: Always",
+                "image: app:1\n      imagePullPolicy: IfNotPresent",
+            ),
+        ),
+    ));
+    let deployment_with_policy = |container_extra: &str| {
+        let mut files = one(
+            "deploy.yaml",
+            format!(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: web, namespace: team, labels: {{app: web}}}}\nspec:\n  selector: {{matchLabels: {{app: web}}}}\n  template:\n    metadata: {{labels: {{app: web}}}}\n    spec:\n      containers:\n        - name: web\n          image: app:1\n{container_extra}\n"
+            ),
+        );
+        files.insert(
+            RepoPath::new("netpol.yaml").unwrap(),
+            "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata: {name: web-np, namespace: team}\nspec:\n  podSelector: {matchLabels: {app: web}}\n".into(),
+        );
+        files
+    };
+    cases.push((
+        "H-K8S-020".into(),
+        deployment_with_policy(""),
+        deployment_with_policy("          resources: {limits: {memory: 256Mi}}"),
+    ));
+    cases.push((
+        "H-K8S-021".into(),
+        deployment_with_policy(
+            "          resources: {limits: {memory: 256Mi}}\n          ports: [{containerPort: 8080}]",
+        ),
+        deployment_with_policy(
+            "          resources: {limits: {memory: 256Mi}}\n          ports: [{containerPort: 8080}]\n          readinessProbe: {tcpSocket: {port: 8080}}",
+        ),
+    ));
+
+    let tf_res = |kind, body| {
+        one(
+            "main.tf",
+            format!("resource \"{kind}\" \"sample\" {{\n  {body}\n}}\n"),
+        )
+    };
+    cases.push((
+        "H-TF-019".into(),
+        tf_res("aws_cloudtrail", "enable_logging = false"),
+        tf_res("aws_cloudtrail", "enable_logging = true"),
+    ));
+    cases.push((
+        "H-TF-020".into(),
+        tf_res("aws_cloudtrail", "enable_log_file_validation = false"),
+        tf_res("aws_cloudtrail", "enable_log_file_validation = true"),
+    ));
+    cases.push((
+        "H-TF-021".into(),
+        tf_res(
+            "aws_s3_bucket_versioning",
+            "versioning_configuration {\n    status = \"Suspended\"\n  }",
+        ),
+        tf_res(
+            "aws_s3_bucket_versioning",
+            "versioning_configuration {\n    status = \"Enabled\"\n  }",
+        ),
+    ));
+    cases.push((
+        "H-TF-022".into(),
+        tf_res("aws_db_instance", "backup_retention_period = 0"),
+        tf_res("aws_db_instance", "backup_retention_period = 7"),
+    ));
+    cases.push((
+        "H-TF-023".into(),
+        tf_res(
+            "azurerm_kubernetes_cluster",
+            "role_based_access_control_enabled = false",
+        ),
+        tf_res(
+            "azurerm_kubernetes_cluster",
+            "role_based_access_control_enabled = true",
+        ),
+    ));
+    cases.push((
+        "H-TF-024".into(),
+        tf_res("google_container_cluster", "enable_legacy_abac = true"),
+        tf_res("google_container_cluster", "enable_legacy_abac = false"),
+    ));
+    cases.push((
+        "H-TF-025".into(),
+        tf_res("google_container_cluster", "logging_service = \"none\""),
+        tf_res(
+            "google_container_cluster",
+            "logging_service = \"logging.googleapis.com/kubernetes\"",
+        ),
+    ));
+
+    cases.push((
+        "H-GLCI-002".into(),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  image: alpine:latest\n  script:\n    - echo ok\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  image: alpine:3.20\n  script:\n    - echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GLCI-003".into(),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  variables:\n    API_TOKEN: fixture-value\n  script:\n    - echo ok\n".into(),
+        ),
+        one(
+            ".gitlab-ci.yml",
+            "build:\n  stage: build\n  variables:\n    API_TOKEN: $CI_API_TOKEN\n  script:\n    - echo ok\n".into(),
+        ),
+    ));
+    cases.push((
+        "H-GHA-004".into(),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: pull_request_target\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/cache@0123456789abcdef0123456789abcdef01234567\n".into(),
+        ),
+        one(
+            ".github/workflows/ci.yml",
+            "name: ci\non: pull_request\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/cache@0123456789abcdef0123456789abcdef01234567\n".into(),
         ),
     ));
 }

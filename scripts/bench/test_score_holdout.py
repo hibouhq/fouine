@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from score_holdout import require_complete_scan
+from score_holdout import require_complete_scan, validate_comparison_tool
 
 
 class CoverageTests(unittest.TestCase):
@@ -25,3 +25,10 @@ class CoverageTests(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 require_complete_scan(invalid)
+
+    def test_comparison_tool_allowlist_and_blocks(self):
+        validate_comparison_tool("trivy")
+        validate_comparison_tool("TRIVY")
+        for blocked in ("tflint", "gosec", "flawfinder", "grype", "osv-scanner", "unknown-tool"):
+            with self.subTest(tool=blocked), self.assertRaises(ValueError):
+                validate_comparison_tool(blocked)

@@ -170,3 +170,24 @@ rules:
     pattern-either:
       - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
       - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_credentials=True, ..., allow_origins=["*"], ...)
+  - id: H-PY-026
+    concern: security
+    name: django-csrf-exempt
+    languages: [python]
+    severity: WARNING
+    message: Django csrf_exempt() disables CSRF protection for the wrapped view (CWE-352).
+    metadata:
+      cwe: CWE-352
+    pattern: csrf_exempt($VIEW)
+  - id: H-PY-027
+    concern: security
+    name: tarfile-extractall-unfiltered
+    languages: [python]
+    severity: WARNING
+    message: tarfile.extractall() without filter="data" can extract unsafe paths or symlinks (CWE-22).
+    metadata:
+      cwe: CWE-22
+    patterns:
+      - pattern: $T.extractall(...)
+      - pattern-not: $T.extractall(..., filter="data")
+      - pattern-not: $T.extractall(..., filter='data')

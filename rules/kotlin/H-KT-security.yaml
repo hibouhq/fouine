@@ -33,6 +33,7 @@ rules:
       - pattern: Random()
   - id: H-KT-010
     concern: security
+    tags: [android]
     name: webview-javascript-enabled
     languages: [kotlin]
     severity: WARNING
@@ -42,3 +43,62 @@ rules:
     pattern-either:
       - pattern: javaScriptEnabled = true
       - pattern: setJavaScriptEnabled(true)
+  - id: H-KT-011
+    concern: security
+    name: ktor-cors-any-host
+    languages: [kotlin]
+    severity: WARNING
+    message: Ktor CORS configuration allows requests from any host via anyHost() (CWE-942).
+    metadata:
+      cwe: CWE-942
+    pattern: anyHost()
+  - id: H-KT-012
+    concern: security
+    name: hostname-verifier-allow-all
+    languages: [kotlin]
+    severity: ERROR
+    message: TLS hostname verifier accepts every host, enabling man-in-the-middle attacks (CWE-295).
+    metadata:
+      cwe: CWE-295
+    pattern-either:
+      - pattern: HostnameVerifier { _, _ -> true }
+      - pattern: HostnameVerifier { $H, $S -> true }
+      - pattern: ALLOW_ALL_HOSTNAME_VERIFIER
+  - id: H-KT-013
+    concern: security
+    tags: [android]
+    name: webview-universal-file-access
+    languages: [kotlin]
+    severity: ERROR
+    message: WebView enables file URL cross-origin access, risking local file exfiltration (CWE-200).
+    metadata:
+      cwe: CWE-200
+    pattern-either:
+      - pattern: allowUniversalAccessFromFileURLs = true
+      - pattern: setAllowUniversalAccessFromFileURLs(true)
+      - pattern: allowFileAccessFromFileURLs = true
+      - pattern: setAllowFileAccessFromFileURLs(true)
+  - id: H-KT-014
+    concern: security
+    tags: [android]
+    name: webview-javascript-interface
+    languages: [kotlin]
+    severity: WARNING
+    message: WebView exposes a native object via addJavascriptInterface(); restrict origins and annotated methods (CWE-749).
+    metadata:
+      cwe: CWE-749
+    pattern: $W.addJavascriptInterface($OBJ, $NAME)
+  - id: H-KT-015
+    concern: security
+    tags: [android]
+    name: android-world-accessible-mode
+    languages: [kotlin]
+    severity: ERROR
+    message: Android world-readable or world-writable storage mode exposes app data to other apps (CWE-732).
+    metadata:
+      cwe: CWE-732
+    pattern-either:
+      - pattern: MODE_WORLD_READABLE
+      - pattern: MODE_WORLD_WRITEABLE
+      - pattern: Context.MODE_WORLD_READABLE
+      - pattern: Context.MODE_WORLD_WRITEABLE

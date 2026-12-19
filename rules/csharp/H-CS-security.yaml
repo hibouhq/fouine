@@ -85,3 +85,25 @@ rules:
       - patterns:
           - pattern: new HtmlString($X)
           - pattern-not: new HtmlString("...")
+  - id: H-CS-016
+    concern: security
+    name: aspnet-ignore-antiforgery
+    languages: [csharp]
+    severity: WARNING
+    message: IgnoreAntiforgeryTokenAttribute disables ASP.NET Core CSRF validation (CWE-352).
+    metadata:
+      cwe: CWE-352
+    pattern: new IgnoreAntiforgeryTokenAttribute()
+  - id: H-CS-017
+    concern: security
+    name: newtonsoft-typenamehandling
+    languages: [csharp]
+    severity: ERROR
+    message: Newtonsoft.Json TypeNameHandling enables arbitrary polymorphic type deserialization (CWE-502).
+    metadata:
+      cwe: CWE-502
+    pattern-either:
+      - pattern: TypeNameHandling.All
+      - pattern: TypeNameHandling.Auto
+      - pattern: TypeNameHandling.Objects
+      - pattern: TypeNameHandling.Arrays

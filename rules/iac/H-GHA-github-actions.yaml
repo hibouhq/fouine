@@ -1,0 +1,68 @@
+apiVersion: fouine.hibou.dev/v1
+kind: RuleSet
+rules:
+  - kind: GraphRule
+    id: H-GHA-001
+    concern: security
+    name: pull-request-target-checkout
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: ERROR
+    message: "GitHub Actions job `{name}` checks out untrusted pull request head under a privileged trigger before running a script (CWE-829)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: untrusted_trigger
+          op: eq
+          value: "true"
+        - attr: checks_out_pr_head
+          op: eq
+          value: "true"
+        - attr: runs_script_after_checkout
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GHA-002
+    concern: security
+    name: write-all-permissions
+    languages: [kubernetes]
+    cwe: [CWE-250]
+    severity: ERROR
+    message: "GitHub Actions job `{name}` uses overly broad write permissions instead of least privilege (CWE-250)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: write_all_permissions
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GHA-003
+    concern: security
+    name: unpinned-action
+    languages: [kubernetes]
+    cwe: [CWE-829]
+    severity: WARNING
+    message: "GitHub Actions job `{name}` uses a mutable reference. Pin actions and reusable workflows to a full commit SHA and images to a digest (CWE-829)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: has_unpinned_action
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-GHA-004
+    concern: security
+    name: untrusted-trigger-cache
+    languages: [kubernetes]
+    cwe: [CWE-345]
+    severity: WARNING
+    message: "GitHub Actions job `{name}` uses cache under an untrusted privileged trigger, risking cache poisoning (CWE-345)."
+    match:
+      kinds: [GitHubWorkflowJob]
+      where:
+        - attr: untrusted_trigger
+          op: eq
+          value: "true"
+        - attr: uses_cache
+          op: eq
+          value: "true"

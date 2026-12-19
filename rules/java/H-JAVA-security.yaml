@@ -194,3 +194,18 @@ rules:
     pattern-either:
       - pattern: $B.trustManager(InsecureTrustManagerFactory.INSTANCE)
       - pattern: $B.setSSLHostnameVerifier(NoopHostnameVerifier.INSTANCE)
+  - id: H-JAVA-032
+    concern: security
+    name: unsafe-reflection-forname
+    languages: [java]
+    severity: WARNING
+    message: Dynamic Class.forName() loads an arbitrary class; validate against a strict allowlist (CWE-470).
+    metadata:
+      cwe: CWE-470
+    pattern-either:
+      - patterns:
+          - pattern: Class.forName($CLS)
+          - pattern-not: Class.forName("...")
+      - patterns:
+          - pattern: Class.forName($CLS, $INIT, $LOADER)
+          - pattern-not: Class.forName("...", $INIT, $LOADER)

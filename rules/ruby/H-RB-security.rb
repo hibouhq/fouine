@@ -80,4 +80,21 @@ def render_rails(fragment, params)
   params.permit!
   # ok: H-RB-009
   params.permit(:name, :email)
+
+  # ruleid: H-RB-010
+  skip_before_action(:verify_authenticity_token)
+  # ruleid: H-RB-010
+  skip_forgery_protection()
+  # ok: H-RB-010
+  protect_from_forgery(with: :exception)
+
+  # ruleid: H-RB-011
+  render(inline: fragment)
+  # ok: H-RB-011
+  render(inline: "<p>static</p>")
+
+  # ruleid: H-RB-012
+  ERB.new(fragment)
+  # ok: H-RB-012
+  ERB.new("<p>static</p>")
 end

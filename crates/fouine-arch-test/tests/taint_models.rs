@@ -131,3 +131,36 @@ fun probe() {
 "#;
     assert_hit_lines(&pack, "Probe.kt", source, "local/kotlin-cst-test", &[4]);
 }
+
+#[test]
+fn go_rust_and_kotlin_framework_taint_models_flow() {
+    let pack = CompiledRulePack::builtin_default();
+
+    let go_src = r#"package main
+import "github.com/gin-gonic/gin"
+func handler(c *gin.Context) {
+    next := c.QueryParam("next")
+    c.Redirect(302, next)
+    c.Redirect(302, "/home")
+}
+"#;
+    assert_hit_lines(&pack, "handler.go", go_src, "H-GO-006", &[5]);
+
+    let rust_src = r#"pub async fn read_user(Path(name): Path<String>) {
+    let _ = tokio::fs::read_to_string(name).await;
+    let _ = tokio::fs::read_to_string("/etc/hosts").await;
+}
+"#;
+    assert_hit_lines(&pack, "handler.rs", rust_src, "H-RUST-003", &[2]);
+
+    let kt_src = r#"@RestController
+class DbController {
+    @GetMapping
+    fun run(db: SQLiteDatabase, @RequestParam q: String) {
+        db.rawQuery("SELECT * FROM items WHERE k = " + q, null)
+        db.rawQuery("SELECT * FROM items", null)
+    }
+}
+"#;
+    assert_hit_lines(&pack, "DbController.kt", kt_src, "H-KT-001", &[5]);
+}

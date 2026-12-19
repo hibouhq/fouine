@@ -170,3 +170,23 @@ rules:
     metadata:
       cwe: CWE-79
     pattern: "dangerouslyAllowSVG: true"
+  - id: H-TS-028
+    concern: security
+    name: helmet-csp-disabled
+    languages: [ts]
+    severity: WARNING
+    message: Helmet disables Content-Security-Policy protection via contentSecurityPolicy false (CWE-79).
+    metadata:
+      cwe: CWE-79
+    pattern: "contentSecurityPolicy: false"
+  - id: H-TS-029
+    concern: security
+    name: object-setprototypeof
+    languages: [ts]
+    severity: WARNING
+    message: Dynamic Object.setPrototypeOf() can introduce prototype-pollution risks (CWE-1321).
+    metadata:
+      cwe: CWE-1321
+    patterns:
+      - pattern: Object.setPrototypeOf($O, $P)
+      - pattern-not: Object.setPrototypeOf($O, null)

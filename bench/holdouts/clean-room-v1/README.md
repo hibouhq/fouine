@@ -8,7 +8,7 @@ third-party tests, rules, or repositories.
 - **Blocked tools**: `tflint`, `gosec`, `flawfinder`, `grype`, `osv-scanner` remain blocked
 - **Purpose**: Reproducible local regression scorecard for Java (`H-JAVA-024..027`),
   C (`H-CPP-005`), TypeScript (`H-TS-022`), Shell (`H-SH-001..009`), Dockerfile,
-  and GitHub Actions (`H-SH-002` polyglot env taint, `H-SH-010`).
+  and GitHub Actions (`H-SH-002` polyglot env taint, `H-GHA-001`).
 
 Run offline scoring with:
 

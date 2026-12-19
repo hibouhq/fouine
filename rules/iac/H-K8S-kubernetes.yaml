@@ -242,3 +242,55 @@ rules:
         - attr: has_host_port
           op: eq
           value: "true"
+  - kind: GraphRule
+    id: H-K8S-018
+    concern: reliability
+    name: untagged-container-image
+    languages: [kubernetes, helm]
+    severity: WARNING
+    message: "Container `{name}` omits an image tag and digest; pin an explicit version tag or SHA-256 digest."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: untagged_image
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-019
+    concern: reliability
+    name: mutable-tag-cached-pull-policy
+    languages: [kubernetes, helm]
+    severity: WARNING
+    message: "Container `{name}` uses imagePullPolicy Never or IfNotPresent with a mutable or untagged image, risking stale node caches."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: mutable_cached_pull_policy
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-020
+    concern: reliability
+    name: workload-missing-memory-limit
+    languages: [kubernetes, helm]
+    severity: NOTE
+    message: "Controller container `{name}` does not define resources.limits.memory, risking node memory pressure or eviction."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: missing_memory_limit
+          op: eq
+          value: "true"
+  - kind: GraphRule
+    id: H-K8S-021
+    concern: reliability
+    name: service-missing-health-probes
+    languages: [kubernetes, helm]
+    severity: NOTE
+    message: "Controller container `{name}` exposes ports without defining a readinessProbe or livenessProbe."
+    match:
+      kinds: [K8sContainer]
+      where:
+        - attr: missing_health_probes
+          op: eq
+          value: "true"
