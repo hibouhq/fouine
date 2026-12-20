@@ -343,6 +343,84 @@ fn strip_migration_alias_prefix(body: &str) -> Option<(bool, &str)> {
 /// Returns an `H-META-001` notice message when a suppression justification is missing,
 /// empty, too short (< 4 alphanumeric characters), or boilerplate placeholder text
 /// (for example the literal `reason` inserted by an LSP quick-fix snippet).
+fn is_placeholder_phrase(s: &str) -> bool {
+    matches!(
+        s,
+        "reason"
+            | "reasons"
+            | "justification"
+            | "why this is safe"
+            | "explain"
+            | "explain why"
+            | "explanation"
+            | "add reason"
+            | "enter reason"
+            | "insert reason"
+            | "your reason"
+            | "your reason here"
+            | "reason here"
+            | "put reason"
+            | "put reason here"
+            | "placeholder"
+            | "todo"
+            | "fixme"
+            | "hack"
+            | "none"
+            | "null"
+            | "ignore"
+            | "ignored"
+            | "suppress"
+            | "suppressed"
+            | "skip"
+            | "skipped"
+            | "false positive"
+            | "safe"
+            | "fine"
+            | "trust me"
+            | "asdf"
+            | "asdfgh"
+            | "qwerty"
+            | "azerty"
+            | "tbd"
+            | "wip"
+            | "blah"
+            | "whatever"
+            | "test"
+            | "testing"
+            | "foo"
+            | "bar"
+            | "foobar"
+            | "xxx"
+            | "lol"
+    )
+}
+
+fn is_placeholder_or_stretched(norm: &str) -> bool {
+    if is_placeholder_phrase(norm) {
+        return true;
+    }
+    let mut rev = norm.char_indices().rev();
+    let Some((_, last_ch)) = rev.next() else {
+        return false;
+    };
+    let mut run_start = norm.len() - last_ch.len_utf8();
+    let mut run_len = 1usize;
+    for (idx, ch) in rev {
+        if ch == last_ch {
+            run_start = idx;
+            run_len += 1;
+        } else {
+            break;
+        }
+    }
+    if run_len >= 2 {
+        let collapsed_end = run_start + last_ch.len_utf8();
+        return is_placeholder_phrase(&norm[..run_start])
+            || is_placeholder_phrase(&norm[..collapsed_end]);
+    }
+    false
+}
+
 pub fn invalid_justification_message(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
@@ -375,48 +453,26 @@ pub fn invalid_justification_message(raw: &str) -> Option<&'static str> {
             )
     });
     let alnum_count = stripped.chars().filter(|c| c.is_alphanumeric()).count();
+    let mut distinct_alnum = Vec::with_capacity(3);
+    for ch in stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+    {
+        if !distinct_alnum.contains(&ch) {
+            distinct_alnum.push(ch);
+            if distinct_alnum.len() >= 3 {
+                break;
+            }
+        }
+    }
     let norm = stripped
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>()
         .join(" ");
 
-    let is_placeholder = matches!(
-        norm.as_str(),
-        "reason"
-            | "reasons"
-            | "justification"
-            | "why this is safe"
-            | "explain"
-            | "explain why"
-            | "explanation"
-            | "add reason"
-            | "enter reason"
-            | "insert reason"
-            | "your reason"
-            | "your reason here"
-            | "reason here"
-            | "put reason"
-            | "put reason here"
-            | "placeholder"
-            | "todo"
-            | "fixme"
-            | "hack"
-            | "none"
-            | "null"
-            | "ignore"
-            | "ignored"
-            | "suppress"
-            | "suppressed"
-            | "skip"
-            | "skipped"
-            | "false positive"
-            | "safe"
-            | "fine"
-            | "trust me"
-    );
-
-    if alnum_count < 4 || is_placeholder {
+    if alnum_count < 4 || distinct_alnum.len() < 3 || is_placeholder_or_stretched(&norm) {
         return Some(
             "H-META-001: suppression directive requires a specific justification after '--', not a placeholder",
         );
@@ -733,5 +789,59 @@ run3()
             out_good.invalid_notices
         );
         assert_eq!(out_good.records.len(), 4);
+    }
+
+    #[test]
+    fn rejects_low_entropy_and_stretched_justifications() {
+        let bad = [
+            "ddddd",
+            "aaaa aaaa",
+            "1111",
+            "abab",
+            "asdf",
+            "qwerty",
+            "wip",
+            "test",
+            "reasoneee",
+            "reasonnn",
+            "todooo",
+        ];
+        let src_bad: String = bad
+            .iter()
+            .map(|r| format!("// #nosec H-GO-003 -- {r}\nrun();\n"))
+            .collect();
+        let out_bad = extract_suppressions(&src_bad, None, SuppressionPolicy::RequireJustification);
+        assert!(
+            out_bad.records.is_empty(),
+            "low-entropy/stretched reasons must never suppress: {:?}",
+            out_bad.records
+        );
+        assert_eq!(out_bad.invalid_notices.len(), bad.len());
+        assert!(
+            out_bad
+                .invalid_notices
+                .iter()
+                .all(|n| n.message.starts_with("H-META-001:"))
+        );
+
+        let good = [
+            "best-effort temp cleanup",
+            "bad id",
+            "cli arg",
+            "sql via enum",
+            "reasoned by threat model review",
+        ];
+        let src_good: String = good
+            .iter()
+            .map(|r| format!("// #nosec H-GO-003 -- {r}\nrun();\n"))
+            .collect();
+        let out_good =
+            extract_suppressions(&src_good, None, SuppressionPolicy::RequireJustification);
+        assert!(
+            out_good.invalid_notices.is_empty(),
+            "legitimate reasons must pass: {:?}",
+            out_good.invalid_notices
+        );
+        assert_eq!(out_good.records.len(), good.len());
     }
 }
