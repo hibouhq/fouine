@@ -33,13 +33,15 @@ sanitizers:
   - category: int-parse
     call_equals: [strconv.Atoi, strconv.ParseInt, strconv.ParseUint, strconv.ParseFloat, strconv.ParseBool, uuid.Parse]
   - category: path-clean
-    call_equals: [filepath.Base, filepath.Clean, path.Base, path.Clean]
+    call_equals: [filepath.Base, filepath.Clean, path.Base, path.Clean, os.CreateTemp, os.MkdirTemp, os.UserConfigDir, os.UserCacheDir, os.UserHomeDir]
   - category: html-escape
     call_equals: [html.EscapeString, url.QueryEscape, url.PathEscape, template.HTMLEscapeString, template.JSEscapeString]
   - category: cmd-allowlist
     call_equals: [shellescape.Quote]
   - category: url-allowlist
     call_equals: [url.ParseRequestURI]
+  - category: url-allowlist
+    method_names: [AuthCodeURL]
 
 propagators:
   - call_equals: [json.Unmarshal, xml.Unmarshal, yaml.Unmarshal, gob.Unmarshal]
@@ -72,7 +74,15 @@ propagators:
 sinks:
   - category: sql-exec
     arg_slot: 0
-    call_suffixes: [.Query, .Exec, .QueryRow, .QueryContext, .ExecContext, .QueryRowContext, .Raw, .Select, .Get]
+    call_suffixes: [.Query, .Exec, .QueryRow, .Raw]
+    receiver_types: [sql.DB, sql.Tx, sql.Conn, sqlx.DB, sqlx.Tx, gorm.DB, pgx.Conn, pgxpool.Pool, Querier, DB]
+  - category: sql-exec
+    arg_slot: 1
+    call_suffixes: [.QueryContext, .ExecContext, .QueryRowContext, .Select, .Get]
+    receiver_types: [sql.DB, sql.Tx, sql.Conn, sqlx.DB, sqlx.Tx, gorm.DB, pgx.Conn, pgxpool.Pool, Querier, DB]
+  - category: sql-exec
+    arg_slot: 2
+    call_suffixes: [.SelectContext, .GetContext]
     receiver_types: [sql.DB, sql.Tx, sql.Conn, sqlx.DB, sqlx.Tx, gorm.DB, pgx.Conn, pgxpool.Pool, Querier, DB]
   - category: cmd-exec
     scan_all_args: true

@@ -2,7 +2,7 @@
 
 //! Subprocess head-to-head timing & resource benchmark runner (`fouine bench run`, `ADR-012 §6`).
 
-use std::{path::Path, process::Command, time::Instant};
+use std::{ffi::OsString, path::Path, process::Command, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +23,23 @@ pub struct BenchRunMetrics {
     pub findings_count: usize,
 }
 
-fn shell_quote_path(path: &Path) -> String {
-    let s = path.display().to_string();
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn expand_argument(argument: &str, target: &Path, out: &Path, scratch: &Path) -> OsString {
+    let mut expanded = OsString::new();
+    for part in argument.split_inclusive('}') {
+        if let Some(prefix) = part.strip_suffix("{target}") {
+            expanded.push(prefix);
+            expanded.push(target);
+        } else if let Some(prefix) = part.strip_suffix("{out}") {
+            expanded.push(prefix);
+            expanded.push(out);
+        } else if let Some(prefix) = part.strip_suffix("{scratch}") {
+            expanded.push(prefix);
+            expanded.push(scratch);
+        } else {
+            expanded.push(part);
+        }
+    }
+    expanded
 }
 
 fn validate_runner_name(name: &str) -> Result<(), String> {
@@ -43,9 +57,9 @@ fn validate_runner_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs each configured scanner command against `target` (substituting `{target}`, `{out}`,
-/// `{scratch}` with POSIX shell-escaped paths), recording cold and optional warm wall-clock
-/// milliseconds and SARIF finding counts.
+/// Runs each scanner directly. Templates support shell-style quoting for grouping
+/// arguments, with `{target}`, `{out}` and `{scratch}` expanded as literal paths.
+/// Records cold and optional warm wall-clock milliseconds and SARIF finding counts.
 #[allow(clippy::disallowed_methods)]
 pub fn execute_bench_run(
     target: &Path,
@@ -62,22 +76,27 @@ pub fn execute_bench_run(
         let scratch = out_dir.join(format!("scratch-{}", runner.name));
         let _ = std::fs::create_dir_all(&scratch);
 
-        let cmd_str = runner
-            .command_template
-            .replace("{target}", &shell_quote_path(target))
-            .replace("{out}", &shell_quote_path(&sarif_out))
-            .replace("{scratch}", &shell_quote_path(&scratch));
+        let argv = shlex::split(&runner.command_template)
+            .ok_or_else(|| format!("invalid quoting in runner `{}`", runner.name))?;
+        let (program, args) = argv
+            .split_first()
+            .filter(|(program, _)| !program.is_empty())
+            .ok_or_else(|| format!("missing executable in runner `{}`", runner.name))?;
+        let mut command = Command::new(program);
+        command.args(
+            args.iter()
+                .map(|arg| expand_argument(arg, target, &sarif_out, &scratch)),
+        );
 
         let t0 = Instant::now();
-        let status = Command::new("sh")
-            .args(["-c", &cmd_str])
+        let status = command
             .status()
             .map_err(|e| format!("failed to launch runner `{}`: {e}", runner.name))?;
         let cold_ms = t0.elapsed().as_millis();
 
         let warm_ms = if cold_and_warm && status.success() {
             let t1 = Instant::now();
-            let _ = Command::new("sh").args(["-c", &cmd_str]).status();
+            let _ = command.status();
             Some(t1.elapsed().as_millis())
         } else {
             None
@@ -116,4 +135,32 @@ pub fn render_bench_run_markdown(metrics: &[BenchRunMetrics]) -> String {
         ));
     }
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_paths_are_literal_single_arguments() {
+        let args = shlex::split("scanner --label 'two words' --sarif-output={out} '{target}'")
+            .expect("valid command");
+        let target = Path::new("team's repo {out}");
+        let out = Path::new("results with spaces/output.sarif");
+        let scratch = Path::new("scratch");
+        let args: Vec<OsString> = args
+            .iter()
+            .map(|arg| expand_argument(arg, target, out, scratch))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "scanner",
+                "--label",
+                "two words",
+                "--sarif-output=results with spaces/output.sarif",
+                "team's repo {out}",
+            ]
+        );
+    }
 }

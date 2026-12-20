@@ -11,6 +11,7 @@ fouine-ir.workspace = true
 fouine-rules.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex = "2"
 
 [lints]
 workspace = true

@@ -7,11 +7,12 @@ set -euo pipefail
 : "${FOUINE_KEY_ID:?signed publication requires a key ID}"
 : "${FOUINE_OWNER:?signed publication requires a registry owner}"
 : "${GITHUB_REF_NAME:?signed publication requires a release tag}"
+: "${FOUINE_SNAPSHOT_EPOCH:?signed publication requires a snapshot epoch}"
 [[ "$FOUINE_RPACK_SIGNING_KEY" =~ ^[[:xdigit:]]{64}$ ]] || {
   echo 'signing key must be a 32-byte hexadecimal seed' >&2
   exit 1
 }
-[[ "${FOUINE_SNAPSHOT_EPOCH:-}" =~ ^[1-9][0-9]*$ ]] || {
+[[ "$FOUINE_SNAPSHOT_EPOCH" =~ ^[1-9][0-9]*$ ]] || {
   echo 'signed publication requires a positive snapshot epoch' >&2
   exit 1
 }

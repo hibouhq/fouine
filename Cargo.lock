@@ -663,6 +663,7 @@ dependencies = [
  "fouine-rules",
  "serde",
  "serde_json",
+ "shlex",
 ]
 
 [[package]]
@@ -692,6 +693,7 @@ dependencies = [
  "fouine-bench",
  "fouine-cache",
  "fouine-core",
+ "fouine-lang-rust",
  "fouine-lsp",
  "fouine-rules",
  "fouine-sarif",
@@ -700,6 +702,7 @@ dependencies = [
  "fouine-worker",
  "serde_json",
  "sigstore-verify",
+ "tree-sitter",
 ]
 
 [[package]]

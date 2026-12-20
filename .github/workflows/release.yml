@@ -16,6 +16,7 @@ jobs:
 
   build:
     name: Build static reproducible binary (${{ matrix.target }})
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:

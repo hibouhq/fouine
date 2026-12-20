@@ -2243,7 +2243,7 @@ mod tests {
         assert!(drift_res.unchanged_count >= 1);
 
         // 2) Fix `bad` and introduce an AWS key secret -> +1 added (secret), >=1 fixed!
-        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let aws_key = format!("AKIA{}", "QWE2RTYU3IOP4ASD");
         let fixed_and_secret = format!("def ok(x):\n    return x\n\nAWS = \"{aws_key}\"\n");
         st.did_open_or_change(rp, fixed_and_secret);
         let delta_res = compute_changes(&mut st, &ChangesParams::default());
@@ -2271,7 +2271,7 @@ mod tests {
         // Stage clean edit, leave AWS key unstaged in working tree.
         fs::write(dir.join("cfg.py"), "A = 2\n").unwrap();
         git(&dir, &["add", "cfg.py"]);
-        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let aws_key = format!("AKIA{}", "QWE2RTYU3IOP4ASD");
         fs::write(
             dir.join("cfg.py"),
             format!("A = 2\nSECRET = \"{aws_key}\"\n"),
@@ -2342,7 +2342,7 @@ mod tests {
     #[test]
     fn initial_repo_without_head_treats_staged_findings_as_added() {
         let dir = temp_repo("no_head");
-        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let aws_key = format!("AKIA{}", "QWE2RTYU3IOP4ASD");
         fs::write(dir.join("init.py"), format!("AWS = \"{aws_key}\"\n")).unwrap();
         git(&dir, &["add", "init.py"]);
         let mut st = init_state(&dir);
@@ -2456,7 +2456,7 @@ mod tests {
         assert_eq!(clean.changed_files, 0);
         assert!(clean.added.is_empty());
 
-        let aws_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let aws_key = format!("AKIA{}", "QWE2RTYU3IOP4ASD");
         fs::write(dir.join(".env"), format!("AWS_ACCESS_KEY_ID={aws_key}\n")).unwrap();
         let dirty = run_cli_diff(
             &dir,

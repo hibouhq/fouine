@@ -642,3 +642,58 @@ fn oci_push_upgrade_major_minor_pull_diff_impact_and_show_e2e() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn managed_scan_excludes_only_rust_test_items_when_requested() {
+    let ws = temp_dir("rust-test-scope");
+    let source = format!(
+        "use std::sync::Mutex;\n\
+         #[cfg(test)] mod fixture {{\n\
+         fn test_lock() {{ let mu = Mutex::new(0); let _guard = mu.lock().unwrap(); }}\n\
+         const DEMO: &str = \"{}{}\";\n\
+         }}\n\
+         fn live_lock() {{ let mu = Mutex::new(0); let _guard = mu.lock().unwrap(); }}\n",
+        "hibou_pat_", "9Kx2mQp8Zt4Lv1WnR6Yb3Dc5Ef7Hj2Mn4Pq6"
+    );
+    fs::write(ws.join("lib.rs"), source).unwrap();
+    let scan = |flags: &[&str]| {
+        let sarif = ws.join("out.sarif");
+        let output = Command::new(fouine_bin())
+            .args(["scan", "--managed", "--no-cache", "--sarif-output"])
+            .arg(&sarif)
+            .args(flags)
+            .arg(&ws)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(sarif).unwrap()).unwrap();
+        report
+    };
+    let count = |report: &serde_json::Value, rule: &str| {
+        report["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|result| result["ruleId"] == rule)
+            .count()
+    };
+    let full = scan(&[]);
+    let scoped = scan(&["--exclude-rust-tests"]);
+    assert_eq!(
+        full["runs"][0]["properties"]["hibouCoverage"]["effectiveScope"],
+        "full"
+    );
+    assert_eq!(
+        scoped["runs"][0]["properties"]["hibouCoverage"]["effectiveScope"],
+        "partial"
+    );
+    assert_eq!(count(&full, "H-RUST-017"), 2);
+    assert_eq!(count(&scoped, "H-RUST-017"), 1);
+    assert_eq!(count(&full, "H-SEC-001"), 1);
+    assert_eq!(count(&scoped, "H-SEC-001"), 0);
+    fs::remove_dir_all(ws).unwrap();
+}

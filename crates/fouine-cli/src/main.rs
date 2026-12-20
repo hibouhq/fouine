@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod rules_cmd;
+mod rust_test_scope;
 
 use std::{
     fs,
@@ -102,6 +103,9 @@ struct ScanArgs {
     /// Repeatable rule IDs to disable (`--exclude-rule H-JAVA-011`).
     #[arg(long = "exclude-rule")]
     exclude_rules: Vec<String>,
+    /// Omit findings inside Rust items gated by #[cfg(test)].
+    #[arg(long)]
+    exclude_rust_tests: bool,
     /// Optional ISO `YYYY-MM-DD` date for deterministic `.fouine.yaml` `ignore[].expires` evaluation.
     #[arg(long)]
     reference_date: Option<String>,
@@ -425,7 +429,8 @@ enum BenchAction {
     Run {
         #[arg(long, default_value = ".")]
         target: PathBuf,
-        /// One or more `<name>=<shell-command>` runner specs using `{target}`, `{out}`, `{scratch}`.
+        /// One or more `<name>=<program> [args...]` specs with `{target}`, `{out}`, `{scratch}`.
+        /// Use quotes to group arguments and a wrapper script for shell pipelines or redirects.
         #[arg(long = "runner", required = true)]
         runners: Vec<String>,
         #[arg(long)]
@@ -535,6 +540,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 allow_repo_ignore,
                 excludes,
                 exclude_rules,
+                exclude_rust_tests,
                 reference_date,
                 debug_disable_prefilter,
                 fail_on_findings,
@@ -625,17 +631,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 ignores: resolved.ignores,
                 reference_date: reference_date.or_else(|| Some(current_utc_iso_date())),
                 rulepacks: resolved.provenance,
-                partial_scope: false,
+                partial_scope: exclude_rust_tests,
                 target_paths: Vec::new(),
                 extra_notifications: resolved.extra_notifications,
                 max_cache_bytes: None,
             };
 
-            let out = if sub_targets.is_empty() {
+            let mut out = if sub_targets.is_empty() {
                 scan_directory(&workspace_root, &resolved.pack, &scan_cfg)?
             } else {
                 scan_targets(&workspace_root, &sub_targets, &resolved.pack, &scan_cfg)?
             };
+
+            if exclude_rust_tests {
+                let excluded = rust_test_scope::filter_findings(
+                    &workspace_root,
+                    scan_cfg.limits.max_file_bytes,
+                    &mut out,
+                );
+                if excluded > 0 {
+                    eprintln!("fouine: omitted {excluded} Rust test-only findings");
+                }
+            }
 
             if remote_write
                 && let (Some(remote_uri), Some(local_dir)) = (&remote_cache, &effective_cache_dir)

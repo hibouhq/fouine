@@ -434,6 +434,16 @@ impl<'a> GoLowerer<'a> {
             .is_some_and(|b| matches!(b.terminator, Terminator::Return { .. }))
     }
 
+    fn imported_package(&self, receiver: &str) -> Option<&str> {
+        if self.locals.contains_key(receiver) {
+            return None;
+        }
+        self.imports
+            .explicit_imports
+            .get(receiver)
+            .map(String::as_str)
+    }
+
     /// Resolves import alias for a package selector (`myexec.Command` -> `("exec.Command", "exec")`).
     fn canonicalize_import_call(
         &self,
@@ -441,12 +451,7 @@ impl<'a> GoLowerer<'a> {
         recv_text: &str,
         method_name: &str,
     ) -> (String, String) {
-        if !recv_text.is_empty()
-            && !recv_text.contains('.')
-            && !recv_text.contains('(')
-            && !self.locals.contains_key(recv_text)
-            && let Some(pkg_path) = self.imports.explicit_imports.get(recv_text)
-        {
+        if let Some(pkg_path) = self.imported_package(recv_text) {
             let canonical_pkg = pkg_path.rsplit('/').next().unwrap_or(pkg_path);
             return (
                 format!("{canonical_pkg}.{method_name}"),
@@ -1256,7 +1261,26 @@ impl<'a> GoLowerer<'a> {
 
                 let recv_type_hint = recv_place
                     .as_ref()
-                    .and_then(|rp| self.local_types.get(&rp.local).cloned());
+                    .and_then(|rp| self.local_types.get(&rp.local).cloned())
+                    .map(|ty| {
+                        if let Some((alias, "Template")) = normalize_type_name(&ty).split_once('.')
+                            && matches!(
+                                self.imports.explicit_imports.get(alias).map(String::as_str),
+                                Some("html/template" | "text/template")
+                            )
+                        {
+                            return "template.Template".to_string();
+                        }
+                        ty
+                    });
+                // A package selector has no method receiver. Prefix it with
+                // `package:` so receiver-constrained models (e.g. template.Template,
+                // sql.DB, DB) can never match imported-package calls such as
+                // url.Parse or time.Parse.
+                let model_recv_type: Option<String> = recv_type_hint.clone().or_else(|| {
+                    self.imported_package(raw_recv_text)
+                        .map(|pkg| format!("package:{pkg}"))
+                });
 
                 let models = self.models;
                 let imports = self.imports;
@@ -1265,7 +1289,7 @@ impl<'a> GoLowerer<'a> {
                     &canon_recv,
                     method_name,
                     recv_place.as_ref(),
-                    recv_type_hint.as_deref(),
+                    model_recv_type.as_deref(),
                     Some(imports),
                     &args,
                     dst,

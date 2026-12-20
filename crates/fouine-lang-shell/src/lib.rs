@@ -948,9 +948,59 @@ pub fn try_analyze_shell_with_context(
     let mut all_redirects: Vec<Node<'_>> = Vec::new();
     let mut bashism_nodes: Vec<(SourceSpan, &'static str)> = Vec::new();
     let mut guarded_ranges: DetMap<String, Vec<(usize, usize)>> = DetMap::new();
+    let mut required_ranges: DetMap<String, Vec<(usize, usize)>> = DetMap::new();
 
     while let Some(node) = stack.pop() {
         match node.kind() {
+            "unset_command" => {
+                // Even a conditional unset can invalidate an earlier check.
+                for ranges in required_ranges.values_mut() {
+                    for (_, end) in ranges {
+                        *end = (*end).min(node.start_byte());
+                    }
+                }
+            }
+            "command" => {
+                let (name, args) = command_name_and_args(node, &masked);
+                if name == Some(":")
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "program")
+                    && !node.next_sibling().is_some_and(|next| next.kind() == "&")
+                {
+                    // A required expansion in a standalone command aborts
+                    // the script before later uses when the variable is missing.
+                    for arg in args {
+                        let text = node_text(arg, &masked);
+                        let text = text
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(text);
+                        if let Some(inner) =
+                            text.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+                            && let Some((name, _)) = inner.split_once('?')
+                        {
+                            let name = name.strip_suffix(':').unwrap_or(name);
+                            if is_shell_ident(name)
+                                && arg.kind() != "raw_string"
+                                && (arg.kind() == "expansion"
+                                    || arg.named_child_count() == 1
+                                        && arg
+                                            .named_child(0)
+                                            .is_some_and(|child| child.kind() == "expansion"))
+                            {
+                                record_branch_guard(
+                                    &mut required_ranges,
+                                    name.to_string(),
+                                    node.end_byte(),
+                                    masked.len(),
+                                );
+                            }
+                        }
+                    }
+                }
+                all_commands.push(node);
+            }
             "comment" => {
                 comment_ranges.push((node.start_byte(), node.end_byte()));
                 continue;
@@ -1022,9 +1072,6 @@ pub fn try_analyze_shell_with_context(
                 for k in &report.github_env_exports {
                     report.defined_vars.insert(k.clone());
                 }
-            }
-            "command" => {
-                all_commands.push(node);
             }
             "pipeline" => {
                 all_pipelines.push(node);
@@ -1545,6 +1592,7 @@ pub fn try_analyze_shell_with_context(
         }
         if guarded
             || is_guarded_in_ranges(&guarded_ranges, &var, vspan.start_byte as usize)
+            || is_guarded_in_ranges(&required_ranges, &var, vspan.start_byte as usize)
             || report.has_external_source
             || report.defined_vars.contains(&var)
             || host.defined_env.contains(&var)
@@ -1595,6 +1643,50 @@ pub fn analyze_shell_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_required_expansions_guard_later_uses() {
+        let src = r#"set -u
+echo "$BEFORE"
+: "${BEFORE:?required}"
+echo "$BEFORE"
+: ${OTHER?required}
+echo "$OTHER"
+( : "${SUBSHELL:?required}" )
+echo "$SUBSHELL"
+if true; then : "${CONDITIONAL:?required}"; fi
+echo "$CONDITIONAL"
+: "${BACKGROUND:?required}" &
+echo "$BACKGROUND"
+: '${LITERAL:?required}'
+echo "$LITERAL"
+unset OTHER
+echo "$OTHER"
+echo "$UNDEFINED"
+"#;
+        let snippet = EmbeddedSnippet::identity(LanguageId::Shell, Some(ShellDialect::Bash), src);
+        let report = analyze_shell_with_context(&snippet, &HostScriptContext::default(), 64);
+        let variables: Vec<_> = report
+            .issue_nodes
+            .iter()
+            .filter(|node| {
+                node.attributes.get("issue").map(String::as_str) == Some("undefined_variable")
+            })
+            .map(|node| node.attributes["variable"].as_str())
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                "BEFORE",
+                "SUBSHELL",
+                "CONDITIONAL",
+                "BACKGROUND",
+                "LITERAL",
+                "OTHER",
+                "UNDEFINED"
+            ]
+        );
+    }
 
     #[test]
     fn detects_bashism_undefined_var_taint_and_safe_quoted_env() {

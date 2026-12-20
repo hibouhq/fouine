@@ -72,9 +72,9 @@ rules:
         - attr: instruction
           op: eq
           value: RUN
-        - attr: args
-          op: regex
-          value: "(?i)(curl|wget)\\s+.*\\|\\s*(sh|bash)"
+        - attr: has_curl_pipe_shell
+          op: eq
+          value: "true"
   - kind: GraphRule
     id: H-DOCKER-005
     concern: security

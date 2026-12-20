@@ -1291,6 +1291,11 @@ pub fn analyze_dockerfile_for_target_with_snippets(
                     );
                     let remaining = limits.max_graph_nodes.saturating_sub(unit.resources.len());
                     let rep = analyze_shell_with_context(&snip, &host, remaining);
+                    if rep.has_curl_pipe_shell {
+                        unit.resources[res_idx]
+                            .attributes
+                            .insert("has_curl_pipe_shell".into(), "true".into());
+                    }
                     unit.resources.extend(rep.issue_nodes);
                     snippets.push(snip);
                     continue;

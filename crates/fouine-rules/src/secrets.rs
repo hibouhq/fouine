@@ -264,7 +264,8 @@ impl SecretMatcher {
 
         let mut candidates: DetSet<usize> = self.always_run.iter().copied().collect();
         if let Some(ac) = &self.automaton {
-            for m in ac.find_iter(text.as_bytes()) {
+            // Shared and nested keywords must select every matching rule.
+            for m in ac.find_overlapping_iter(text.as_bytes()) {
                 if let Some(&rule_idx) = self.keyword_to_rule.get(m.pattern().as_usize()) {
                     candidates.insert(rule_idx);
                 }
@@ -310,7 +311,9 @@ impl SecretMatcher {
                     continue;
                 };
                 let secret_str = m.as_str();
-                if !passes_secret_requirements(&entry.rule, secret_str) {
+                if !passes_secret_requirements(&entry.rule, secret_str)
+                    || !passes_capture_requirements(&entry.rule, &caps, secret_str)
+                {
                     continue;
                 }
 
@@ -429,6 +432,85 @@ fn passes_secret_requirements(rule: &CompiledSecretRule, secret_str: &str) -> bo
     true
 }
 
+fn passes_capture_requirements(
+    rule: &CompiledSecretRule,
+    caps: &regex::Captures<'_>,
+    secret_str: &str,
+) -> bool {
+    match rule.id.as_str() {
+        "H-SEC-132" => {
+            let Some(raw) = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4)) else {
+                return true;
+            };
+            let cred = strip_outer_quotes(raw.as_str());
+            let pass = cred
+                .split_once(':')
+                .map(|(_, p)| strip_outer_quotes(p))
+                .unwrap_or(cred);
+            !pass.is_empty() && !is_placeholder_secret(pass)
+        }
+        "H-SEC-212" => {
+            let pass = secret_str.trim();
+            if is_placeholder_secret(pass) {
+                return false;
+            }
+            let lower_pass = pass.to_ascii_lowercase();
+            if matches!(
+                lower_pass.as_str(),
+                "password"
+                    | "pass"
+                    | "passwd"
+                    | "pwd"
+                    | "secret"
+                    | "token"
+                    | "tok"
+                    | "pw"
+                    | "p"
+                    | "x"
+                    | "changeme"
+                    | "example"
+                    | "placeholder"
+                    | "redacted"
+                    | "dummy"
+            ) {
+                return false;
+            }
+            let user = caps.name("username").map(|m| m.as_str()).unwrap_or("");
+            let host = caps
+                .name("host")
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
+            user.is_empty() || !user.eq_ignore_ascii_case(pass) || !is_local_or_example_host(&host)
+        }
+        _ => true,
+    }
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| t.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(t)
+}
+
+fn is_local_or_example_host(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost"
+            | "127.0.0.1"
+            | "::1"
+            | "[::1]"
+            | "host"
+            | "example.com"
+            | "example.org"
+            | "example"
+    ) || host.ends_with(".example")
+        || host.ends_with(".example.com")
+        || host.ends_with(".internal")
+        || host.ends_with(".localhost")
+}
+
 fn is_placeholder_secret(secret: &str) -> bool {
     if matches!(
         secret.to_ascii_lowercase().as_str(),
@@ -443,7 +525,22 @@ fn is_placeholder_secret(secret: &str) -> bool {
     if secret.starts_with("${") && secret.ends_with('}') {
         return true;
     }
-    if secret.starts_with("$")
+    if secret.starts_with("$(") && secret.ends_with(')') {
+        return true;
+    }
+    if secret.starts_with('<') && secret.ends_with('>') {
+        return true;
+    }
+    if secret.len() >= 3
+        && secret.starts_with('%')
+        && secret.ends_with('%')
+        && secret[1..secret.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return true;
+    }
+    if secret.starts_with('$')
         && secret[1..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'{' || b == b'}')
@@ -1221,6 +1318,132 @@ rules:
                 .scan_text("a.txt", "key = \"sample_example12345\"")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn secret_rule_metadata_is_not_a_credential() {
+        let pack = crate::CompiledRulePack::embedded_default();
+        let matcher = pack.ensure_secret_matcher();
+        for config in [
+            "cloudinaryCloudName: cloud123",
+            "cloudinary: { cloud_name: cloud123 }",
+            "cloudinary.config({cloud_name: 'cloud123'})",
+        ] {
+            assert!(
+                matcher
+                    .scan_text("config.yaml", config)
+                    .iter()
+                    .any(|hit| hit.rule_id == "H-SEC-104")
+            );
+        }
+        for (id, metadata, actual) in [
+            (
+                "H-SEC-047",
+                "bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t",
+                "bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29tYWJjZA==",
+            ),
+            (
+                "H-SEC-104",
+                "Cloudinary cloud name, used as a component",
+                "CLOUDINARY_CLOUD_NAME=cloud123",
+            ),
+            (
+                "H-SEC-515",
+                "Tableau personal access-token name, used as a component",
+                "TABLEAU_PAT_NAME=tokenabc",
+            ),
+        ] {
+            let detects = |text| {
+                matcher
+                    .scan_text("config.env", text)
+                    .iter()
+                    .any(|hit| hit.rule_id == id)
+            };
+            assert!(!detects(metadata), "{id} matched prose or a bare prefix");
+            assert!(detects(actual), "{id} missed an assigned value");
+        }
+    }
+
+    #[test]
+    fn azure_account_name_requires_a_value_not_a_prose_mention() {
+        let pack = crate::CompiledRulePack::embedded_default();
+        let matcher = pack.ensure_secret_matcher();
+        let detects = |text| {
+            matcher
+                .scan_text("config.yaml", text)
+                .iter()
+                .any(|hit| hit.rule_id == "H-SEC-056")
+        };
+        assert!(!detects(
+            "Detected an Azure Storage account name, used as a component"
+        ));
+        assert!(!detects(
+            "name: \"azure-storage-account-name\"\nmessage: description"
+        ));
+        assert!(detects("AZURE_STORAGE_ACCOUNT_NAME=storageacct42"));
+        assert!(detects(r#""storageAccountName": "storageacct42""#));
+        assert!(detects("https://storageacct42.blob.core.windows.net"));
+    }
+
+    #[test]
+    fn secret_rules_skip_example_and_placeholder_credentials() {
+        let pack = crate::CompiledRulePack::embedded_default();
+        let matcher = pack.ensure_secret_matcher();
+        let detects = |id, file, text| {
+            matcher
+                .scan_text(file, text)
+                .iter()
+                .any(|hit| hit.rule_id == id)
+        };
+
+        // H-SEC-045: AWS documented example key vs real-shaped key.
+        assert!(!detects(
+            "H-SEC-045",
+            "config.yaml",
+            "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
+        ));
+        assert!(detects(
+            "H-SEC-045",
+            "config.yaml",
+            "AWS_KEY=AKIAQWE2RTYU3IOP4ASD"
+        ));
+
+        // H-SEC-132: env var placeholders vs hardcoded basic-auth password.
+        assert!(!detects(
+            "H-SEC-132",
+            "setup.sh",
+            r#"curl -sf "$URL" -u "$FORGEJO_ADMIN_USER:$FORGEJO_ADMIN_PASS""#
+        ));
+        assert!(!detects(
+            "H-SEC-132",
+            "setup.sh",
+            r#"curl -sf "$URL" -u "${USER}:${TOKEN}""#
+        ));
+        assert!(detects(
+            "H-SEC-132",
+            "setup.sh",
+            r#"curl -sf "$URL" -u "admin:s3cr3tP@ssw0rd""#
+        ));
+
+        // H-SEC-212: placeholders & user:user on loopback/example vs real passwords or remote hosts.
+        for benign in [
+            "postgres://hibou:hibou@localhost:5432/hibou?sslmode=disable",
+            "postgres://user:pass@host:5432/db?sslmode=require",
+            "https://user:token@registry.npmjs.org/axios",
+            "https://u:p@hibou.example/?x=1",
+            "https://user:secret@mirror.internal/repo",
+            "postgres://app:$(DB_PASS)@db.prod.acme.io:5432/app",
+            "postgres://app:<password>@db.prod.acme.io:5432/app",
+            "postgres://app:%DB_PASS%@db.prod.acme.io:5432/app",
+        ] {
+            assert!(!detects("H-SEC-212", "cfg.yaml", benign), "FP on {benign}");
+        }
+        for real in [
+            "postgres://hibou:s3cr3tPass99!@localhost:5432/db",
+            "postgres://hibou:hibou@db.prod.acme.io:5432/db",
+        ] {
+            assert!(detects("H-SEC-212", "cfg.yaml", real), "FN on {real}");
+        }
     }
 
     #[test]
