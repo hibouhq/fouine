@@ -57,6 +57,8 @@ hibou scan
 
 When using [Hibou IDE extensions](https://github.com/hibouhq/hibou-ide) (VS Code family and JetBrains), `hibou lsp` supervises `fouine lsp` automatically — merging server-triaged states with sub-2 ms keystroke updates, cross-file taint squiggles, Helm/Terraform diagnostics, and one-click suppression quick-fixes. Uncommitted code never leaves your machine.
 
+- **Suppression visibility in-editor:** inline inlay hints after each Fouine rule ID show its concern icon, rule name, and match/staleness status; hovering either the directive or the suppressed code itself reveals the full rule summary, escaped reason, directive line, and CWE links.
+
 For standalone editors (Neovim, Zed, Helix, Emacs):
 
 ```sh

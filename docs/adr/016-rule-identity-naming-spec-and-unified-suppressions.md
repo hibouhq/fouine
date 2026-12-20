@@ -218,6 +218,7 @@ SAST, IaC, and Secrets MUST share **one** suppression parser in `fouine-core::su
      - Tokens starting with `H-` followed by an ASCII uppercase letter (e.g., `H-GO-1`, `H-GO-999`, `H-JVA-001`) that fail syntax or lookup also emit `H-META-001`.
      - Foreign IDs (`G104`, `G204`, `B602`, `CKV_K8S_1`, `AVD-KSV-0001`, Jira ticket IDs like `SEC-123`) on a shared `#nosec` line are **silently ignored**.
 4. **Always Emitted in SARIF:** Suppressed SAST, IaC, and Secret findings always appear in SARIF `results[]` with `suppressions[{ kind: "inSource", status: "accepted", justification }]` ([ADR-010 §2.3](010-sarif-contract-and-hibou-presence-proofs.md)).
+5. **IDE Visibility:** `fouine-lsp` surfaces suppressed rule concern, name, reason, and staleness across inline inlay hints (`textDocument/inlayHint`), directive hovers, and suppressed-code hovers ([ADR-009 §4](009-incremental-salsa-lsp-and-ide-integration.md)).
 
 ---
 

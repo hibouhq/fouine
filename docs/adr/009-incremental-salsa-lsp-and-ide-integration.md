@@ -121,6 +121,10 @@ editor usage with **zero code duplication**:
      snippet cursor placement on `reason` (falling back to plain template on 3.17 clients,
      matching [Hibou ADR-042](https://github.com/hibouhq/hibou/blob/main/docs/adr/042-ide-extensions.md)
      and aligning `hibou/internal/lsp/directives.go` so SAST, IaC, and Secrets share one contract).
+- **Suppression Visibility (`textDocument/inlayHint` + Hover):**
+  - Inline inlay hints after each Fouine rule ID in `#nosec` / `fouine:disable` / `fouine:ignore` comments show the concern icon, rule `name`, and match status (`×N` for multiple suppressed findings, `· no match` when complete and stale, `⊘ excluded` for excluded rules).
+  - Hovering the directive (rule ID or directive text from `#nosec` / `fouine:` onward) shows a Markdown **Suppressed** card with rule metadata, escaped reason, target line count/staleness, and CWE links.
+  - Hovering the suppressed code itself shows a `🔕 Suppressed` card with the rule ID/name, concern, severity, escaped finding message, escaped reason, directive line reference, and CWE links.
 - **Hard Privacy Invariant:** `fouine-lsp` links `fouine-cache` in **strict read-only
   remote mode** (`RemoteAccess::ReadOnly`). Uncommitted source code, ASTs, summaries, and
   findings **never** leave the developer's machine.

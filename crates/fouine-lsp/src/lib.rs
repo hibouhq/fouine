@@ -13,7 +13,8 @@ use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use fouine_cache::LocalCas;
 use fouine_core::{
-    CallableId, ContentDigest, DetMap, DetSet, RepoPath, SuppressionRecord, normalize_newlines,
+    CallableId, ContentDigest, DetMap, DetSet, RepoPath, SuppressionPolicy, SuppressionRecord,
+    contains_suppression_hint, extract_suppressions, normalize_newlines,
 };
 use fouine_ir::{
     AstFindingCandidate, CallableSummary, ExtractionInput, LanguageFrontend, LanguageId, UnitFacts,
@@ -42,6 +43,7 @@ use fouine_worker::{
 };
 
 pub mod changes;
+mod suppression_lens;
 
 pub const FOUINE_LSP_PROTOCOL: u32 = 1;
 const FOUINE_REQUESTS: &[&str] = &[
@@ -1183,7 +1185,95 @@ impl LspServerState {
         }
     }
 
-    /// Returns Markdown hover content for all active findings covering `(line_0based, utf16_col)`.
+    fn directive_refs(&self, path: &RepoPath) -> (Vec<suppression_lens::DirectiveRuleRef>, &str) {
+        let Some(src) = self.buffers.get(path).map(String::as_str) else {
+            return (Vec::new(), "");
+        };
+        if !contains_suppression_hint(src) {
+            return (Vec::new(), src);
+        }
+        let outcome = extract_suppressions(
+            src,
+            Some(self.pack.known_rule_ids_ref()),
+            SuppressionPolicy::RequireJustification,
+        );
+        let refs = suppression_lens::locate(src, &outcome.records);
+        (refs, src)
+    }
+
+    fn suppressed_findings_for(
+        &self,
+        path: &RepoPath,
+        rule_id: &str,
+        target_line: u32,
+    ) -> Vec<&Finding> {
+        self.last_findings
+            .iter()
+            .filter(|f| {
+                f.path == *path
+                    && f.rule_id.as_str() == rule_id
+                    && f.region.start_line == target_line
+                    && f.suppression.as_ref().is_some_and(|s| !s.external)
+            })
+            .collect()
+    }
+
+    fn scan_complete(&self) -> bool {
+        self.state_label == "ready" && !self.incomplete_inputs()
+    }
+
+    /// Returns LSP inlay hints showing rule concern, name, and match status after each
+    /// Fouine rule ID in suppression directives within `[start_line_0, end_line_0]`.
+    pub fn inlay_hints(&self, path: &RepoPath, start_line_0: u32, end_line_0: u32) -> Value {
+        let (refs, src) = self.directive_refs(path);
+        if refs.is_empty() {
+            return Value::Array(Vec::new());
+        }
+        let complete = self.scan_complete();
+        let mut hints = Vec::new();
+        for dref in &refs {
+            if dref.line_0 < start_line_0 || dref.line_0 > end_line_0 {
+                continue;
+            }
+            if hints.len() >= suppression_lens::MAX_INLAY_HINTS {
+                break;
+            }
+            let matched = self.suppressed_findings_for(path, &dref.rule_id, dref.target_line);
+            let matched_count = matched.len();
+            let finding_message = matched.first().map(|f| f.message.as_str());
+            let Some(label) = suppression_lens::build_inlay_label(
+                &self.pack,
+                &dref.rule_id,
+                matched_count,
+                complete,
+            ) else {
+                continue;
+            };
+            let Some(line_text) = line_at_0based(src, dref.line_0) else {
+                continue;
+            };
+            let col_1based = u32::try_from(dref.end_byte + 1).unwrap_or(u32::MAX);
+            let character = byte_col_to_utf16(line_text, col_1based);
+            let tooltip = suppression_lens::build_hover_markdown(
+                &self.pack,
+                dref,
+                matched_count,
+                finding_message,
+                complete,
+            )
+            .unwrap_or_default();
+            hints.push(json!({
+                "position": { "line": dref.line_0, "character": character },
+                "label": label,
+                "paddingLeft": true,
+                "tooltip": { "kind": "markdown", "value": tooltip }
+            }));
+        }
+        Value::Array(hints)
+    }
+
+    /// Returns Markdown hover content for active findings, suppressed code, and
+    /// suppression directives covering `(line_0based, utf16_col)`.
     pub fn hover_at(&self, path: &RepoPath, line_0based: u32, utf16_col: u32) -> Value {
         let byte_col_1based = self
             .buffers
@@ -1191,9 +1281,13 @@ impl LspServerState {
             .and_then(|src| line_at_0based(src, line_0based))
             .map(|line| utf16_to_byte_col_1based(line, utf16_col))
             .unwrap_or(utf16_col + 1);
+        let byte_col_0 = usize::try_from(byte_col_1based.saturating_sub(1)).unwrap_or(0);
         let line_1based = line_0based + 1;
 
-        let matching: Vec<&Finding> = self
+        let mut sections = Vec::new();
+
+        // 1. Active findings (unchanged).
+        let matching_active: Vec<&Finding> = self
             .last_findings
             .iter()
             .filter(|f| {
@@ -1202,17 +1296,8 @@ impl LspServerState {
                     && span_covers(f.region, line_1based, byte_col_1based)
             })
             .collect();
-        if matching.is_empty() {
-            return Value::Null;
-        }
-
-        let mut sections = Vec::new();
-        for f in matching {
-            let sev = match f.severity {
-                FindingSeverity::Error => "High",
-                FindingSeverity::Warning => "Medium",
-                FindingSeverity::Note => "Low",
-            };
+        for f in &matching_active {
+            let sev = suppression_lens::severity_label(f.severity);
             let header = if f.rule_name == f.rule_id.as_str() || f.rule_name.is_empty() {
                 format!("`{}` — *{sev}*", f.rule_id)
             } else {
@@ -1242,12 +1327,145 @@ impl LspServerState {
             sections.push(block);
         }
 
-        json!({
-            "contents": {
+        let (directive_refs, src) = self.directive_refs(path);
+
+        // 2. Suppressed code (in-source suppressions covering this cursor position).
+        let mut seen_suppressed: DetSet<(&str, u32)> = DetSet::new();
+        let mut suppressed_range: Option<LspRange> = None;
+        for f in &self.last_findings {
+            if f.path != *path
+                || !f.suppression.as_ref().is_some_and(|s| !s.external)
+                || !span_covers(f.region, line_1based, byte_col_1based)
+            {
+                continue;
+            }
+            if !seen_suppressed.insert((f.rule_id.as_str(), f.region.start_line)) {
+                continue;
+            }
+            if suppressed_range.is_none() {
+                suppressed_range = Some(span_to_lsp_range(&self.buffers, path, f.region));
+            }
+            let dir_line = directive_refs
+                .iter()
+                .find(|r| r.rule_id == f.rule_id.as_str() && r.target_line == f.region.start_line)
+                .map(|r| r.line_0 + 1);
+            sections.push(suppression_lens::build_suppressed_finding_card(
+                &self.pack, f, dir_line,
+            ));
+        }
+
+        // 3. Directive line.
+        let mut directive_only_range: Option<LspRange> = None;
+        let line_refs: Vec<&suppression_lens::DirectiveRuleRef> = directive_refs
+            .iter()
+            .filter(|r| r.line_0 == line_0based)
+            .collect();
+        if !line_refs.is_empty()
+            && let Some(line_text) = line_at_0based(src, line_0based)
+        {
+            let complete = self.scan_complete();
+            let exact_ref = line_refs
+                .iter()
+                .copied()
+                .find(|r| byte_col_0 >= r.start_byte && byte_col_0 < r.end_byte);
+            if let Some(dref) = exact_ref {
+                let matched = self.suppressed_findings_for(path, &dref.rule_id, dref.target_line);
+                if let Some(md) = suppression_lens::build_hover_markdown(
+                    &self.pack,
+                    dref,
+                    matched.len(),
+                    matched.first().map(|f| f.message.as_str()),
+                    complete,
+                ) {
+                    let s_char = byte_col_to_utf16(
+                        line_text,
+                        u32::try_from(dref.start_byte + 1).unwrap_or(u32::MAX),
+                    );
+                    let e_char = byte_col_to_utf16(
+                        line_text,
+                        u32::try_from(dref.end_byte + 1).unwrap_or(u32::MAX),
+                    );
+                    directive_only_range = Some(LspRange {
+                        start: LspPosition {
+                            line: line_0based,
+                            character: s_char,
+                        },
+                        end: LspPosition {
+                            line: line_0based,
+                            character: e_char,
+                        },
+                    });
+                    sections.push(md);
+                }
+            } else {
+                let kw_start =
+                    suppression_lens::directive_keyword_start(line_text, line_refs[0].start_byte);
+                if byte_col_0 >= kw_start {
+                    let mut pushed = false;
+                    for dref in &line_refs {
+                        let matched =
+                            self.suppressed_findings_for(path, &dref.rule_id, dref.target_line);
+                        if let Some(md) = suppression_lens::build_hover_markdown(
+                            &self.pack,
+                            dref,
+                            matched.len(),
+                            matched.first().map(|f| f.message.as_str()),
+                            complete,
+                        ) {
+                            sections.push(md);
+                            pushed = true;
+                        }
+                    }
+                    if pushed {
+                        let s_char = byte_col_to_utf16(
+                            line_text,
+                            u32::try_from(kw_start + 1).unwrap_or(u32::MAX),
+                        );
+                        let e_char = byte_col_to_utf16(
+                            line_text,
+                            u32::try_from(line_text.len() + 1).unwrap_or(u32::MAX),
+                        );
+                        directive_only_range = Some(LspRange {
+                            start: LspPosition {
+                                line: line_0based,
+                                character: s_char,
+                            },
+                            end: LspPosition {
+                                line: line_0based,
+                                character: e_char,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        if sections.is_empty() {
+            return Value::Null;
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "contents".to_string(),
+            json!({
                 "kind": "markdown",
                 "value": sections.join("\n\n---\n\n")
-            }
-        })
+            }),
+        );
+        let range = if let Some(r) = suppressed_range {
+            Some(r)
+        } else if matching_active.is_empty() {
+            directive_only_range
+        } else {
+            None
+        };
+        if let Some(r) = range {
+            obj.insert(
+                "range".to_string(),
+                serde_json::to_value(r).unwrap_or(Value::Null),
+            );
+        }
+        Value::Object(obj)
     }
 
     pub fn local_status_json(&self) -> Value {
@@ -1966,6 +2184,7 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                                     "positionEncoding": "utf-16",
                                     "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                                     "hoverProvider": true,
+                                    "inlayHintProvider": true,
                                     "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                                     "experimental": {
                                         "fouine": {
@@ -2124,6 +2343,28 @@ fn run_stdio_loop<R: BufRead, W: Write>(
                             Some(state.hover_at(&rp, line, character))
                         })
                         .unwrap_or(Value::Null);
+                    write_lsp_message(
+                        writer,
+                        &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                    )?;
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let result = msg
+                        .get("params")
+                        .and_then(|params| {
+                            let uri = params
+                                .get("textDocument")
+                                .and_then(|t| t.get("uri"))
+                                .and_then(|u| u.as_str())?;
+                            let range = params.get("range")?;
+                            let start_line = range.get("start")?.get("line")?.as_u64()? as u32;
+                            let end_line = range.get("end")?.get("line")?.as_u64()? as u32;
+                            let rp = uri_to_repo_path(&state.root_uri, uri)?;
+                            Some(state.inlay_hints(&rp, start_line, end_line))
+                        })
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
                     write_lsp_message(
                         writer,
                         &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
@@ -2857,6 +3098,18 @@ mod tests {
             }),
             json!({
                 "jsonrpc": "2.0",
+                "id": 9,
+                "method": "textDocument/inlayHint",
+                "params": {
+                    "textDocument": { "uri": file_uri },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 10, "character": 0 }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
                 "id": 5,
                 "method": "unknown/method"
             }),
@@ -2892,10 +3145,14 @@ mod tests {
         let chg = msgs.iter().find(|m| m["id"] == 8).unwrap();
         assert!(chg["result"]["domains"].is_array());
         assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+        assert_eq!(init["result"]["capabilities"]["inlayHintProvider"], true);
         assert_eq!(
             init["result"]["capabilities"]["textDocumentSync"]["save"],
             true
         );
+
+        let hints = msgs.iter().find(|m| m["id"] == 9).unwrap();
+        assert!(hints["result"].is_array());
 
         let st = msgs.iter().find(|m| m["id"] == 2).unwrap();
         assert_eq!(st["result"]["state"], "ready");
@@ -3248,5 +3505,165 @@ func RunShell(script string) ([]byte, error) {
             !resolved.iter().any(|d| d.code == "H-GO-003"),
             "real justification must suppress H-GO-003: {resolved:?}"
         );
+    }
+
+    #[test]
+    fn suppression_inlay_hints_and_hovers_cover_directives_and_suppressed_code() {
+        let mut lsp = LspServerState::new("file:///ws", None);
+        lsp.pack = CompiledRulePack::embedded_default();
+        let path = RepoPath::new("internal/server/cleanup.go").unwrap();
+        let rule_name = lsp
+            .pack
+            .rule_by_id("H-GO-003")
+            .expect("H-GO-003 in embedded pack")
+            .name
+            .clone();
+
+        // (a) Active suppression with real reason + (j) hover on suppressed code + (l) directive line columns.
+        let src = "package server\n\nimport \"os\"\n\nfunc f() {\n\tslot := os.Getenv(\"SLOT\")\n\t// #nosec H-GO-003 -- best-effort temp dir cleanup\n\tdefer func() { _ = os.RemoveAll(slot) }()\n}\n";
+        lsp.did_open_or_change(path.clone(), src.into());
+
+        let hints = lsp.inlay_hints(&path, 0, 20);
+        let arr = hints.as_array().expect("inlay hints must be an array");
+        assert_eq!(arr.len(), 1, "expected 1 inlay hint: {arr:?}");
+        let h = &arr[0];
+        let dir_line = line_at_0based(src, 6).unwrap();
+        let id_end_byte = dir_line.find("H-GO-003").unwrap() + "H-GO-003".len();
+        assert_eq!(h["position"]["line"], 6);
+        assert_eq!(
+            h["position"]["character"],
+            byte_col_to_utf16(dir_line, (id_end_byte + 1) as u32)
+        );
+        let label = h["label"].as_str().unwrap();
+        assert!(
+            label.contains(&rule_name),
+            "label missing rule name: {label}"
+        );
+        assert!(label.contains('🛡'), "label missing security icon: {label}");
+        assert!(
+            !label.contains("no match"),
+            "active suppression should match: {label}"
+        );
+        let tooltip = h["tooltip"]["value"].as_str().unwrap();
+        assert!(tooltip.contains("best-effort temp dir cleanup"));
+
+        // (f) Hover over the rule ID on line 6.
+        let id_col = byte_col_to_utf16(dir_line, (dir_line.find("H-GO-003").unwrap() + 2) as u32);
+        let id_hover = lsp.hover_at(&path, 6, id_col);
+        let id_md = id_hover["contents"]["value"].as_str().unwrap();
+        assert!(id_md.contains("Suppressed"));
+        assert!(id_md.contains("Reason:"));
+        assert!(id_md.contains("best-effort temp dir cleanup"));
+
+        // (l) Hovering leading tab on directive line returns null; hovering `#nosec` returns the card.
+        assert!(lsp.hover_at(&path, 6, 0).is_null());
+        let kw_col = byte_col_to_utf16(dir_line, (dir_line.find("#nosec").unwrap() + 2) as u32);
+        let kw_hover = lsp.hover_at(&path, 6, kw_col);
+        assert!(
+            kw_hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("H-GO-003")
+        );
+
+        // (j) Hovering the suppressed code on line 7 (inside finding span) shows Suppressed card + Directive line.
+        let sup_f = lsp
+            .last_findings
+            .iter()
+            .find(|f| {
+                f.path == path
+                    && f.rule_id.as_str() == "H-GO-003"
+                    && f.suppression.is_some()
+                    && f.region.start_line == 8
+            })
+            .expect("suppressed H-GO-003 finding must be retained on line 8 (1-based)");
+        let target_line = line_at_0based(src, 7).unwrap();
+        let inside_col = byte_col_to_utf16(target_line, sup_f.region.start_column);
+        let code_hover = lsp.hover_at(&path, 7, inside_col);
+        let code_md = code_hover["contents"]["value"].as_str().unwrap();
+        assert!(
+            code_md.contains("Suppressed"),
+            "code hover missing Suppressed: {code_md}"
+        );
+        assert!(
+            code_md.contains("H-GO-003"),
+            "code hover missing rule id: {code_md}"
+        );
+        assert!(
+            code_md.contains("best-effort temp dir cleanup"),
+            "code hover missing reason: {code_md}"
+        );
+        assert!(
+            code_md.contains("**Directive:** line 7"),
+            "code hover missing directive line: {code_md}"
+        );
+
+        // (k) Outside the finding span on line 7 returns null (only when the span doesn't cover col 0).
+        if sup_f.region.start_column > 1 {
+            assert!(lsp.hover_at(&path, 7, 0).is_null());
+        }
+        // Hover on plain code (line 0) remains null.
+        assert!(lsp.hover_at(&path, 0, 0).is_null());
+
+        // (b) Stale directive on a line with no finding shows `· no match`.
+        let stale =
+            "package server\n\n// #nosec H-GO-003 -- stale cleanup comment\nfunc noop() {}\n";
+        lsp.did_open_or_change(path.clone(), stale.into());
+        let stale_hints = lsp.inlay_hints(&path, 0, 10);
+        let stale_label = stale_hints[0]["label"].as_str().unwrap();
+        assert!(
+            stale_label.contains("· no match"),
+            "expected stale suffix: {stale_label}"
+        );
+
+        // (c) Mixed foreign + Fouine ID emits exactly 1 hint.
+        let mixed =
+            "package server\n\n// #nosec G104 H-GO-003 -- foreign plus fouine\nfunc noop() {}\n";
+        lsp.did_open_or_change(path.clone(), mixed.into());
+        assert_eq!(lsp.inlay_hints(&path, 0, 10).as_array().unwrap().len(), 1);
+
+        // (d) Multiple Fouine IDs emit 2 hints.
+        let multi =
+            "package server\n\n// fouine:disable H-GO-002 H-GO-003 -- two rules\nfunc noop() {}\n";
+        lsp.did_open_or_change(path.clone(), multi.into());
+        assert_eq!(lsp.inlay_hints(&path, 0, 10).as_array().unwrap().len(), 2);
+
+        // (e) Directive inside a string literal emits no hint.
+        let in_str = "package server\n\nconst s = `// #nosec H-GO-003 -- inside string`\n";
+        lsp.did_open_or_change(path.clone(), in_str.into());
+        assert_eq!(lsp.inlay_hints(&path, 0, 10).as_array().unwrap().len(), 0);
+
+        // (g) + (m) Markdown escaping in tooltip AND suppressed-code hover card.
+        let md_src = "package server\n\nimport \"os\"\n\nfunc f() {\n\tslot := os.Getenv(\"SLOT\")\n\t// #nosec H-GO-003 -- check `x` *y* <img>\n\tdefer func() { _ = os.RemoveAll(slot) }()\n}\n";
+        lsp.did_open_or_change(path.clone(), md_src.into());
+        let md_hints = lsp.inlay_hints(&path, 0, 20);
+        let md_tooltip = md_hints[0]["tooltip"]["value"].as_str().unwrap();
+        assert!(
+            md_tooltip.contains(r"\`x\` \*y\* \<img\>"),
+            "tooltip did not escape markdown: {md_tooltip}"
+        );
+        let md_sup_f = lsp
+            .last_findings
+            .iter()
+            .find(|f| f.path == path && f.rule_id.as_str() == "H-GO-003" && f.suppression.is_some())
+            .unwrap();
+        let md_line = line_at_0based(md_src, 7).unwrap();
+        let md_col = byte_col_to_utf16(md_line, md_sup_f.region.start_column);
+        let md_code_hover = lsp.hover_at(&path, 7, md_col);
+        let md_code_val = md_code_hover["contents"]["value"].as_str().unwrap();
+        assert!(
+            md_code_val.contains(r"\`x\` \*y\* \<img\>"),
+            "suppressed-code hover did not escape markdown: {md_code_val}"
+        );
+
+        // (i) Multibyte UTF-8 / surrogate-pair char before directive computes exact UTF-16 column.
+        let utf_src =
+            "package server\n\nconst msg = \"🚀 café\" // #nosec H-GO-003 -- multibyte prefix\n";
+        lsp.did_open_or_change(path.clone(), utf_src.into());
+        let utf_hints = lsp.inlay_hints(&path, 0, 10);
+        let utf_line = line_at_0based(utf_src, 2).unwrap();
+        let expected_end = utf_line.find("H-GO-003").unwrap() + "H-GO-003".len();
+        let expected_utf16 = utf_line[..expected_end].encode_utf16().count() as u32;
+        assert_eq!(utf_hints[0]["position"]["character"], expected_utf16);
     }
 }
