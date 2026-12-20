@@ -953,7 +953,8 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
         ),
         one(
             ".gitlab-ci.yml",
-            "sast_scan:\n  stage: test\n  allow_failure: false\n  script:\n    - echo scan\n".into(),
+            "sast_scan:\n  stage: test\n  allow_failure: false\n  script:\n    - echo scan\n"
+                .into(),
         ),
     ));
     cases.push((
@@ -964,7 +965,8 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
         ),
         one(
             "Dockerfile",
-            "FROM alpine:3.20\nHEALTHCHECK CMD wget -qO- http://127.0.0.1/health\nUSER app\n".into(),
+            "FROM alpine:3.20\nHEALTHCHECK CMD wget -qO- http://127.0.0.1/health\nUSER app\n"
+                .into(),
         ),
     ));
     cases.push((
@@ -1048,11 +1050,13 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
         "H-TF-026".into(),
         one(
             "main.tf",
-            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"MUTABLE\"\n}\n".into(),
+            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"MUTABLE\"\n}\n"
+                .into(),
         ),
         one(
             "main.tf",
-            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"IMMUTABLE\"\n}\n".into(),
+            "resource \"aws_ecr_repository\" \"r\" {\n  image_tag_mutability = \"IMMUTABLE\"\n}\n"
+                .into(),
         ),
     ));
     cases.push((
@@ -1081,11 +1085,13 @@ fn extend_cloud_and_api_pairs(cases: &mut Vec<(String, Files, Files)>) {
         "H-TF-029".into(),
         one(
             "main.tf",
-            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = false\n}\n".into(),
+            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = false\n}\n"
+                .into(),
         ),
         one(
             "main.tf",
-            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = true\n}\n".into(),
+            "resource \"azurerm_key_vault\" \"kv\" {\n  purge_protection_enabled = true\n}\n"
+                .into(),
         ),
     ));
     cases.push((
@@ -1295,8 +1301,8 @@ fn every_embedded_graph_rule_has_an_isolated_positive_and_safe_neighbor() {
                         (path.clone(), text)
                     })
                     .collect();
-                let allowed_notice = (id == "H-GLCI-005")
-                    .then_some("fouine.boundary.external_module_unresolved");
+                let allowed_notice =
+                    (id == "H-GLCI-005").then_some("fouine.boundary.external_module_unresolved");
                 assert_case_with_allowed_notice(&variant, &expected, allowed_notice);
             }
         }
