@@ -37,7 +37,10 @@ fn find_id_with_boundaries(line: &str, rule_id: &str) -> Option<(usize, usize)> 
     while let Some(rel) = line[search_from..].find(rule_id) {
         let start = search_from + rel;
         let end = start + rule_id.len();
-        let prev_ok = line[..start].chars().next_back().is_none_or(|c| !is_id_char(c));
+        let prev_ok = line[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_id_char(c));
         let next_ok = line[end..].chars().next().is_none_or(|c| !is_id_char(c));
         if prev_ok && next_ok {
             return Some((start, end));
@@ -204,10 +207,7 @@ pub(crate) fn build_suppressed_finding_card(
         .map(|s| format!("*{}* · ", s.concern.label(true)))
         .unwrap_or_default();
     let header = if f.rule_name.is_empty() || f.rule_name == f.rule_id.as_str() {
-        format!(
-            "🔕 **Suppressed** `{}` — {concern_part}*{sev}*",
-            f.rule_id
-        )
+        format!("🔕 **Suppressed** `{}` — {concern_part}*{sev}*", f.rule_id)
     } else {
         format!(
             "🔕 **Suppressed** `{}` **(`{}`)** — {concern_part}*{sev}*",
