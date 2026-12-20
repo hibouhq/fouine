@@ -146,6 +146,62 @@ fn expand_docker_args(input: &str, scope: &DetMap<String, String>) -> String {
 }
 
 /// Compute facts while the value is borrowed. Never store RHS text in the graph.
+fn is_valid_docker_var_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+fn scan_docker_value_end(rhs: &str, escape: char) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in rhs.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == escape && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '"' | '\'') {
+                quote = Some(c);
+            } else if c.is_whitespace() {
+                return i;
+            }
+        }
+    }
+    rhs.len()
+}
+
+fn parse_arg_decls(raw: &str, escape: char) -> Vec<(String, Option<String>)> {
+    let mut decls = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let key_end = rest
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        if !is_valid_docker_var_key(key) {
+            break;
+        }
+        if let Some(rhs) = rest[key_end..].strip_prefix('=') {
+            let end = scan_docker_value_end(rhs, escape);
+            let val = unquote_docker_token(&rhs[..end]).to_owned();
+            decls.push((key.to_owned(), Some(val)));
+            rest = rhs[end..].trim_start();
+        } else {
+            decls.push((key.to_owned(), None));
+            rest = rest[key_end..].trim_start();
+        }
+    }
+    decls
+}
+
 fn instruction_args(
     instr: &str,
     raw: &str,
@@ -172,11 +228,7 @@ fn instruction_args(
             .find(|c: char| c == '=' || c.is_whitespace())
             .unwrap_or(rest.len());
         let key = &rest[..key_end];
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-        {
+        if !is_valid_docker_var_key(key) {
             break;
         }
         let Some(rhs) = rest[key_end..].strip_prefix('=') else {
@@ -185,40 +237,17 @@ fn instruction_args(
                 record(key);
                 disabled = disables_tls(key, &rest[key_end..]);
                 keys.push(format!("{key}=<redacted>"));
-            } else if instr == "ARG" && keys.is_empty() {
+            } else if instr == "ARG" {
                 keys.push(key.to_owned());
+                rest = rest[key_end..].trim_start();
+                continue;
             }
             break;
         };
-        let mut quote = None;
-        let mut escaped = false;
-        let mut end = rhs.len();
-        for (i, c) in rhs.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if c == escape && quote != Some('\'') {
-                escaped = true;
-                continue;
-            }
-            if quote == Some(c) {
-                quote = None;
-            } else if quote.is_none() {
-                if matches!(c, '"' | '\'') {
-                    quote = Some(c);
-                } else if c.is_whitespace() {
-                    end = i;
-                    break;
-                }
-            }
-        }
+        let end = scan_docker_value_end(rhs, escape);
         record(key);
         disabled |= disables_tls(key, &rhs[..end]);
         keys.push(format!("{key}=<redacted>"));
-        if instr == "ARG" {
-            break;
-        }
         rest = rhs[end..].trim_start();
     }
     (keys.join(" "), disabled)
@@ -906,31 +935,25 @@ pub fn analyze_dockerfile_for_target_with_snippets(
             }
             "ARG" => {
                 let raw = rest.join(" ");
-                if let Some((k, v)) = raw.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('"').to_string();
-                    let effective = build_args.get(key).cloned().unwrap_or(val);
-                    if let Some(cur) = stages.last_mut() {
-                        cur.args.insert(key.to_string(), effective);
-                        cur.arg_spans.insert(key.to_string(), span);
+                let escape = if escape_is_backslash { '\\' } else { '`' };
+                for (key, default_val) in parse_arg_decls(&raw, escape) {
+                    let effective = if let Some(val) = default_val {
+                        build_args.get(&key).cloned().unwrap_or(val)
+                    } else if stages.is_empty() {
+                        build_args.get(&key).cloned().unwrap_or_default()
                     } else {
-                        global_args.insert(key.to_string(), effective);
-                        global_arg_spans.insert(key.to_string(), span);
-                    }
-                } else if let Some(key) = rest.first() {
-                    let key = key.trim();
-                    if let Some(cur) = stages.last_mut() {
-                        let effective = build_args
-                            .get(key)
+                        build_args
+                            .get(&key)
                             .cloned()
-                            .or_else(|| global_args.get(key).cloned())
-                            .unwrap_or_default();
-                        cur.args.insert(key.to_string(), effective);
-                        cur.arg_spans.insert(key.to_string(), span);
+                            .or_else(|| global_args.get(&key).cloned())
+                            .unwrap_or_default()
+                    };
+                    if let Some(cur) = stages.last_mut() {
+                        cur.args.insert(key.clone(), effective);
+                        cur.arg_spans.insert(key, span);
                     } else {
-                        let effective = build_args.get(key).cloned().unwrap_or_default();
-                        global_args.insert(key.to_string(), effective);
-                        global_arg_spans.insert(key.to_string(), span);
+                        global_args.insert(key.clone(), effective);
+                        global_arg_spans.insert(key, span);
                     }
                 }
                 if stages.len() + unit.resources.len() >= limits.max_graph_nodes {
@@ -2611,5 +2634,87 @@ mod instruction_args_tests {
             )
             .1
         );
+    }
+
+    #[test]
+    fn multi_name_arg_declarations_and_redaction() {
+        assert_eq!(
+            super::parse_arg_decls(r#"C=1 D="two words" E F='three'"#, '\\'),
+            vec![
+                ("C".to_owned(), Some("1".to_owned())),
+                ("D".to_owned(), Some("two words".to_owned())),
+                ("E".to_owned(), None),
+                ("F".to_owned(), Some("three".to_owned())),
+            ]
+        );
+        assert_eq!(
+            instruction_args("ARG", r#"C=1 D="two words" E"#),
+            ("C=<redacted> D=<redacted> E".to_owned(), false)
+        );
+        assert_eq!(
+            instruction_args("ARG", "X A B"),
+            ("X A B".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn multi_name_arg_redeclare_controls_shell_scope() {
+        let parse = |src: &str| {
+            super::analyze_dockerfile(
+                &fouine_core::RepoPath::new("Dockerfile").unwrap(),
+                src,
+                None,
+            )
+        };
+        let has_undef = |unit: &super::UnitFacts, var: &str| {
+            unit.resources.iter().any(|r| {
+                r.kind == "ShellIssue"
+                    && r.attributes.get("issue").map(String::as_str) == Some("undefined_variable")
+                    && r.attributes.get("variable").map(String::as_str) == Some(var)
+            })
+        };
+
+        // Global ARGs redeclared in a multi-name stage ARG are in scope.
+        let ok = parse("ARG A='1'\nARG B=2\nFROM alpine\nARG X A B\nRUN echo \"${A}\" \"${B}\"\n");
+        assert!(
+            !has_undef(&ok, "A"),
+            "A should be in scope: {:?}",
+            ok.resources
+        );
+        assert!(
+            !has_undef(&ok, "B"),
+            "B should be in scope: {:?}",
+            ok.resources
+        );
+        assert!(ok.resources.iter().any(|r| {
+            r.kind == "DockerInstruction"
+                && r.attributes.get("instruction").map(String::as_str) == Some("ARG")
+                && r.attributes.get("args").map(String::as_str) == Some("X A B")
+        }));
+
+        // Multi-name ARG with defaults records and redacts every entry.
+        let mixed =
+            parse("FROM alpine\nARG C=1 D=\"two words\" E\nRUN echo \"${C}\" \"${D}\" \"${E}\"\n");
+        for v in ["C", "D", "E"] {
+            assert!(!has_undef(&mixed, v), "{v} should be in scope");
+        }
+        assert!(mixed.resources.iter().any(|r| {
+            r.kind == "DockerInstruction"
+                && r.attributes.get("instruction").map(String::as_str) == Some("ARG")
+                && r.attributes.get("args").map(String::as_str)
+                    == Some("C=<redacted> D=<redacted> E")
+        }));
+
+        // Negative: global ARG not redeclared in the stage remains out of scope.
+        let bad = parse("ARG A=1\nFROM alpine\nRUN echo \"$A\"\n");
+        assert!(
+            has_undef(&bad, "A"),
+            "global ARG without redeclare should flag"
+        );
+
+        // Single-name ARG / ARG=val still behave identically.
+        let single = parse("ARG A='1'\nFROM alpine\nARG A\nARG B=2\nRUN echo \"$A\" \"$B\"\n");
+        assert!(!has_undef(&single, "A"));
+        assert!(!has_undef(&single, "B"));
     }
 }
